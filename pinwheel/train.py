@@ -34,6 +34,7 @@ class TrainConfig:
     note: str = ""  # one line for results.tsv: what this run changes
     seed: int = 0
     data_seed: int = -1  # seed of the training-window order; -1 uses seed (seed alone sets the init then)
+    sequential: bool = False  # read train.bin once from its start, in order, instead of random windows (stage 5c)
     # model (the defaults are v0, about 50.7M parameters)
     n_layer: int = 10
     n_head: int = 10
@@ -276,6 +277,7 @@ def main():
         loops = range(cfg.loop_min, cfg.n_loop + 1)
         flops_per_token = sum(model.flops_per_token(cfg.seq_len, r) for r in loops) / len(loops)
 
+    assert not (cfg.sequential and cfg.cooldown_from), "a cooldown branch would read train.bin from its start again"
     if cfg.init_from:
         assert not cfg.cooldown_from, "init_from and cooldown_from do not combine"
         new = load_weights(model, cfg.init_from)
@@ -380,8 +382,11 @@ def main():
             torch.cuda.synchronize()  # the CPU runs ahead of the GPU: drain earlier steps so only this one is timed
         t0 = time.time()
         loss_sum, mtp_sum, kd_sum = (torch.zeros((), device=device) for _ in range(3))
-        for _ in range(accum):
-            x, y = fixed or data.random_batch(cfg.micro_batch, cfg.seq_len, device)
+        for m in range(accum):
+            if cfg.sequential:
+                x, y = data.sequential_batch(cfg.micro_batch, cfg.seq_len, step * accum + m, device)
+            else:
+                x, y = fixed or data.random_batch(cfg.micro_batch, cfg.seq_len, device)
             loop = {"n_loop": loop_rng.randint(cfg.loop_min, cfg.n_loop)} if cfg.loop_min else {}
             with autocast:
                 if teacher is not None:

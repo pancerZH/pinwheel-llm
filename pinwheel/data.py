@@ -30,6 +30,15 @@ class TokenData:
         x = x.pin_memory().to(device, non_blocking=True)
         return x[:, :-1], x[:, 1:]
 
+    def sequential_batch(self, B, T, index, device):
+        """Batch `index` of one pass through train.bin in order: B consecutive windows of T tokens."""
+        data = self._tokens("train")
+        start = index * B * T
+        assert start + B * T + 1 <= len(data), f"train.bin has {len(data):,} tokens, batch {index} needs more"
+        x = torch.from_numpy(data[start : start + B * T + 1].astype(np.int64))
+        x = x.pin_memory().to(device, non_blocking=True)
+        return x[:-1].view(B, T), x[1:].view(B, T)
+
     def val_batches(self, B, T, n_tokens, device):
         """The same windows every time: the first n_tokens of val.bin, cut into (B, T) batches.
 
