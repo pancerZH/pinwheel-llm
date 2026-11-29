@@ -72,6 +72,7 @@ class TrainConfig:
     teacher: str = ""
     kd_weight: float = 0.5
     kd_temp: float = 1.0
+    kd_topk: int = 0  # > 0: the KL only over the teacher's top-k tokens, renormalized (what stored top-k logits allow)
     # Every ckpt_every tokens, save ckpt/<run>-<tokens>M.pt with everything needed to go on: weights, optimizer,
     # step, RNG states (so the data order continues as if never stopped). resume continues the run from one,
     # with the same flags; these checkpoints also serve as cooldown_from branch points.
@@ -159,13 +160,18 @@ def update_averages(averages, params, n):
             torch._foreach_lerp_(avg, params, 1.0 / n if decay is None else 1.0 - decay)
 
 
-def distill_loss(logits, teacher_logits, targets, temp=1.0):
+def distill_loss(logits, teacher_logits, targets, temp=1.0, topk=0):
     """The next-token cross-entropy and KL(teacher || student), both averaged over positions. Both distributions are
-    softened by temp and the KL is scaled by temp^2 (Hinton et al. 2015), so its gradient keeps its size."""
+    softened by temp and the KL is scaled by temp^2 (Hinton et al. 2015), so its gradient keeps its size. With topk,
+    the teacher keeps only its top-k tokens, renormalized, and the student is scored there with its full softmax."""
     logits = logits.float().flatten(0, 1)
     ce = F.cross_entropy(logits, targets.reshape(-1))
     s = F.log_softmax(logits / temp, dim=-1)
-    t = F.log_softmax(teacher_logits.float().flatten(0, 1) / temp, dim=-1)
+    t = teacher_logits.float().flatten(0, 1) / temp
+    if topk:
+        t, idx = t.topk(topk, dim=-1)
+        s = s.gather(-1, idx)
+    t = F.log_softmax(t, dim=-1)
     return ce, (t.exp() * (t - s)).sum(-1).mean() * temp**2
 
 
@@ -279,7 +285,7 @@ def main():
         assert not cfg.mtp, "teacher and mtp do not combine"
         teacher = load_teacher(cfg.teacher, mcfg.vocab_size, device)
         print(f"teacher {cfg.teacher} ({teacher.num_params() / 1e6:.1f}M params), kd_weight {cfg.kd_weight}, "
-              f"kd_temp {cfg.kd_temp}")
+              f"kd_temp {cfg.kd_temp}, kd_topk {cfg.kd_topk or 'all'}")
     params = list(model.parameters())
     optimizers = make_optimizers(model, cfg)
     start, hours_before, resumed = 0, 0.0, None
@@ -381,7 +387,7 @@ def main():
                 if teacher is not None:
                     with torch.no_grad():
                         teacher_logits = teacher_model(x)
-                    loss, kd = distill(train_model(x), teacher_logits, y, cfg.kd_temp)
+                    loss, kd = distill(train_model(x), teacher_logits, y, cfg.kd_temp, cfg.kd_topk)
                     total = (1 - cfg.kd_weight) * loss + cfg.kd_weight * kd
                     kd_sum += kd.detach()
                 elif cfg.mtp:

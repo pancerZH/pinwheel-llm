@@ -89,6 +89,17 @@ def test_distill_loss_is_the_cross_entropy_and_the_kl_to_the_teacher():
     assert torch.allclose(distill_loss(student, teacher, targets, temp=2)[1], 4 * torch.distributions.kl_divergence(p2, q2).mean())
 
 
+def test_distill_loss_over_the_teachers_top_k():
+    torch.manual_seed(0)
+    student, teacher = torch.randn(2, 5, 7), torch.randn(2, 5, 7)
+    targets = torch.randint(0, 7, (2, 5))
+    assert torch.allclose(distill_loss(student, teacher, targets, topk=7)[1], distill_loss(student, teacher, targets)[1])
+    # top-1: the teacher's argmax becomes a hard label for the student
+    best = teacher.argmax(-1)
+    hard = torch.nn.functional.cross_entropy(student.view(-1, 7), best.view(-1))
+    assert torch.allclose(distill_loss(student, teacher, targets, topk=1)[1], hard)
+
+
 def test_load_teacher_rebuilds_a_frozen_model_from_its_checkpoint(tmp_path):
     cfg = GPTConfig(vocab_size=64, n_layer=2, n_head=2, n_kv_head=1, d_model=16, d_ff=32, max_seq_len=8)
     model = GPT(cfg)
