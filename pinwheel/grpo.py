@@ -1,0 +1,242 @@
+"""Reinforcement learning for reading QA (stage 5d): GRPO with a rule-based reward, F1 against the gold answer.
+
+    uv run python -m pinwheel.grpo --base ckpt/5d-sft-a-s0.pt --run 5d-grpo-s0 --lr 3e-5
+
+Each step takes `prompts` questions and samples `group` answers to each at temperature 1 from the current model. An
+answer's advantage is its reward minus its group's mean, divided by the group's std (DeepSeekMath's GRPO): answers
+better than their group's average are made more likely, worse ones less likely, and a group whose answers all score
+the same gives no gradient. The loss is the clipped policy-gradient objective averaged over each answer's tokens, plus
+`beta` times a KL estimate against the frozen starting model. With updates 1 each batch of samples is used for one
+step, so the probability ratio is 1 and the clipping never acts: REINFORCE with the group mean as baseline. The model
+sees only the rewards, never the gold answers. Saves ckpt/<run>.pt and a row of runs/grpo.tsv like pinwheel.sft.
+"""
+
+import argparse
+import copy
+import json
+import math
+import time
+from collections import Counter
+from dataclasses import asdict, dataclass, fields
+from pathlib import Path
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+from pinwheel.model import GPT, GPTConfig
+from pinwheel.qa import answer_text, answer_tokens, evaluate, load_set, normalize, prompt_ids, score, summarize
+from pinwheel.sft import collate
+from pinwheel.tokenizer import load_tokenizer
+from pinwheel.train import git_sha, make_optimizers
+
+
+@dataclass
+class GRPOConfig:
+    base: str = ""  # usually an SFT checkpoint
+    run: str = ""
+    note: str = ""
+    seed: int = 0  # question order and sampling
+    train_set: str = "squad-train-b"
+    dev_set: str = "squad-dev"
+    epochs: float = 1.0  # passes over the training questions
+    prompts: int = 64  # questions per step
+    group: int = 8  # answers sampled per question
+    reward: str = "f1"  # f1, em, or recall (flawed on purpose: an answer that holds the whole passage scores 1)
+    adv_std: bool = True  # divide the advantage by the group's std
+    beta: float = 0.04  # weight of the KL to the starting model
+    updates: int = 1  # optimizer steps on each batch of samples
+    clip: float = 0.2
+    optimizer: str = "adamw"
+    lr: float = 3e-5
+    muon_lr: float = 0.0  # unused with adamw; make_optimizers reads it
+    weight_decay: float = 0.0
+    warmup_steps: int = 10
+    grad_clip: float = 1.0
+    micro_tokens: int = 16384  # padded tokens per forward pass (16 full-length passages fit in 16 GB, uncompiled)
+    max_new_tokens: int = 32
+    eval_every: int = 100  # steps between greedy dev F1
+
+
+def parse_args():
+    p = argparse.ArgumentParser()
+    for f in fields(GRPOConfig):
+        kind = (lambda s: s.lower() in ("1", "true", "yes")) if f.type is bool else f.type
+        p.add_argument(f"--{f.name}", type=kind, default=f.default)
+    return GRPOConfig(**vars(p.parse_args()))
+
+
+def recall(pred, gold):
+    """Share of the gold answer's words that the prediction contains, however long the prediction."""
+    p, g = normalize(pred).split(), normalize(gold).split()
+    return sum((Counter(p) & Counter(g)).values()) / len(g) if g else float(not p)
+
+
+REWARDS = {
+    "f1": lambda pred, answers: score(pred, answers)[1],
+    "em": lambda pred, answers: score(pred, answers)[0],
+    "recall": lambda pred, answers: max(recall(pred, a) for a in answers),
+}
+
+
+def advantages(rewards, group, std=True):
+    """Each reward minus its group's mean (rewards come in consecutive groups), over the group's std if std."""
+    r = torch.tensor(rewards, dtype=torch.float32).view(-1, group)
+    a = r - r.mean(1, keepdim=True)
+    if std:
+        a = a / (r.std(1, correction=0, keepdim=True) + 1e-4)
+    return a.flatten()
+
+
+def token_logprobs(model, x, y):
+    """Log-probability of every kept target (y != -100), in row-major order, and the row each one belongs to."""
+    keep = y != -100
+    logits = F.linear(model.hidden(x)[keep], model.tok_emb.weight).float()
+    return -F.cross_entropy(logits, y[keep], reduction="none"), keep.nonzero()[:, 0]
+
+
+def policy_loss(logp, old, ref, adv, rows, n_tokens, cfg):
+    """Summed per-answer mean of -(clipped ratio * advantage - beta * KL), for the answers in one forward pass.
+
+    logp, old, ref: per answer token; adv, n_tokens: per answer, indexed by rows. KL is the k3 estimate
+    exp(ref - logp) - (ref - logp) - 1, which is never negative.
+    """
+    a = adv[rows]
+    ratio = torch.exp(logp - old)
+    pg = torch.min(ratio * a, ratio.clamp(1 - cfg.clip, 1 + cfg.clip) * a)
+    per_token = -pg
+    if cfg.beta:
+        d = ref - logp
+        per_token = per_token + cfg.beta * (torch.exp(d) - d - 1)
+    return (per_token / n_tokens[rows]).sum()
+
+
+def main():
+    cfg = parse_args()
+    assert cfg.reward in REWARDS, cfg.reward
+    torch.manual_seed(cfg.seed)
+    rng = np.random.default_rng(cfg.seed)
+    torch.set_float32_matmul_precision("high")
+    device = "cuda"
+    gen = torch.Generator(device=device).manual_seed(cfg.seed)
+
+    base = torch.load(cfg.base, map_location=device, weights_only=True)
+    mcfg = GPTConfig(**base["model_config"])
+    model = GPT(mcfg).to(device)
+    model.load_state_dict(base["model"])
+    ref = copy.deepcopy(model).eval().requires_grad_(False) if cfg.beta else None
+    tok = load_tokenizer(Path(base["train_config"]["data_dir"]).parent / "tokenizer.json")
+    pad = tok.token_to_id("<|pad|>")
+    items = load_set(cfg.train_set)
+    prompts = [prompt_ids(tok, it["context"], it["question"]) for it in items]
+    dev_items = load_set(cfg.dev_set)
+    max_steps = math.ceil(cfg.epochs * len(items) / cfg.prompts)
+    order = np.concatenate([rng.permutation(len(items)) for _ in range(math.ceil(cfg.epochs) + 1)])
+    params = list(model.parameters())
+    optimizers = make_optimizers(model, cfg)
+
+    run = cfg.run or time.strftime("grpo-%Y%m%d-%H%M%S")
+    out = Path("runs") / run
+    out.mkdir(parents=True, exist_ok=False)
+    (out / "config.json").write_text(json.dumps(
+        {"grpo": asdict(cfg), "model": asdict(mcfg), "base_train": base["train_config"], "git": git_sha()}, indent=2))
+    log = open(out / "log.jsonl", "a")
+    autocast = torch.autocast("cuda", dtype=torch.bfloat16)
+    print(f"run {run}: {len(items)} questions, {max_steps} steps of {cfg.prompts} x {cfg.group} answers")
+
+    def record(**r):
+        log.write(json.dumps(r) + "\n")
+        log.flush()
+        print("  ".join(f"{k} {v:.4g}" if isinstance(v, float) else f"{k} {v}" for k, v in r.items()), flush=True)
+
+    def dev_f1():
+        with autocast:
+            rows = evaluate(model, tok, dev_items)
+        return rows, summarize(rows)
+
+    t_start = time.time()
+    record(step=0, dev_f1=dev_f1()[1]["f1"])
+    for step in range(max_steps):
+        frac = min(1.0, (step + 1) / cfg.warmup_steps)
+        for opt in optimizers:
+            for group in opt.param_groups:
+                group["lr"] = group["base_lr"] * frac
+        t0 = time.time()
+        qs = order[step * cfg.prompts : (step + 1) * cfg.prompts].tolist()
+        with autocast:
+            answers = answer_tokens(model, tok, [prompts[i] for i in qs for _ in range(cfg.group)],
+                                    max_new_tokens=cfg.max_new_tokens, temperature=1.0, generator=gen)
+        rewards = [REWARDS[cfg.reward](answer_text(tok, a), items[i]["answers"])
+                   for i, a in zip((i for i in qs for _ in range(cfg.group)), answers)]
+        adv = advantages(rewards, cfg.group, cfg.adv_std).to(device)
+        examples = [(prompts[i] + a, len(prompts[i])) for i, a in zip((i for i in qs for _ in range(cfg.group)),
+                                                                     answers)]
+        n_tokens = torch.tensor([len(a) for a in answers], device=device, dtype=torch.float32)
+        chunks, cur = [], []  # forward passes of similar lengths, at most micro_tokens each with padding
+        for j in sorted(range(len(examples)), key=lambda j: len(examples[j][0])):
+            if cur and (len(cur) + 1) * len(examples[j][0]) > cfg.micro_tokens:
+                chunks.append(cur)
+                cur = []
+            cur.append(j)
+        chunks.append(cur)
+        t_sample = time.time() - t0
+
+        # The starting model's and the sampling model's log-probs, fixed for all updates on this batch.
+        fixed = []
+        with torch.no_grad(), autocast:
+            for rows in chunks:
+                x, y = collate(examples, rows, pad, device)
+                old = token_logprobs(model, x, y)[0] if cfg.updates > 1 else None
+                r = token_logprobs(ref, x, y)[0] if ref is not None else None
+                fixed.append((old, r))
+        stats = {"kl": 0.0, "clipped": 0.0, "logp": 0.0}
+        for u in range(cfg.updates):
+            for rows, (old, r) in zip(chunks, fixed):
+                x, y = collate(examples, rows, pad, device)
+                idx = torch.tensor(rows, device=device)
+                with autocast:
+                    logp, seq = token_logprobs(model, x, y)
+                    o = logp.detach() if old is None else old
+                    loss = policy_loss(logp, o, r, adv[idx], seq, n_tokens[idx], cfg) / len(examples)
+                loss.backward()
+                if u == 0:
+                    d = (r - logp.detach()) if r is not None else torch.zeros_like(logp)
+                    stats["kl"] += float(((torch.exp(d) - d - 1) / n_tokens[idx][seq]).sum())
+                    stats["logp"] += float((logp.detach() / n_tokens[idx][seq]).sum())
+                if u == cfg.updates - 1 and old is not None:
+                    stats["clipped"] += float(((logp.detach() - old).exp() - 1).abs().gt(cfg.clip).float().sum())
+            grad_norm = torch.nn.utils.clip_grad_norm_(params, cfg.grad_clip)
+            for opt in optimizers:
+                opt.step()
+                opt.zero_grad(set_to_none=True)
+        if step % 10 == 0:
+            r = torch.tensor(rewards).view(-1, cfg.group)
+            record(step=step, reward=r.mean().item(), same=(r.std(1, correction=0) == 0).float().mean().item(),
+                   length=n_tokens.mean().item(), no_end=float(np.mean([a[-1] != tok.token_to_id("<|end|>")
+                                                                        for a in answers])),
+                   kl=stats["kl"] / len(examples), logp=stats["logp"] / len(examples),
+                   clipped=stats["clipped"] / n_tokens.sum().item(), grad_norm=grad_norm.item(), lr_frac=frac,
+                   sample_s=round(t_sample, 2), step_s=round(time.time() - t0, 2))
+        if (step + 1) % cfg.eval_every == 0 and step + 1 < max_steps:
+            record(step=step + 1, dev_f1=dev_f1()[1]["f1"])
+
+    rows, s = dev_f1()
+    hours = (time.time() - t_start) / 3600
+    record(step=max_steps, dev_em=s["em"], dev_f1=s["f1"], hours=hours)
+    with open(out / f"{cfg.dev_set}.jsonl", "w") as f:
+        f.writelines(json.dumps(r) + "\n" for r in rows)
+    Path("ckpt").mkdir(exist_ok=True)
+    torch.save({"model": model.state_dict(), "model_config": asdict(mcfg), "train_config": base["train_config"],
+                "grpo_config": asdict(cfg), "step": max_steps}, Path("ckpt") / f"{run}.pt")
+    table = Path("runs/grpo.tsv")
+    if not table.exists():
+        table.write_text("run\tdate\tgit\tbase\treward\tgroup\tbeta\tlr\tsteps\thours\tdev_em\tdev_f1\tnote\n")
+    with open(table, "a") as f:
+        f.write("\t".join(map(str, [run, time.strftime("%Y-%m-%d"), git_sha(), Path(cfg.base).stem, cfg.reward,
+                                    cfg.group, cfg.beta, cfg.lr, max_steps, f"{hours:.2f}", f"{s['em']:.2f}",
+                                    f"{s['f1']:.2f}", cfg.note])) + "\n")
+    print(f"done in {hours:.2f} h: {cfg.dev_set} EM {s['em']:.2f} F1 {s['f1']:.2f}")
+
+
+if __name__ == "__main__":
+    main()

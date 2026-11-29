@@ -2,9 +2,11 @@
 
     uv run python -m pinwheel.qa ckpt/<sft run>.pt [--sets squad-val mrqa-ood squad-swap]
     uv run python -m pinwheel.qa --compare <run a> <run b> [--sets ...]
+    uv run python -m pinwheel.qa ckpt/<run>.pt --sample 16      # 16 answers per item at temperature 1: pass@k
 
 Test sets are data/tok8192/qa/<set>.jsonl (scripts/qa_data.py). A full run writes every prediction to
-runs/qa/<run>/<set>.jsonl and one row per set to runs/qa.tsv; --compare pairs two runs item by item.
+runs/qa/<run>/<set>.jsonl and one row per set to runs/qa.tsv; --compare pairs two runs item by item. With --sample
+every sample's EM and F1 go to runs/qa/<run>/<set>.sample<n>.jsonl.
 """
 
 import argparse
@@ -60,10 +62,11 @@ def score(pred, answers):
 
 
 @torch.no_grad()
-def greedy_answers(model, tok, prompts, batch_size=64, max_new_tokens=MAX_ANSWER_TOKENS):
-    """The greedy answer to every prompt (lists of token ids), up to <|end|>.
+def answer_tokens(model, tok, prompts, batch_size=64, max_new_tokens=MAX_ANSWER_TOKENS, temperature=0.0,
+                  generator=None):
+    """The answer to every prompt (lists of token ids): up to and including <|end|>, or max_new_tokens without it.
 
-    Prompts of the same length share a batch, so there is no padding to mask.
+    Greedy at temperature 0, else sampled. Prompts of the same length share a batch, so there is no padding to mask.
     """
     device = next(model.parameters()).device
     end = tok.token_to_id("<|end|>")
@@ -76,14 +79,56 @@ def greedy_answers(model, tok, prompts, batch_size=64, max_new_tokens=MAX_ANSWER
             chunk = rows[k : k + batch_size]
             x = torch.tensor([prompts[i] for i in chunk], device=device)
             steps, done = [], torch.zeros(len(chunk), dtype=torch.bool, device=device)
-            for t in model.generate(x, max_new_tokens, temperature=0):
+            for t in model.generate(x, max_new_tokens, temperature=temperature, generator=generator):
                 steps.append(t)
                 done |= t == end
                 if done.all():
                     break
             for i, ids in zip(chunk, torch.stack(steps, 1).tolist()):
-                out[i] = tok.decode(ids[: ids.index(end)] if end in ids else ids).strip()
+                out[i] = ids[: ids.index(end) + 1] if end in ids else ids
     return out
+
+
+def answer_text(tok, ids):
+    end = tok.token_to_id("<|end|>")
+    return tok.decode(ids[:-1] if ids and ids[-1] == end else ids).strip()
+
+
+def greedy_answers(model, tok, prompts, batch_size=64, max_new_tokens=MAX_ANSWER_TOKENS):
+    """The greedy answer to every prompt, as text without <|end|>."""
+    return [answer_text(tok, ids) for ids in answer_tokens(model, tok, prompts, batch_size, max_new_tokens)]
+
+
+def pass_at_k(n, c, k):
+    """The chance that k of n samples, c of them right, include a right one (the unbiased estimator of Chen et al.)."""
+    return 1.0 if n - c < k else 1.0 - math.prod((n - c - i) / (n - i) for i in range(k))
+
+
+def sample_evaluate(model, tok, items, n, batch_size=64, seed=0):
+    """n answers per item at temperature 1: one row per item with every sample's EM and F1."""
+    gen = torch.Generator(device=next(model.parameters()).device).manual_seed(seed)
+    prompts = [prompt_ids(tok, it["context"], it["question"]) for it in items]
+    ids = answer_tokens(model, tok, [p for p in prompts for _ in range(n)], batch_size, temperature=1.0, generator=gen)
+    rows = []
+    for j, it in enumerate(items):
+        scores = [score(answer_text(tok, a), it["answers"]) for a in ids[j * n : (j + 1) * n]]
+        rows.append({"id": it["id"], "subset": it.get("subset", ""), "em": [e for e, _ in scores],
+                     "f1": [f for _, f in scores]})
+    return rows
+
+
+def summarize_samples(rows, ks=(1, 2, 4, 8, 16)):
+    """Percent, macro over subsets: mean F1 of a sample, pass@k on EM, best F1 among the first k samples, and the
+    share of items whose first 8 samples all score the same F1 (a GRPO group of 8 there gives no gradient)."""
+    n = len(rows[0]["f1"])
+    ks = [k for k in ks if k <= n]
+    metrics = {"f1": lambda r: sum(r["f1"]) / n,
+               "same8": lambda r: float(len(set(r["f1"][:8])) == 1)}
+    for k in ks:
+        metrics[f"pass@{k}"] = lambda r, k=k: pass_at_k(n, int(sum(r["em"])), k)
+        metrics[f"best{k}_f1"] = lambda r, k=k: max(r["f1"][:k])
+    groups = by_subset(rows).values()
+    return {name: 100 * sum(sum(map(m, g)) / len(g) for g in groups) / len(groups) for name, m in metrics.items()}
 
 
 def load_set(name, limit=None):
@@ -166,6 +211,7 @@ def main():
     p.add_argument("--limit", type=int, help="smoke test: first n items of each set, nothing saved")
     p.add_argument("--batch_size", type=int, default=64)
     p.add_argument("--compare", nargs=2, metavar=("RUN_A", "RUN_B"))
+    p.add_argument("--sample", type=int, help="n answers per item at temperature 1 (pass@k) instead of greedy")
     args = p.parse_args()
     if args.compare:
         compare(*args.compare, sets=args.sets)
@@ -177,6 +223,18 @@ def main():
     run = Path(args.ckpt).stem
     for name in args.sets:
         t0 = time.time()
+        if args.sample:
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                rows = sample_evaluate(model, tok, load_set(name, args.limit), args.sample, args.batch_size)
+            s = summarize_samples(rows)
+            print(f"{name}: n {len(rows)} x {args.sample} samples ({time.time() - t0:.0f} s)  "
+                  + "  ".join(f"{k} {v:.2f}" for k, v in s.items()))
+            if args.limit is None:
+                out = Path("runs/qa") / run
+                out.mkdir(parents=True, exist_ok=True)
+                with open(out / f"{name}.sample{args.sample}.jsonl", "w") as f:
+                    f.writelines(json.dumps(r) + "\n" for r in rows)
+            continue
         with torch.autocast("cuda", dtype=torch.bfloat16):
             rows = evaluate(model, tok, load_set(name, args.limit), args.batch_size)
         s = summarize(rows)

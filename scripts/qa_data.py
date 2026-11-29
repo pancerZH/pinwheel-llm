@@ -3,6 +3,8 @@
     uv run python scripts/qa_data.py
 
 squad-train, squad-dev  SQuAD v1.1 train split by article: every 20th title (sorted) is dev, for tuning SFT
+squad-train-a, -b       squad-train in two halves by article (alternate sorted titles), for SFT on one and
+                        reinforcement learning or more SFT on the other (stage 5d)
 squad-val               SQuAD v1.1 validation: 48 articles the training never sees
 mrqa-ood                the six out-of-domain MRQA 2019 test sets, only passages that fit the context window
 squad-swap              squad-val questions whose answer (a year, a number or a name) is replaced throughout the
@@ -80,6 +82,13 @@ def swap(items, seed=SEED):
     return out
 
 
+def halves(items):
+    """Two lists of items whose articles alternate in sorted title order."""
+    titles = sorted({it["title"] for it in items})
+    first = set(titles[::2])
+    return [it for it in items if it["title"] in first], [it for it in items if it["title"] not in first]
+
+
 def main():
     tok = load_tokenizer(QA_DIR.parent / "tokenizer.json")
     test_fits = lambda it: len(prompt_ids(tok, it["context"], it["question"])) <= CONTEXT - MAX_ANSWER_TOKENS
@@ -96,6 +105,7 @@ def main():
         "mrqa-ood": [it for it in mrqa_ood() if test_fits(it)],
         "squad-swap": [it for it in swap(val) if test_fits(it)],
     }
+    sets["squad-train-a"], sets["squad-train-b"] = halves(sets["squad-train"])
     QA_DIR.mkdir(parents=True, exist_ok=True)
     meta = {}
     for name, items in sets.items():
