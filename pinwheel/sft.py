@@ -1,0 +1,198 @@
+"""Supervised fine-tuning for reading QA (stage 5a): SQuAD passages, the loss on the answer tokens only.
+
+    uv run python -m pinwheel.sft --base ckpt/4b-anneal-m2-10b.pt --run 5a-m2-lr3e-4 --lr 3e-4 --muon_lr 3e-4
+
+Starts from a pretrained checkpoint's weights with fresh optimizers (Muon for the blocks' matrices, AdamW for the
+rest, as in pretraining), warms up, then decays linearly to 0 over `epochs` passes of the training set. Examples of
+similar length share a batch, padded with <|pad|>; the same seed gives every base the same batches. At the end it
+answers the held-out dev set greedily, saves ckpt/<run>.pt (it loads like any checkpoint) and appends a row to
+runs/sft.tsv. The test sets are for pinwheel.qa, after the recipe is fixed on dev.
+"""
+
+import argparse
+import json
+import math
+import time
+from dataclasses import asdict, dataclass, fields
+from pathlib import Path
+
+import numpy as np
+import torch
+
+from pinwheel.model import GPT, GPTConfig
+from pinwheel.qa import answer_ids, evaluate, load_set, prompt_ids, summarize
+from pinwheel.tokenizer import load_tokenizer
+from pinwheel.train import git_sha, make_optimizers
+
+
+@dataclass
+class SFTConfig:
+    base: str = ""  # pretrained checkpoint
+    run: str = ""
+    note: str = ""
+    seed: int = 0  # batch order
+    train_set: str = "squad-train"
+    dev_set: str = "squad-dev"
+    epochs: float = 1.0
+    batch_size: int = 64  # examples per optimizer step
+    micro_batch: int = 32  # examples per forward pass
+    optimizer: str = "muon"
+    lr: float = 3e-4  # AdamW's peak: embedding and norm gains
+    muon_lr: float = 3e-4
+    weight_decay: float = 0.0
+    warmup_steps: int = 50
+    grad_clip: float = 1.0
+    eval_every: int = 250  # steps between dev answer losses
+
+
+def parse_args():
+    p = argparse.ArgumentParser()
+    for f in fields(SFTConfig):
+        p.add_argument(f"--{f.name}", type=f.type, default=f.default)
+    return SFTConfig(**vars(p.parse_args()))
+
+
+def encode(tok, items):
+    """(token ids of prompt + answer + <|end|>, index of the first answer token) per item."""
+    out = []
+    for it in items:
+        prompt = prompt_ids(tok, it["context"], it["question"])
+        out.append((prompt + answer_ids(tok, it["answers"][0]), len(prompt)))
+    return out
+
+
+def epoch_batches(examples, batch_size, rng, window=50):
+    """One pass in batches: shuffled, then sorted by length within runs of `window` batches, so little is padded."""
+    order = rng.permutation(len(examples))
+    span = batch_size * window
+    out = []
+    for k in range(0, len(order), span):
+        chunk = sorted(order[k : k + span].tolist(), key=lambda i: len(examples[i][0]))
+        out += [chunk[j : j + batch_size] for j in range(0, len(chunk), batch_size)]
+    rng.shuffle(out)
+    return out
+
+
+def collate(examples, rows, pad, device):
+    """Inputs and targets (B, T); every target is -100 (ignored) except the answer tokens and <|end|>."""
+    T = max(len(examples[i][0]) for i in rows) - 1
+    x = torch.full((len(rows), T), pad, dtype=torch.long)
+    y = torch.full((len(rows), T), -100, dtype=torch.long)
+    for r, i in enumerate(rows):
+        ids, start = examples[i]
+        ids = torch.tensor(ids)
+        x[r, : len(ids) - 1] = ids[:-1]
+        y[r, start - 1 : len(ids) - 1] = ids[start:]  # position j predicts token j + 1
+    return x.to(device), y.to(device)
+
+
+def answer_loss(model, examples, rows, micro_batch, pad, device):
+    """Summed cross-entropy over the answer tokens of `rows`, and how many tokens that is."""
+    total, n = torch.zeros((), device=device), 0
+    for k in range(0, len(rows), micro_batch):
+        x, y = collate(examples, rows[k : k + micro_batch], pad, device)
+        total = total + model(x, y, reduction="none").sum()
+        n += int((y != -100).sum())
+    return total, n
+
+
+def lr_frac(step, cfg, max_steps):
+    if step < cfg.warmup_steps:
+        return (step + 1) / cfg.warmup_steps
+    return (max_steps - step) / max(1, max_steps - cfg.warmup_steps)
+
+
+def main():
+    cfg = parse_args()
+    torch.manual_seed(cfg.seed)
+    rng = np.random.default_rng(cfg.seed)
+    torch.set_float32_matmul_precision("high")
+    device = "cuda"
+
+    base = torch.load(cfg.base, map_location=device, weights_only=True)
+    mcfg = GPTConfig(**base["model_config"])
+    model = GPT(mcfg).to(device)
+    model.load_state_dict(base["model"])
+    tok = load_tokenizer(Path(base["train_config"]["data_dir"]).parent / "tokenizer.json")
+    pad = tok.token_to_id("<|pad|>")
+    train = encode(tok, load_set(cfg.train_set))
+    dev_items = load_set(cfg.dev_set)
+    dev = encode(tok, dev_items)
+    max_steps = round(cfg.epochs * math.ceil(len(train) / cfg.batch_size))
+    plan = []
+    while len(plan) < max_steps:
+        plan += epoch_batches(train, cfg.batch_size, rng)
+    params = list(model.parameters())
+    optimizers = make_optimizers(model, cfg)
+
+    run = cfg.run or time.strftime("sft-%Y%m%d-%H%M%S")
+    out = Path("runs") / run
+    out.mkdir(parents=True, exist_ok=False)
+    (out / "config.json").write_text(json.dumps(
+        {"sft": asdict(cfg), "model": asdict(mcfg), "base_train": base["train_config"], "git": git_sha()}, indent=2))
+    log = open(out / "log.jsonl", "a")
+    autocast = torch.autocast("cuda", dtype=torch.bfloat16)
+    print(f"run {run}: {len(train)} examples, {max_steps} steps of {cfg.batch_size} ({cfg.epochs} epochs)")
+
+    def record(**r):
+        log.write(json.dumps(r) + "\n")
+        log.flush()
+        print("  ".join(f"{k} {v:.4g}" if isinstance(v, float) else f"{k} {v}" for k, v in r.items()))
+
+    def dev_loss():
+        with torch.no_grad(), autocast:
+            total, n = answer_loss(model, dev, list(range(len(dev))), cfg.micro_batch, pad, device)
+        return total.item() / n
+
+    t_start = time.time()
+    last_dev_loss = dev_loss()
+    record(step=0, dev_loss=last_dev_loss)
+    for step in range(max_steps):
+        frac = lr_frac(step, cfg, max_steps)
+        for opt in optimizers:
+            for group in opt.param_groups:
+                group["lr"] = group["base_lr"] * frac
+        t0 = time.time()
+        rows = plan[step]
+        n_answer = sum(len(train[i][0]) - train[i][1] for i in rows)
+        loss_sum, n_tokens = torch.zeros((), device=device), 0
+        for k in range(0, len(rows), cfg.micro_batch):
+            x, y = collate(train, rows[k : k + cfg.micro_batch], pad, device)
+            with autocast:
+                loss = model(x, y, reduction="none").sum()
+            (loss / n_answer).backward()  # the mean over the whole batch's answer tokens
+            loss_sum += loss.detach()
+            n_tokens += x.numel()
+        grad_norm = torch.nn.utils.clip_grad_norm_(params, cfg.grad_clip)
+        for opt in optimizers:
+            opt.step()
+            opt.zero_grad(set_to_none=True)
+        if step % 10 == 0:
+            record(step=step, loss=loss_sum.item() / n_answer, lr_frac=frac, grad_norm=grad_norm.item(),
+                   tok_per_s=round(n_tokens / (time.time() - t0)))
+        if (step + 1) % cfg.eval_every == 0 or step + 1 == max_steps:
+            last_dev_loss = dev_loss()
+            record(step=step + 1, dev_loss=last_dev_loss)
+
+    with autocast:
+        rows = evaluate(model, tok, dev_items)
+    s = summarize(rows)
+    hours = (time.time() - t_start) / 3600
+    record(step=max_steps, dev_em=s["em"], dev_f1=s["f1"], hours=hours)
+    with open(out / f"{cfg.dev_set}.jsonl", "w") as f:
+        f.writelines(json.dumps(r) + "\n" for r in rows)
+    Path("ckpt").mkdir(exist_ok=True)
+    torch.save({"model": model.state_dict(), "model_config": asdict(mcfg), "train_config": base["train_config"],
+                "sft_config": asdict(cfg), "step": max_steps}, Path("ckpt") / f"{run}.pt")
+    table = Path("runs/sft.tsv")
+    if not table.exists():
+        table.write_text("run\tdate\tgit\tbase\tepochs\tlr\tmuon_lr\tsteps\thours\tdev_loss\tdev_em\tdev_f1\tnote\n")
+    with open(table, "a") as f:
+        f.write("\t".join(map(str, [run, time.strftime("%Y-%m-%d"), git_sha(), Path(cfg.base).stem, cfg.epochs,
+                                    cfg.lr, cfg.muon_lr, max_steps, f"{hours:.2f}", f"{last_dev_loss:.4f}",
+                                    f"{s['em']:.2f}", f"{s['f1']:.2f}", cfg.note])) + "\n")
+    print(f"done in {hours:.2f} h: {cfg.dev_set} EM {s['em']:.2f} F1 {s['f1']:.2f}")
+
+
+if __name__ == "__main__":
+    main()
