@@ -701,6 +701,9 @@ def build_tree_payload(runs_dir: Path, ckpt_dir: Path, spec_path: Path) -> dict:
         for p in sorted(runs_dir.iterdir()):
             if not p.is_dir() or p.name == "bench" or p.name in results or p.name in cataloged:
                 continue
+            cfg_path = p / "config.json"
+            if cfg_path.exists() and "sft" in json.loads(cfg_path.read_text(encoding="utf-8")):
+                continue  # fine-tuning (pinwheel/sft.py), not pretraining: it never reaches results.tsv
             if (p / "log.jsonl").exists():
                 log_info = parse_log(p / "log.jsonl")
                 in_progress.append(

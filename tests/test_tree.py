@@ -472,3 +472,24 @@ def test_group_of_only_rejected_runs_is_rejected(tmp_path):
     nodes = tree_mod.build_tree_payload(runs_dir, ckpt_dir, spec)["nodes"]
     assert nodes["grp-dead"]["status"] == "rejected" and nodes["grp-dead"]["is_group"]
     assert nodes["grp-mixed"]["status"] == "group"
+
+
+def test_fine_tuning_runs_are_not_listed_as_in_progress(tmp_path):
+    runs_dir = tmp_path / "runs"
+    ckpt_dir = tmp_path / "ckpt"
+    runs_dir.mkdir()
+    tsv_lines = [
+        "\t".join(["run_id", "date", "git_sha", "change", "params", "tokens", "wall_h", "val_bpb", "hellaswag", "notes"]),
+        "\t".join(["v0", "2026-11-24", "aaa", "v0", "50.7M", "1000M", "1.64", "1.1212", "0.2758", ""]),
+    ]
+    (runs_dir / "results.tsv").write_text("\n".join(tsv_lines) + "\n", encoding="utf-8")
+    _write_run(runs_dir, ckpt_dir, "v0")
+    _write_run(runs_dir, ckpt_dir, "running", log_rows=[{"step": 100, "tokens": 1e7, "loss": 4.0}])
+    sft = runs_dir / "sft-run"
+    sft.mkdir()
+    (sft / "config.json").write_text(json.dumps({"sft": {"base": "ckpt/v0.pt"}}), encoding="utf-8")
+    (sft / "log.jsonl").write_text(json.dumps({"step": 0, "dev_loss": 1.0}) + "\n", encoding="utf-8")
+    spec = tmp_path / "tree.toml"
+    spec.write_text('[nodes."v0"]\nstatus = "root"\n', encoding="utf-8")
+    payload = tree_mod.build_tree_payload(runs_dir, ckpt_dir, spec)
+    assert [r["run_id"] for r in payload["in_progress"]] == ["running"]
