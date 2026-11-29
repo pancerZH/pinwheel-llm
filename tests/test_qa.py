@@ -6,7 +6,7 @@ import torch
 
 from pinwheel.model import GPT, GPTConfig
 from pinwheel.qa import answer_ids, f1, greedy_answers, normalize, prompt_ids, score
-from pinwheel.sft import collate, encode, epoch_batches
+from pinwheel.sft import answer_nll, collate, encode, epoch_batches
 from pinwheel.tokenizer import train_tokenizer
 
 sys.path.insert(0, str(Path(__file__).parent.parent / "scripts"))
@@ -86,3 +86,16 @@ def test_swap_moves_the_answer_and_keeps_its_kind():
     assert a["context"] == "The Carolina Panthers won in 2016." and a["subset"] == "name"
     assert a["orig_answers"] == ["Denver Broncos", "Denver Broncos"]
     assert out["c-swap"]["answers"] == ["2001"] and out["c-swap"]["context"] == "It was 2001."
+
+
+def test_answer_nll_equals_the_full_loss_on_the_answer_tokens():
+    tok = tokenizer()
+    torch.manual_seed(0)
+    cfg = GPTConfig(vocab_size=tok.get_vocab_size(), n_layer=2, n_head=2, n_kv_head=1, d_model=32, d_ff=64,
+                    max_seq_len=64, emb_std=0.02, zero_init=False)
+    model = GPT(cfg)
+    items = [{"context": "The game.", "question": "Who?", "answers": ["Denver Broncos"]},
+             {"context": "Santa Clara is near.", "question": "Where?", "answers": ["Santa Clara"]}]
+    x, y = collate(encode(tok, items), [0, 1], tok.token_to_id("<|pad|>"), "cpu")
+    full = model(x, y, reduction="none").sum()  # ignored targets add 0
+    assert torch.allclose(answer_nll(model, x, y), full, rtol=1e-5)

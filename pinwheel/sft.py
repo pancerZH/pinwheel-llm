@@ -18,6 +18,7 @@ from pathlib import Path
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 
 from pinwheel.model import GPT, GPTConfig
 from pinwheel.qa import answer_ids, evaluate, load_set, prompt_ids, summarize
@@ -35,7 +36,7 @@ class SFTConfig:
     dev_set: str = "squad-dev"
     epochs: float = 1.0
     batch_size: int = 64  # examples per optimizer step
-    micro_batch: int = 32  # examples per forward pass
+    micro_batch: int = 16  # examples per forward pass (32 nearly fills 16 GB on 1k-token passages, uncompiled)
     optimizer: str = "muon"
     lr: float = 3e-4  # AdamW's peak: embedding and norm gains
     muon_lr: float = 3e-4
@@ -86,12 +87,19 @@ def collate(examples, rows, pad, device):
     return x.to(device), y.to(device)
 
 
+def answer_nll(model, x, y):
+    """Summed cross-entropy over the answer tokens; the output head runs only where a target is kept."""
+    keep = y != -100
+    logits = F.linear(model.hidden(x)[keep], model.tok_emb.weight)
+    return F.cross_entropy(logits.float(), y[keep], reduction="sum")
+
+
 def answer_loss(model, examples, rows, micro_batch, pad, device):
     """Summed cross-entropy over the answer tokens of `rows`, and how many tokens that is."""
     total, n = torch.zeros((), device=device), 0
     for k in range(0, len(rows), micro_batch):
         x, y = collate(examples, rows[k : k + micro_batch], pad, device)
-        total = total + model(x, y, reduction="none").sum()
+        total = total + answer_nll(model, x, y)
         n += int((y != -100).sum())
     return total, n
 
@@ -137,7 +145,7 @@ def main():
     def record(**r):
         log.write(json.dumps(r) + "\n")
         log.flush()
-        print("  ".join(f"{k} {v:.4g}" if isinstance(v, float) else f"{k} {v}" for k, v in r.items()))
+        print("  ".join(f"{k} {v:.4g}" if isinstance(v, float) else f"{k} {v}" for k, v in r.items()), flush=True)
 
     def dev_loss():
         with torch.no_grad(), autocast:
@@ -159,7 +167,7 @@ def main():
         for k in range(0, len(rows), cfg.micro_batch):
             x, y = collate(train, rows[k : k + cfg.micro_batch], pad, device)
             with autocast:
-                loss = model(x, y, reduction="none").sum()
+                loss = answer_nll(model, x, y)
             (loss / n_answer).backward()  # the mean over the whole batch's answer tokens
             loss_sum += loss.detach()
             n_tokens += x.numel()

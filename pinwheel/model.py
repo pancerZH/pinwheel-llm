@@ -214,6 +214,21 @@ class GPT(nn.Module):
         through the loop than cfg.n_loop (training with a random number of passes).
         """
         T = idx.size(1)
+        x, cos, sin = self._trunk(idx, caches, n_loop)
+        logits = F.linear(self.norm(x), self.tok_emb.weight)  # tied: the output head is the embedding
+        if targets is None:
+            return logits
+        losses = [self._loss(logits, targets, reduction)]
+        for k, module in enumerate(self.mtp if mtp else [], start=1):
+            n = T - k
+            x = module(x[:, :n], self.tok_emb(targets[:, k - 1 : k - 1 + n]),
+                       None if cos is None else cos[:n], None if sin is None else sin[:n])
+            losses.append(self._loss(F.linear(module.norm(x), self.tok_emb.weight), targets[:, k:], reduction))
+        return losses if mtp else losses[0]
+
+    def _trunk(self, idx, caches=None, n_loop=None):
+        """The residual stream after the last block, and the RoPE tables of these positions."""
+        T = idx.size(1)
         pos = caches[0].pos if caches else 0
         x = self.tok_emb(idx)
         if self.pos_emb is None:
@@ -226,16 +241,11 @@ class GPT(nn.Module):
             if loop is not None:
                 x = x + self.loop_emb[loop]
             x = self.blocks[b](x, cos, sin, caches[i] if caches else None)
-        logits = F.linear(self.norm(x), self.tok_emb.weight)  # tied: the output head is the embedding
-        if targets is None:
-            return logits
-        losses = [self._loss(logits, targets, reduction)]
-        for k, module in enumerate(self.mtp if mtp else [], start=1):
-            n = T - k
-            x = module(x[:, :n], self.tok_emb(targets[:, k - 1 : k - 1 + n]),
-                       None if cos is None else cos[:n], None if sin is None else sin[:n])
-            losses.append(self._loss(F.linear(module.norm(x), self.tok_emb.weight), targets[:, k:], reduction))
-        return losses if mtp else losses[0]
+        return x, cos, sin
+
+    def hidden(self, idx):
+        """The final normalized hidden states (B, T, d_model); the logits are these times the embedding."""
+        return self.norm(self._trunk(idx)[0])
 
     @staticmethod
     def _loss(logits, targets, reduction):
