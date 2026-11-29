@@ -33,7 +33,7 @@ from tree import _serve_single_file, resolve_cooldown_offset_tokens  # scripts/ 
 
 # The page starts on the first run that exists; "-stable" names a stable checkpoint of a run.
 RUNS = (
-    "4a-v1-10b", "2e-stack-1b", "2e-muon-1b", "3a-mtp1-1b-5080",
+    "4b-anneal-m2-10b", "4a-v1-10b", "2e-stack-1b", "2e-muon-1b", "3a-mtp1-1b-5080",
     "3d-cont-v0-200m", "3d-upcycle-loop2-200m", "3d-cont-v0-347m-5080",
     "2e-zeroinit-emb002-300m-5080", "2e-emb002-300m", "3a-mtp1-300m-5080",
     "3b-l10-loop2-300m", "3b-l6-300m", "3b-l6-loop2-300m", "3b-l6-randloop-300m", "2b-wsd-lr2e-3", "2b-wsd-1b", "2b-wsd-1b-stable", "2b-wsd-lr2.8e-3",
