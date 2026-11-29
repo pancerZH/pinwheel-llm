@@ -16,6 +16,7 @@ from pathlib import Path
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 
 from pinwheel.bench import append_bench_row, run_benchmarks
 from pinwheel.data import TokenData
@@ -66,6 +67,11 @@ class TrainConfig:
     save_stable_at: float = 0.0  # optional token count to save ckpt/<run>-stable.pt (with optimizer)
     cooldown_from: str = ""  # load model + optimizer from a stable ckpt and run a pure cooldown
     init_from: str = ""  # start from a ckpt's weights (fresh optimizer, usual schedule); new loop_emb / mtp stay at init
+    # Online logit distillation (stage 4c): a frozen teacher with the same tokenizer reads every batch, and the loss
+    # becomes (1 - kd_weight) * next-token cross-entropy + kd_weight * KL(teacher || student) at kd_temp.
+    teacher: str = ""
+    kd_weight: float = 0.5
+    kd_temp: float = 1.0
     # Every ckpt_every tokens, save ckpt/<run>-<tokens>M.pt with everything needed to go on: weights, optimizer,
     # step, RNG states (so the data order continues as if never stopped). resume continues the run from one,
     # with the same flags; these checkpoints also serve as cooldown_from branch points.
@@ -151,6 +157,26 @@ def update_averages(averages, params, n):
             torch._foreach_copy_(avg, params)
         else:
             torch._foreach_lerp_(avg, params, 1.0 / n if decay is None else 1.0 - decay)
+
+
+def distill_loss(logits, teacher_logits, targets, temp=1.0):
+    """The next-token cross-entropy and KL(teacher || student), both averaged over positions. Both distributions are
+    softened by temp and the KL is scaled by temp^2 (Hinton et al. 2015), so its gradient keeps its size."""
+    logits = logits.float().flatten(0, 1)
+    ce = F.cross_entropy(logits, targets.reshape(-1))
+    s = F.log_softmax(logits / temp, dim=-1)
+    t = F.log_softmax(teacher_logits.float().flatten(0, 1) / temp, dim=-1)
+    return ce, (t.exp() * (t - s)).sum(-1).mean() * temp**2
+
+
+def load_teacher(path, vocab_size, device):
+    """A frozen model rebuilt from a checkpoint's own config; its vocabulary must be the student's."""
+    ckpt = torch.load(path, map_location=device, weights_only=True)
+    teacher = GPT(GPTConfig(**ckpt["model_config"])).to(device)
+    teacher.load_state_dict(ckpt["model"])
+    if teacher.cfg.vocab_size != vocab_size:
+        raise ValueError(f"{path} has a vocabulary of {teacher.cfg.vocab_size}, the student {vocab_size}")
+    return teacher.eval().requires_grad_(False)
 
 
 def load_weights(model, path):
@@ -248,6 +274,12 @@ def main():
         assert not cfg.cooldown_from, "init_from and cooldown_from do not combine"
         new = load_weights(model, cfg.init_from)
         print(f"init_from {cfg.init_from}" + (f" (new: {', '.join(new)})" if new else ""))
+    teacher = None
+    if cfg.teacher:
+        assert not cfg.mtp, "teacher and mtp do not combine"
+        teacher = load_teacher(cfg.teacher, mcfg.vocab_size, device)
+        print(f"teacher {cfg.teacher} ({teacher.num_params() / 1e6:.1f}M params), kd_weight {cfg.kd_weight}, "
+              f"kd_temp {cfg.kd_temp}")
     params = list(model.parameters())
     optimizers = make_optimizers(model, cfg)
     start, hours_before, resumed = 0, 0.0, None
@@ -274,6 +306,9 @@ def main():
                 opt.load_state_dict(state)
         print(f"cooldown_from {cfg.cooldown_from} (step {ckpt.get('step', '?')}, tokens {ckpt.get('tokens', '?')})")
     train_model = torch.compile(model) if cfg.compile else model
+    if teacher is not None:
+        teacher_model = torch.compile(teacher) if cfg.compile else teacher
+        distill = torch.compile(distill_loss) if cfg.compile else distill_loss
     averages = {name: (decay, [torch.empty_like(p) for p in params])
                 for name, decay in tail_averages(cfg.tail_avg).items()}
 
@@ -338,12 +373,18 @@ def main():
         if step % cfg.log_every == 0:
             torch.cuda.synchronize()  # the CPU runs ahead of the GPU: drain earlier steps so only this one is timed
         t0 = time.time()
-        loss_sum, mtp_sum = torch.zeros((), device=device), torch.zeros((), device=device)
+        loss_sum, mtp_sum, kd_sum = (torch.zeros((), device=device) for _ in range(3))
         for _ in range(accum):
             x, y = fixed or data.random_batch(cfg.micro_batch, cfg.seq_len, device)
             loop = {"n_loop": loop_rng.randint(cfg.loop_min, cfg.n_loop)} if cfg.loop_min else {}
             with autocast:
-                if cfg.mtp:
+                if teacher is not None:
+                    with torch.no_grad():
+                        teacher_logits = teacher_model(x)
+                    loss, kd = distill(train_model(x), teacher_logits, y, cfg.kd_temp)
+                    total = (1 - cfg.kd_weight) * loss + cfg.kd_weight * kd
+                    kd_sum += kd.detach()
+                elif cfg.mtp:
                     loss, *mtp_losses = train_model(x, y, mtp=True, **loop)
                     mtp_loss = sum(mtp_losses) / cfg.mtp
                     total = loss + cfg.mtp_weight * mtp_loss
@@ -351,7 +392,7 @@ def main():
                 else:
                     loss = total = train_model(x, y, **loop)
             (total / accum).backward()
-            loss_sum += loss.detach()  # the next-token loss alone, comparable with runs without MTP
+            loss_sum += loss.detach()  # the next-token loss alone, comparable with runs without MTP or a teacher
         grad_norm = torch.nn.utils.clip_grad_norm_(params, cfg.grad_clip)
         for opt in optimizers:
             opt.step()
@@ -372,6 +413,8 @@ def main():
             torch.cuda.synchronize()
             tok_per_s = cfg.batch_tokens / (time.time() - t0)
             extra = {"mtp_loss": (mtp_sum / accum).item()} if cfg.mtp else {}
+            if teacher is not None:
+                extra["kd_loss"] = (kd_sum / accum).item()
             record(step=step, tokens=(step + 1) * cfg.batch_tokens, loss=(loss_sum / accum).item(), **extra,
                    lr=lr, grad_norm=grad_norm.item(), tok_per_s=round(tok_per_s),
                    mfu=tok_per_s * flops_per_token / (cfg.peak_tflops * 1e12))

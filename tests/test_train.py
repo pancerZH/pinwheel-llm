@@ -1,4 +1,4 @@
-from dataclasses import replace
+from dataclasses import asdict, replace
 
 import pytest
 import torch
@@ -9,7 +9,8 @@ import random
 
 import numpy as np
 
-from pinwheel.train import load_weights, rng_state, set_rng_state, tail_averages, trim_logs, update_averages
+from pinwheel.train import (distill_loss, load_teacher, load_weights, rng_state, set_rng_state, tail_averages, trim_logs,
+                            update_averages)
 
 
 def test_tail_averages_parses_ema_decays_and_uniform():
@@ -71,3 +72,30 @@ def test_trim_logs_keeps_what_came_before_the_checkpoint(tmp_path):
     kept = [json.loads(line) for line in (tmp_path / "log.jsonl").read_text().splitlines()]
     assert kept == lines[:3]  # the eval at step 100 ran before the checkpoint; step 100's training after it
     assert (tmp_path / "samples.md").read_text() == "## step 100\n\n- a\n\n"
+
+
+def test_distill_loss_is_the_cross_entropy_and_the_kl_to_the_teacher():
+    torch.manual_seed(0)
+    student, teacher = torch.randn(2, 5, 7), torch.randn(2, 5, 7)
+    targets = torch.randint(0, 7, (2, 5))
+    ce, kd = distill_loss(student, teacher, targets)
+    assert torch.allclose(ce, torch.nn.functional.cross_entropy(student.view(-1, 7), targets.view(-1)))
+    p = torch.distributions.Categorical(logits=teacher.view(-1, 7))
+    q = torch.distributions.Categorical(logits=student.view(-1, 7))
+    assert torch.allclose(kd, torch.distributions.kl_divergence(p, q).mean())
+    assert distill_loss(teacher, teacher, targets)[1].abs() < 1e-6  # nothing to learn from an identical teacher
+    # temperature: the KL of the softened distributions, times temp^2
+    p2, q2 = (torch.distributions.Categorical(logits=z.view(-1, 7) / 2) for z in (teacher, student))
+    assert torch.allclose(distill_loss(student, teacher, targets, temp=2)[1], 4 * torch.distributions.kl_divergence(p2, q2).mean())
+
+
+def test_load_teacher_rebuilds_a_frozen_model_from_its_checkpoint(tmp_path):
+    cfg = GPTConfig(vocab_size=64, n_layer=2, n_head=2, n_kv_head=1, d_model=16, d_ff=32, max_seq_len=8)
+    model = GPT(cfg)
+    torch.save({"model": model.state_dict(), "model_config": asdict(cfg)}, tmp_path / "t.pt")
+    teacher = load_teacher(tmp_path / "t.pt", 64, "cpu")
+    idx = torch.randint(0, 64, (1, 8))
+    assert torch.equal(teacher(idx), model(idx))
+    assert not teacher.training and not any(p.requires_grad for p in teacher.parameters())
+    with pytest.raises(ValueError):
+        load_teacher(tmp_path / "t.pt", 128, "cpu")
