@@ -10,20 +10,32 @@
   body { font: 15px/1.55 system-ui, sans-serif; max-width: 760px; margin: 2em auto; padding: 0 1em; color: #222; }
   h1 { font-size: 1.6em; margin-bottom: .2em; }
   textarea, input[type=text] { width: 100%; box-sizing: border-box; font: inherit; padding: .5em; }
-  textarea { height: 12em; }
+  textarea { height: 11em; }
   label { display: block; margin-top: .8em; }
   fieldset { border: 1px solid #ddd; margin-top: 1em; }
   button { font: inherit; padding: .45em 1.4em; margin-top: .8em; }
+  .chips button { font-size: .88em; padding: .2em .7em; margin: .3em .3em 0 0; }
   #answer { font-size: 1.35em; font-weight: 600; margin: .8em 0 .2em; min-height: 1.5em; }
   .note, footer { color: #666; font-size: .9em; }
+  .guide { background: #f6f6f4; padding: .6em 1em; border-radius: 6px; font-size: .93em; }
+  .guide p { margin: .3em 0; }
   footer { margin-top: 2.5em; border-top: 1px solid #eee; padding-top: 1em; }
 </style>
 </head>
 <body>
 <h1>A 50M-parameter reader, running in your browser</h1>
 <p>A small language model trained from scratch in <a href="https://github.com/pancerZH/pinwheel-llm">pinwheel-llm</a>,
-fine-tuned on SQuAD to answer a question by copying a short span from the passage. It runs on your CPU with llama.cpp
-compiled to WebAssembly (<a href="https://github.com/ngxson/wllama">wllama</a>); nothing is sent to a server.</p>
+then fine-tuned to answer a question about a passage by copying a short span from it. It runs on your CPU with
+llama.cpp compiled to WebAssembly (<a href="https://github.com/ngxson/wllama">wllama</a>); nothing is sent to a server.</p>
+
+<div class="guide">
+  <p><b>Good questions</b> have a short answer written in the passage: who, what, when, where, how many / much / long.
+  Lower case and no question mark are fine.</p>
+  <p><b>Out of its reach:</b> lists ("which countries…"), reasoning or summarizing, yes/no questions, anything the
+  passage does not say. It tries to say when the answer is not there, and when it is unsure, but it often still
+  guesses with confidence (the last questions of each example show all three). It is a 50M model: it gets about one
+  SQuAD question in three wrong.</p>
+</div>
 
 <fieldset>
   <legend>Model (downloaded when you first ask, then cached by the browser)</legend>
@@ -31,31 +43,66 @@ compiled to WebAssembly (<a href="https://github.com/ngxson/wllama">wllama</a>);
   <label><input type="radio" name="model" value="q8_0"> q8_0, 54 MB: as accurate as the unquantized model</label>
 </fieldset>
 
-<label>Passage (English, up to about 700 words)
-<textarea id="context">The Rhine is a European river that begins in the Swiss canton of Graubünden in the southeastern Swiss Alps, forms part of the Swiss-Austrian, Swiss-Liechtenstein, Swiss-German and then the Franco-German border, then flows through the German Rhineland and the Netherlands and eventually empties into the North Sea. It is about 1,230 kilometres long.</textarea></label>
-<label>Question <input type="text" id="question" value="Where does the Rhine empty into?"></label>
+<p class="chips">Examples: <span id="examples"></span></p>
+<label>Passage (English, up to about 700 words) <textarea id="context"></textarea></label>
+<label>Question <input type="text" id="question"></label>
+<p class="chips">Try: <span id="suggestions"></span></p>
 <button id="ask">Answer</button>
 <div id="answer"></div>
+<div id="detail" class="note"></div>
 <div id="timing" class="note"></div>
 <p id="status" class="note"></p>
 
 <footer>
-  <p>The model only reads: it answers with words from the passage and knows little beyond it. If the passage does not
-  contain the answer, it still picks something. On the SQuAD validation set it gets about 72 F1; quantization costs
-  q4_0 about 0.7.</p>
-  <p>Model weights (<a href="models/pinwheel-50m-reading-qa-q4_0.gguf">q4_0</a>,
-  <a href="models/pinwheel-50m-reading-qa-q8_0.gguf">q8_0</a>, GGUF) are licensed under
+  <p>Fine-tuned on SQuAD 2.0 (including its unanswerable questions) and the paragraph questions of Natural Questions
+  and HotpotQA. On the SQuAD validation set it gets about 71 F1 (70 with q4_0); on six other reading-comprehension
+  sets (biology, fiction, exams, …) about 40. It refuses about a third of SQuAD's unanswerable questions and 2–3% of
+  the answerable ones.</p>
+  <p>Model weights (<a href="models/pinwheel-50m-reader-q4_0.gguf">q4_0</a>,
+  <a href="models/pinwheel-50m-reader-q8_0.gguf">q8_0</a>, GGUF) are licensed under
   <a href="https://creativecommons.org/licenses/by-sa/4.0/">CC BY-SA 4.0</a>. The base model was pretrained on
-  FineWeb-Edu, Cosmopedia v2 and FineMath (Hugging Face, ODC-By 1.0) and fine-tuned on SQuAD v1.1 (Rajpurkar et al.,
-  CC BY-SA 4.0). Code: Apache-2.0. wllama and coi-serviceworker: MIT (<a href="LICENSES.txt">licenses</a>).</p>
+  FineWeb-Edu, Cosmopedia v2 and FineMath (Hugging Face, ODC-By 1.0) and fine-tuned on SQuAD 2.0 (Rajpurkar et al.,
+  CC BY-SA 4.0), Natural Questions (Kwiatkowski et al., CC BY-SA 3.0) and HotpotQA (Yang et al., CC BY-SA 4.0), the
+  last two as distributed by the MRQA 2019 shared task. Code: Apache-2.0. wllama and coi-serviceworker: MIT
+  (<a href="LICENSES.txt">licenses</a>).</p>
 </footer>
 
 <script type="module">
 import { Wllama } from './wllama/wllama.js';
 
+const EXAMPLES = [
+  { name: 'River',
+    passage: 'The Rhine is a European river that begins in the Swiss canton of Graubünden in the southeastern Swiss Alps, forms part of the Swiss-Austrian, Swiss-Liechtenstein, Swiss-German and then the Franco-German border, then flows through the German Rhineland and the Netherlands and eventually empties into the North Sea. It is about 1,230 kilometres long.',
+    questions: ['Where does the Rhine begin?', 'which sea does the rhine flow into', 'How long is the Rhine?',
+                'Which country does the Rhine end in?', 'What is the capital of the Netherlands?'] },
+  { name: 'Scientist',
+    passage: 'Marie Curie was a physicist and chemist who was born in Warsaw in 1867. She moved to Paris in 1891 to study at the University of Paris, where she met the physicist Pierre Curie, whom she married in 1895. In 1903 the couple shared the Nobel Prize in Physics with Henri Becquerel for their work on radioactivity. In 1911 she won a second Nobel Prize, this time in Chemistry, for the discovery of the elements polonium and radium.',
+    questions: ['where was marie curie born', 'Who did Marie Curie marry?', 'Which elements did she discover?',
+                'When did Marie Curie die?'] },
+  { name: 'Town fair (made up, so it must read)',
+    passage: 'The town of Millbrook holds its harvest fair every October. This year the fair opens on Friday, October 12, and runs for three days on the old football ground next to the river. Tickets cost 8 dollars for adults and are free for children under 12. The main event is the pumpkin contest, won last year by Ana Silva with a pumpkin that weighed 410 kilograms. Parking is limited, so visitors are asked to come by bus.',
+    questions: ['When does the fair open?', 'how much is an adult ticket', 'Who won the pumpkin contest last year?',
+                'What time does the fair close?', 'Who is the mayor of Millbrook?'] },
+];
 const $ = (id) => document.getElementById(id);
 const MAX_ANSWER = 32, N_CTX = 1024;
+const NO_ANSWER = 576;  // ' un', the first token of 'unanswerable', the answer it was trained to give when there is none
+const SURE_NONE = 0.9, UNSURE = 0.4;  // thresholds on P(first token = NO_ANSWER), chosen on the test sets
 let wllama = null, loaded = null;
+
+function button(text, onclick) {
+  const b = document.createElement('button');
+  b.textContent = text;
+  b.onclick = onclick;
+  return b;
+}
+function showExample(ex) {
+  $('context').value = ex.passage;
+  $('question').value = ex.questions[0];
+  $('suggestions').replaceChildren(...ex.questions.map((q) => button(q, () => { $('question').value = q; $('ask').click(); })));
+}
+$('examples').replaceChildren(...EXAMPLES.map((ex) => button(ex.name, () => showExample(ex))));
+showExample(EXAMPLES[0]);
 
 async function load(model) {
   if (loaded === model) return;
@@ -63,7 +110,7 @@ async function load(model) {
   loaded = null;
   wllama = new Wllama({ default: './wllama/wllama.wasm' });
   const t0 = performance.now();
-  await wllama.loadModelFromUrl(`./models/pinwheel-50m-reading-qa-${model}.gguf`, {
+  await wllama.loadModelFromUrl(`./models/pinwheel-50m-reader-${model}.gguf`, {
     n_ctx: N_CTX, n_batch: N_CTX, n_gpu_layers: 0, warmup: true,
     progressCallback: ({ loaded: done, total }) => {
       $('status').textContent = `Downloading ${model}: ${Math.round(100 * done / total)}%`;
@@ -74,28 +121,45 @@ async function load(model) {
     `${wllama.getNumThreads()} thread(s).`;
 }
 
-// The prompt template the model was fine-tuned on (pinwheel.qa).
+// The prompt template the model was fine-tuned on (pinwheel.qa). The greedy answer comes with the probability that
+// it starts 'unanswerable'; if it does, a second pass bans that start to get the best answer from the passage.
 async function answer(context, question) {
   const prompt = `<|bos|><|user|>${context}\n\nQuestion: ${question}<|end|><|assistant|>`;
   const n = (await wllama.tokenize(prompt)).length;
   if (n + MAX_ANSWER > N_CTX) throw new Error(`The passage is too long: ${n} tokens, the limit is ${N_CTX - MAX_ANSWER}.`);
   const t = performance.now();
-  const r = await wllama.createCompletion({ prompt, max_tokens: MAX_ANSWER, temperature: 0, top_k: 1 });
-  return { text: r.choices[0].text.trim(), ms: performance.now() - t, timings: r.timings };
+  const greedy = { prompt, max_tokens: MAX_ANSWER, temperature: 0, top_k: 1 };
+  const r = await wllama.createCompletion({ ...greedy, logprobs: 5 });
+  const first = r.choices[0].logprobs?.content?.[0];
+  const top = first?.top_logprobs?.find((x) => x.id === NO_ANSWER);
+  const pNone = top ? Math.exp(top.logprob) : 0;
+  let text = r.choices[0].text.trim(), tm = r.timings;
+  if (first?.id === NO_ANSWER) {  // it would refuse: what does the passage offer instead?
+    const r2 = await wllama.createCompletion({ ...greedy, logit_bias: { [NO_ANSWER]: -100 } });
+    text = r2.choices[0].text.trim();
+  }
+  return { text, pNone, ms: performance.now() - t, timings: tm };
 }
 
 $('ask').onclick = async () => {
   $('ask').disabled = true;
-  $('answer').textContent = '';
-  $('timing').textContent = '';
+  for (const id of ['answer', 'detail', 'timing']) $(id).textContent = '';
   try {
     await load(document.querySelector('input[name=model]:checked').value);
     $('answer').textContent = '…';
     const r = await answer($('context').value.split(/\s+/).join(' ').trim(), $('question').value.trim());
-    $('answer').textContent = r.text || '(no answer)';
+    const pct = Math.round(100 * r.pNone);
+    if (r.pNone > SURE_NONE) {
+      $('answer').textContent = 'Not in the passage';
+      $('detail').textContent = `${pct}% sure. Its best guess from the passage: "${r.text}".`;
+    } else {
+      $('answer').textContent = r.text || '(no answer)';
+      if (r.pNone > UNSURE) $('detail').textContent = `Unsure: ${pct}% chance the answer is not in the passage.`;
+    }
     const tm = r.timings;
-    $('timing').textContent = `${Math.round(r.ms)} ms` + (tm ? `: read ${tm.prompt_n} tokens in ` +
-      `${Math.round(tm.prompt_ms)} ms, wrote ${tm.predicted_n} at ${tm.predicted_per_token_ms.toFixed(1)} ms each` : '');
+    const tokens = (n) => `${n} token${n === 1 ? '' : 's'}`;
+    $('timing').textContent = `${Math.round(r.ms)} ms` + (tm ? `: read ${tokens(tm.prompt_n)} in ${Math.round(tm.prompt_ms)} ms, ` +
+      `wrote ${tokens(tm.predicted_n)} at ${tm.predicted_per_token_ms.toFixed(1)} ms each` : '');
   } catch (e) {
     $('answer').textContent = '';
     $('status').textContent = String(e.message || e);

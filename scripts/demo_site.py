@@ -1,7 +1,7 @@
 """Assemble the in-browser reading-QA demo (demo/index.html) into runs/demo/, ready to publish as a static site.
 
-    uv run python scripts/demo_site.py --run 5f-qa            # needs runs/gguf/5f-qa-{q4_0,q8_0}.gguf (pinwheel.cpu)
-    uv run python scripts/demo_site.py --run 5f-qa --serve 8000
+    uv run python scripts/demo_site.py --run 5g-reader        # needs runs/gguf/5g-reader-{q4_0,q8_0}.gguf (pinwheel.cpu)
+    uv run python scripts/demo_site.py --run 5g-reader --serve 8000
 
 Copies the page, the two GGUF files, wllama (llama.cpp in WebAssembly) and coi-serviceworker (it adds the
 cross-origin isolation headers a static host cannot send, so wllama can use threads), both fetched with npm pack at
@@ -18,7 +18,7 @@ from pathlib import Path
 
 PACKAGES = {"@wllama/wllama": "4.0.0", "coi-serviceworker": "0.1.7"}
 OUT = Path("runs/demo")
-NAME = "pinwheel-50m-reading-qa"
+NAME = "pinwheel-50m-reader"
 
 
 def npm_package(name, version, cache=Path("runs/demo-npm")):
