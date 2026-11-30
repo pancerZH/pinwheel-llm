@@ -157,6 +157,18 @@ Check published results before each experiment; where a reliable result exists, 
     - The F1 reward leans the other way: +0.34 / +0.16 on informativeness (significant with Neon only), nothing on faithfulness.
   - **Distance to the reference.** The human reference scores 7.3–7.6 and the best model 3.6; the gap is mostly informativeness, which neither reward moved much.
   - **Quota.** Neon allows about 1,400 calls per 5 hours, which capped the run at 150 steps.
+- ✅ Quantized on the CPU (`pinwheel/cpu.py`, `pinwheel/quant.py`):
+  - **Export.** The model maps onto llama.cpp's qwen3 architecture: QK-Norm, rotate-half RoPE and a tied head. The tokenizer matches ours token for token, and the f32 file gives the same loss as PyTorch. k-quants need rows of 256, which 640 and 1728 are not, so the formats are the 32-block ones: q8_0, q5_0 and q4_0. With q5_0 and q4_0, llama.cpp keeps the embedding and head at 8 bits.
+  - **Scoring on the GPU.** Each quantized file is turned back into a PyTorch checkpoint of its rounded weights, so the usual evals score it on the GPU. On 4 validation windows and 200 questions, llama.cpp on the CPU and that checkpoint on the GPU differ no more than the float model does between CPU fp32 and GPU bf16 (loss within 0.002, 97–99% of greedy answers identical).
+  - **Quality.** Against the float model:
+    - 8 bits costs nothing: val BPB +0.0001, reading-QA F1 within 0.2, CORE unchanged.
+    - q4_0 costs val BPB +0.018, F1 −0.7 on squad-val and mrqa-ood, −2.1 on squad-swap, and LAMBADA −1.8 points.
+    - q5_0 is in between (+0.004 BPB, F1 −0.3 to −0.5).
+  - **Speed.** Batch 1 on an i5-12600K with 6 threads:
+    - Decoding goes from 5.4 ms/token in f32 to 1.68 ms (q8_0) and 1.07 ms (q4_0, 934 tokens/s); the file shrinks from 203 MB to 54 and 31.5 MB.
+    - A 512-token prompt takes about 0.1 s in every format, since reading the prompt is bound by compute.
+    - A SQuAD answer (about 200 prompt tokens) takes 65 / 49 / 37 ms in f32 / q8_0 / q4_0, and 162 ms with q4_0 on one thread.
+  - **PyTorch's own kernels.** Its int8 and int4 weight-only kernels are slower than fp32 on this AVX2-only CPU: 2 to 6 s for the same prompt.
 - Goal: a measurable gain on an automatic eval, plus a CPU inference demo.
 
 ## Code
@@ -170,6 +182,12 @@ pinwheel/bench.py            zero-shot benchmarks (HellaSwag, ARC-Easy, PIQA, BL
 pinwheel/data.py             memmapped token shards
 pinwheel/tokenizer.py        BPE tokenizer and per-token byte counts
 pinwheel/sample.py           sample from a checkpoint
+pinwheel/sft.py              supervised fine-tuning on reading QA (loss on the answer only)
+pinwheel/qa.py               reading-QA test sets: greedy EM / F1, pass@k, paired comparisons
+pinwheel/grpo.py             GRPO with a rule reward (F1, EM) or an LLM judge
+pinwheel/judge.py            an LLM judge called through the agy CLI, and blind judging of runs
+pinwheel/quant.py            weight-only int8 / int4 rounding in PyTorch, CPU kernels against the GPU
+pinwheel/cpu.py              GGUF export and llama.cpp on the CPU (uv sync --group cpu): check, speed, ask
 scripts/prepare.py           train the tokenizer, tokenize datasets
 scripts/plot.py              plot loss / BPB curves
 scripts/scaling.py           fit and plot the mini scaling law (run via scripts/scaling.sh)
@@ -180,6 +198,8 @@ scripts/stage2_preflight.py  Stage 2 batch-size sweep and WSD confirmation runne
 scripts/muon.sh              Stage 2e Muon check-up: 300M-token AdamW reference and Muon LR sweep
 scripts/decontam.py          mark val tokens found verbatim in a training file (for val_bpb_clean)
 scripts/anneal_data.py       tokenize high-quality sources and mix them by token share for a quality cooldown
+scripts/qa_data.py           SQuAD / MRQA test sets in the QA format
+scripts/xsum_data.py         XSum one-sentence summaries in the QA format
 ```
 
 ## License
