@@ -123,8 +123,25 @@ STEP = re.compile(r"(\d+) ([-+*/]) (\d+) = (\d+)\.")
 LEFT = re.compile(r"\s*Left( \d+)+\.")
 
 
-def with_state(item):
-    """The item with its solution written in the state format (see the module docstring); track is unchanged."""
+def mult_solution(a, b, reverse=False):
+    """a * b in the state format; with reverse, every number the solution computes (partial products, sums) is written
+    lowest digit first, so each digit is written after the carry it needs. The answer is always in the usual order."""
+    r = (lambda x: str(x)[::-1]) if reverse else str
+    parts = [int(d) * 10**i for i, d in enumerate(reversed(str(b))) if d != "0"]
+    lines, left = [], b
+    for p in parts:
+        left -= p
+        lines.append(f"{a} * {p} = {r(a * p)}. Left {left}.")
+    total = a * parts[0]
+    for p in parts[1:]:
+        lines.append(f"{r(total)} + {r(a * p)} = {r(total + a * p)}.")
+        total += a * p
+    return " ".join([*lines, f"Answer: {a * b}"])
+
+
+def with_state(item, reverse=False):
+    """The item with its solution written in the state format (see the module docstring); track is unchanged.
+    reverse: mult's computed numbers lowest digit first (mult_solution)."""
     if item["task"] == "count":
         hand, lines = list(item["numbers"]), []
         for a, op, b, c in STEP.findall(item["target"]):
@@ -134,15 +151,8 @@ def with_state(item):
             lines.append(f"{a} {op} {b} = {c}. Left {' '.join(map(str, hand))}.")
         return {**item, "target": " ".join(lines)}
     if item["task"] == "mult":
-        b = int(item["question"].removeprefix("What is ").rstrip("?").split(" * ")[1])
-        steps = item["target"].split(". ")
-        lines, left = [], b
-        for s in steps:
-            if " * " in s:
-                left -= int(s.split(" * ")[1].split(" = ")[0])
-                s = f"{s}. Left {left}"
-            lines.append(s)
-        return {**item, "target": ". ".join(lines)}
+        a, b = map(int, item["question"].removeprefix("What is ").rstrip("?").split(" * "))
+        return {**item, "target": mult_solution(a, b, reverse)}
     return item
 
 

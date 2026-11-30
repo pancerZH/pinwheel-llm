@@ -17,6 +17,9 @@ reason-demo-N      stage 6d: a short SFT's 12,800 problems, 10% of them demonstr
                    mult n x 5, n 1-5, and count k 5, repeated to fill the 10%), the rest problems from reason-train;
                    the N demonstrations of a smaller N are the first of a larger one's
 reason-train-state, reason-dev-state   reason-train and reason-dev with solutions in the state format (tasks.with_state)
+reason-mult7       test: multiplication with 7 digits, n or m = 7, 50 per n x m
+reason-multall-{train,dev}-{state,rev}  stage 6e: multiplication only, n and m 1-6 (200,000 problems; 20 per n x m for
+                   dev), in the state format with numbers in the usual order or computed numbers reversed
 """
 
 import json
@@ -88,6 +91,19 @@ def main():
         sets[f"reason-demo-{n}"] = rows
     for name in ("reason-train", "reason-dev"):
         sets[f"{name}-state"] = [with_state(it) for it in sets[name]]
+    sets["reason-mult7"] = items("mult", [(n, m) for n, m in product(range(1, 8), repeat=2) if max(n, m) == 7], 50,
+                                 random.Random(10), "test")
+    held |= {key(it) for it in sets["reason-mult7"]}
+    cells = list(product(range(1, 7), repeat=2))
+    dev = items("mult", cells, 20, random.Random(12), "dev")
+    held |= {key(it) for it in dev}
+    drawn = items("mult", [cells[i % len(cells)] for i in range(TRAIN_PER_TASK)], 1, random.Random(11), "train")
+    total, seen = Counter(it["subset"] for it in drawn), Counter(it["subset"] for it in drawn if key(it) in held)
+    train = [it for it in drawn if seen[it["subset"]] > 0.05 * total[it["subset"]] or key(it) not in held]
+    random.Random(13).shuffle(train)
+    for fmt, reverse in (("state", False), ("rev", True)):
+        sets[f"reason-multall-train-{fmt}"] = [with_state(it, reverse) for it in train]
+        sets[f"reason-multall-dev-{fmt}"] = [with_state(it, reverse) for it in dev]
     for name, rows in sets.items():
         with open(QA_DIR / f"{name}.jsonl", "w") as f:
             f.writelines(json.dumps(it) + "\n" for it in rows)

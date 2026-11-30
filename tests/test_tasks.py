@@ -1,3 +1,4 @@
+import re
 import random
 
 from pinwheel import tasks
@@ -75,3 +76,18 @@ def test_state_format_checks_and_tracks_what_is_left():
     it = {"task": "count", "numbers": [2, 25, 6, 6], "goal": 50, "answers": ["50"]}
     assert tasks.check(it, "6 / 6 = 1. Left 2 25 1. 25 * 2 = 50. Left 1 50. 50 * 1 = 50. Left 50.")
     assert not tasks.check(it, "6 / 6 = 1. Left 2 25 1. 25 * 2 = 50. Left 1 50.")  # the 1 is left unused
+
+
+def test_mult_solution_in_state_and_reversed_formats():
+    rng = random.Random(4)
+    for _ in range(300):
+        it = tasks.make("mult", (rng.randint(1, 7), rng.randint(1, 7)), rng)
+        plain = tasks.with_state(it)["target"]
+        assert re.sub(r" Left \d+\.", "", plain) == it["target"]  # the usual solution with what is left added
+        rev = tasks.with_state(it, reverse=True)
+        assert tasks.check(rev, rev["target"]) and rev["target"].count("Left") == plain.count("Left")
+        for x, op, y, z in re.findall(r"(\d+) ([*+]) (\d+) = (\d+)\.", rev["target"]):
+            if op == "+":
+                x, y = x[::-1], y[::-1]  # sums read reversed numbers
+            assert int(x) * int(y) == int(z[::-1]) if op == "*" else int(x) + int(y) == int(z[::-1])
+    assert tasks.mult_solution(343, 70, reverse=True) == "343 * 70 = 01042. Left 0. Answer: 24010"
