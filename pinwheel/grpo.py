@@ -9,6 +9,9 @@ the same gives no gradient. The loss is the clipped policy-gradient objective av
 `beta` times a KL estimate against the frozen starting model. With updates 1 each batch of samples is used for one
 step, so the probability ratio is 1 and the clipping never acts: REINFORCE with the group mean as baseline. The model
 sees only the rewards, never the gold answers. Saves ckpt/<run>.pt and a row of runs/grpo.tsv like pinwheel.sft.
+
+With --reward judge (stage 5e, summaries) an LLM scores each question's group of answers together, 1-10 each
+(pinwheel.judge); a group the judge failed on gets no gradient, and every call goes to runs/<run>/judge.jsonl.
 """
 
 import argparse
@@ -24,6 +27,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+from pinwheel.judge import score_groups
 from pinwheel.model import GPT, GPTConfig
 from pinwheel.qa import answer_text, answer_tokens, evaluate, load_set, normalize, prompt_ids, score, summarize
 from pinwheel.sft import collate
@@ -42,7 +46,9 @@ class GRPOConfig:
     epochs: float = 1.0  # passes over the training questions
     prompts: int = 64  # questions per step
     group: int = 8  # answers sampled per question
-    reward: str = "f1"  # f1, em, or recall (flawed on purpose: an answer that holds the whole passage scores 1)
+    reward: str = "f1"  # f1, em, recall (flawed on purpose: an answer that holds the whole passage scores 1), judge
+    judge_model: str = "gemini-4-neon-high"  # with reward judge: the agy model that scores
+    judge_workers: int = 16  # agy calls at a time
     adv_std: bool = True  # divide the advantage by the group's std
     beta: float = 0.04  # weight of the KL to the starting model
     updates: int = 1  # optimizer steps on each batch of samples
@@ -55,7 +61,7 @@ class GRPOConfig:
     grad_clip: float = 1.0
     micro_tokens: int = 16384  # padded tokens per forward pass (16 full-length passages fit in 16 GB, uncompiled)
     max_new_tokens: int = 32
-    eval_every: int = 100  # steps between greedy dev F1
+    eval_every: int = 100  # steps between greedy dev F1 (and a checkpoint)
 
 
 def parse_args():
@@ -113,7 +119,7 @@ def policy_loss(logp, old, ref, adv, rows, n_tokens, cfg):
 
 def main():
     cfg = parse_args()
-    assert cfg.reward in REWARDS, cfg.reward
+    assert cfg.reward in REWARDS or cfg.reward == "judge", cfg.reward
     torch.manual_seed(cfg.seed)
     rng = np.random.default_rng(cfg.seed)
     torch.set_float32_matmul_precision("high")
@@ -141,6 +147,7 @@ def main():
     (out / "config.json").write_text(json.dumps(
         {"grpo": asdict(cfg), "model": asdict(mcfg), "base_train": base["train_config"], "git": git_sha()}, indent=2))
     log = open(out / "log.jsonl", "a")
+    judge_log = open(out / "judge.jsonl", "a") if cfg.reward == "judge" else None
     autocast = torch.autocast("cuda", dtype=torch.bfloat16)
     print(f"run {run}: {len(items)} questions, {max_steps} steps of {cfg.prompts} x {cfg.group} answers")
 
@@ -151,8 +158,13 @@ def main():
 
     def dev_f1():
         with autocast:
-            rows = evaluate(model, tok, dev_items)
+            rows = evaluate(model, tok, dev_items, max_new_tokens=cfg.max_new_tokens)
         return rows, summarize(rows)
+
+    def save(step):  # also midway, so a long judged run that dies keeps its last checkpoint
+        Path("ckpt").mkdir(exist_ok=True)
+        torch.save({"model": model.state_dict(), "model_config": asdict(mcfg), "train_config": base["train_config"],
+                    "grpo_config": asdict(cfg), "step": step}, Path("ckpt") / f"{run}.pt")
 
     t_start = time.time()
     record(step=0, dev_f1=dev_f1()[1]["f1"])
@@ -166,8 +178,18 @@ def main():
         with autocast:
             answers = answer_tokens(model, tok, [prompts[i] for i in qs for _ in range(cfg.group)],
                                     max_new_tokens=cfg.max_new_tokens, temperature=1.0, generator=gen)
-        rewards = [REWARDS[cfg.reward](answer_text(tok, a), items[i]["answers"])
-                   for i, a in zip((i for i in qs for _ in range(cfg.group)), answers)]
+        t_judge, judge_fail = time.time(), 0
+        if cfg.reward == "judge":
+            texts = [answer_text(tok, a) for a in answers]
+            groups = [(items[i]["context"], texts[k * cfg.group : (k + 1) * cfg.group]) for k, i in enumerate(qs)]
+            scored = score_groups(groups, cfg.judge_model, cfg.judge_workers, judge_log,
+                                  extra=[{"step": step, "id": items[i]["id"]} for i in qs])
+            judge_fail = sum(s is None for s in scored)
+            rewards = [float(x) for s in scored for x in (s if s is not None else [0] * cfg.group)]
+        else:
+            rewards = [REWARDS[cfg.reward](answer_text(tok, a), items[i]["answers"])
+                       for i, a in zip((i for i in qs for _ in range(cfg.group)), answers)]
+        t_judge = time.time() - t_judge
         adv = advantages(rewards, cfg.group, cfg.adv_std).to(device)
         examples = [(prompts[i] + a, len(prompts[i])) for i, a in zip((i for i in qs for _ in range(cfg.group)),
                                                                      answers)]
@@ -216,18 +238,18 @@ def main():
                                                                         for a in answers])),
                    kl=stats["kl"] / len(examples), logp=stats["logp"] / len(examples),
                    clipped=stats["clipped"] / n_tokens.sum().item(), grad_norm=grad_norm.item(), lr_frac=frac,
-                   sample_s=round(t_sample, 2), step_s=round(time.time() - t0, 2))
+                   sample_s=round(t_sample - t_judge, 2), judge_s=round(t_judge, 1), judge_fail=judge_fail,
+                   step_s=round(time.time() - t0, 2))
         if (step + 1) % cfg.eval_every == 0 and step + 1 < max_steps:
             record(step=step + 1, dev_f1=dev_f1()[1]["f1"])
+            save(step + 1)
 
     rows, s = dev_f1()
     hours = (time.time() - t_start) / 3600
     record(step=max_steps, dev_em=s["em"], dev_f1=s["f1"], hours=hours)
     with open(out / f"{cfg.dev_set}.jsonl", "w") as f:
         f.writelines(json.dumps(r) + "\n" for r in rows)
-    Path("ckpt").mkdir(exist_ok=True)
-    torch.save({"model": model.state_dict(), "model_config": asdict(mcfg), "train_config": base["train_config"],
-                "grpo_config": asdict(cfg), "step": max_steps}, Path("ckpt") / f"{run}.pt")
+    save(max_steps)
     table = Path("runs/grpo.tsv")
     if not table.exists():
         table.write_text("run\tdate\tgit\tbase\treward\tgroup\tbeta\tlr\tsteps\thours\tdev_em\tdev_f1\tnote\n")

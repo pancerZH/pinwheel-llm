@@ -139,9 +139,10 @@ def load_set(name, limit=None):
         return [json.loads(line) for line in f][:limit]
 
 
-def evaluate(model, tok, items, batch_size=64):
+def evaluate(model, tok, items, batch_size=64, max_new_tokens=MAX_ANSWER_TOKENS):
     """One row per item: prediction, EM, F1; on the swap set also `stale`, whether it gave the replaced answer."""
-    preds = greedy_answers(model, tok, [prompt_ids(tok, it["context"], it["question"]) for it in items], batch_size)
+    preds = greedy_answers(model, tok, [prompt_ids(tok, it["context"], it["question"]) for it in items], batch_size,
+                           max_new_tokens)
     rows = []
     for it, pred in zip(items, preds):
         em, f = score(pred, it["answers"])
@@ -215,6 +216,7 @@ def main():
     p.add_argument("--batch_size", type=int, default=64)
     p.add_argument("--compare", nargs=2, metavar=("RUN_A", "RUN_B"))
     p.add_argument("--sample", type=int, help="n answers per item at temperature 1 (pass@k) instead of greedy")
+    p.add_argument("--max_new_tokens", type=int, default=MAX_ANSWER_TOKENS, help="answer budget (64 for summaries)")
     args = p.parse_args()
     if args.compare:
         compare(*args.compare, sets=args.sets)
@@ -239,7 +241,7 @@ def main():
                     f.writelines(json.dumps(r) + "\n" for r in rows)
             continue
         with torch.autocast("cuda", dtype=torch.bfloat16):
-            rows = evaluate(model, tok, load_set(name, args.limit), args.batch_size)
+            rows = evaluate(model, tok, load_set(name, args.limit), args.batch_size, args.max_new_tokens)
         s = summarize(rows)
         print(f"{name}: n {s['n']}  EM {s['em']:.2f}  F1 {s['f1']:.2f}"
               + (f"  stale {s['stale']:.1f}" if "stale" in s else "") + f"  ({time.time() - t0:.0f} s)")

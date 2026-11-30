@@ -44,6 +44,7 @@ class SFTConfig:
     warmup_steps: int = 50
     grad_clip: float = 1.0
     eval_every: int = 250  # steps between dev answer losses
+    max_new_tokens: int = 32  # greedy answer budget of the final dev score (64 for summaries)
 
 
 def parse_args():
@@ -183,7 +184,7 @@ def main():
             record(step=step + 1, dev_loss=last_dev_loss)
 
     with autocast:
-        rows = evaluate(model, tok, dev_items)
+        rows = evaluate(model, tok, dev_items, max_new_tokens=cfg.max_new_tokens)
     s = summarize(rows)
     hours = (time.time() - t_start) / 3600
     record(step=max_steps, dev_em=s["em"], dev_f1=s["f1"], hours=hours)
