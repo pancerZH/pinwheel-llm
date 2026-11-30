@@ -187,10 +187,14 @@ def main():
     p.add_argument("--threads", type=int, default=6)
     p.add_argument("--reps", type=int, default=3)
     args = p.parse_args()
+    # Run as -m this file is __main__, while load_checkpoint quantizes with pinwheel.quant: use that module's
+    # functions, so that isinstance(m, QLinear) sees one class.
+    from pinwheel import quant
+
     if args.check:
-        check(args.ckpt, args.schemes, args.data_dir, args.windows, args.set, args.limit)
+        quant.check(args.ckpt, args.schemes, args.data_dir, args.windows, args.set, args.limit)
     if args.speed:
-        speed(args.ckpt, args.schemes, args.prompt_len, args.new_tokens, args.threads, args.reps)
+        quant.speed(args.ckpt, args.schemes, args.prompt_len, args.new_tokens, args.threads, args.reps)
 
 
 if __name__ == "__main__":

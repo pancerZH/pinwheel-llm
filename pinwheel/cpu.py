@@ -136,12 +136,19 @@ def llama(gguf_file, threads, logits_all=False, n_ctx=1024):
                  n_threads_batch=threads, logits_all=logits_all, verbose=False)
 
 
+def last_logits(llm):
+    """Logits after the last token evaluated (llm.scores is only kept up to date with logits_all)."""
+    import llama_cpp
+
+    return np.ctypeslib.as_array(llama_cpp.llama_get_logits_ith(llm.ctx, -1), shape=(llm.n_vocab(),))
+
+
 def llama_greedy(llm, prompt, max_new_tokens, end):
     llm.reset()
     llm.eval(prompt)
     out = []
     for _ in range(max_new_tokens):
-        t = int(np.argmax(llm.scores[llm.n_tokens - 1]))
+        t = int(np.argmax(last_logits(llm)))
         out.append(t)
         if t == end:
             break
@@ -210,11 +217,11 @@ def speed(ckpt_path, types, prompt_len, new_tokens, threads, reps, qa_set=None, 
             t0 = time.perf_counter()
             llm.reset()
             llm.eval(ids)
-            t = int(np.argmax(llm.scores[llm.n_tokens - 1]))
+            t = int(np.argmax(last_logits(llm)))
             t1 = time.perf_counter()
             for _ in range(new_tokens - 1):
                 llm.eval([t])
-                t = int(np.argmax(llm.scores[llm.n_tokens - 1]))
+                t = int(np.argmax(last_logits(llm)))
             t2 = time.perf_counter()
             first.append(t1 - t0)
             per_token.append((t2 - t1) / (new_tokens - 1))
