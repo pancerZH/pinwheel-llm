@@ -217,6 +217,7 @@ def main():
     p.add_argument("--compare", nargs=2, metavar=("RUN_A", "RUN_B"))
     p.add_argument("--sample", type=int, help="n answers per item at temperature 1 (pass@k) instead of greedy")
     p.add_argument("--max_new_tokens", type=int, default=MAX_ANSWER_TOKENS, help="answer budget (64 for summaries)")
+    p.add_argument("--quant", help="a pinwheel.quant scheme (int8, int4-g32, ...); results go under <run>-<scheme>")
     args = p.parse_args()
     if args.compare:
         compare(*args.compare, sets=args.sets)
@@ -224,8 +225,8 @@ def main():
     if not args.ckpt:
         p.error("ckpt is required unless --compare is given")
 
-    model, tok = load_checkpoint(args.ckpt)
-    run = Path(args.ckpt).stem
+    model, tok = load_checkpoint(args.ckpt, quant=args.quant)
+    run = Path(args.ckpt).stem + (f"-{args.quant}" if args.quant else "")
     for name in args.sets:
         t0 = time.time()
         if args.sample:

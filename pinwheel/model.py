@@ -205,6 +205,7 @@ class GPT(nn.Module):
         self.pos_emb = nn.Embedding(cfg.max_seq_len, cfg.d_model) if cfg.arch == "gpt2" else None
         self.blocks = nn.ModuleList(Block(cfg) for _ in range(cfg.n_layer))
         self.norm = make_norm(cfg)
+        self.head = None  # pinwheel.quant puts a quantized copy of the tied output head here
         self.loop_emb = nn.Parameter(torch.zeros(cfg.n_loop, cfg.d_model)) if cfg.n_loop > 1 else None
         with torch.random.fork_rng(devices=[]):  # their default init would move the trunk's draws
             self.mtp = nn.ModuleList(MTP(cfg) for _ in range(cfg.mtp))
@@ -238,7 +239,8 @@ class GPT(nn.Module):
         """
         T = idx.size(1)
         x, cos, sin = self._trunk(idx, caches, n_loop)
-        logits = F.linear(self.norm(x), self.tok_emb.weight)  # tied: the output head is the embedding
+        h = self.norm(x)
+        logits = F.linear(h, self.tok_emb.weight) if self.head is None else self.head(h)  # tied to the embedding
         if targets is None:
             return logits
         losses = [self._loss(logits, targets, reduction)]

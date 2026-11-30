@@ -46,6 +46,7 @@ def main():
     ap.add_argument("ckpts", nargs="+")
     ap.add_argument("--data_dir", default="data/tok8192/fineweb-edu")
     ap.add_argument("--eval_tokens", type=int, default=2097152)
+    ap.add_argument("--quant", help="a pinwheel.quant scheme to round the weights to (int8, int4-g32, ...)")
     args = ap.parse_args()
     torch.set_float32_matmul_precision("high")
     data = TokenData(args.data_dir)
@@ -54,6 +55,11 @@ def main():
         ckpt = torch.load(path, map_location="cuda", weights_only=True)
         model = GPT(GPTConfig(**ckpt["model_config"])).cuda().eval()
         model.load_state_dict(ckpt["model"])
+        if args.quant:
+            from pinwheel.quant import quantize
+
+            quantize(model, args.quant)
+            path = f"{path} {args.quant}"
         with torch.autocast("cuda", dtype=torch.bfloat16):
             bpb, clean = evaluate_bpb(model, data, token_bytes, 32, model.cfg.max_seq_len, args.eval_tokens)
         print(f"{path}\tval_bpb {bpb:.4f}\tval_bpb_clean {clean:.4f}" if clean is not None else f"{path}\tval_bpb {bpb:.4f}")

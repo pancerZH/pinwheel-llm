@@ -352,6 +352,7 @@ def main():
     p.add_argument("--tasks", nargs="+", choices=list(TASKS), help="explicit list of tasks")
     p.add_argument("--limit", type=int, help="smoke-test cap per task (BLiMP is stratified across 67 phenomena)")
     p.add_argument("--compare", nargs=2, metavar=("A_NPZ", "B_NPZ"), help="paired test between two saved .npz files")
+    p.add_argument("--quant", help="a pinwheel.quant scheme (int8, int4-g32, ...); saved as <run>-<scheme>")
     args = p.parse_args()
 
     if args.compare:
@@ -361,8 +362,8 @@ def main():
         p.error("ckpt is required unless --compare is given")
 
     tasks = tuple(args.tasks) if args.tasks else SUITES[args.suite or "default"]
-    model, tok = load_checkpoint(args.ckpt)
-    name = Path(args.ckpt).stem
+    model, tok = load_checkpoint(args.ckpt, quant=args.quant)
+    name = Path(args.ckpt).stem + (f"-{args.quant}" if args.quant else "")
     save_path = Path("runs/bench") / f"{name}.npz" if args.limit is None else None
     t0 = time.time()
     results = run_benchmarks(model, tok, tasks, args.limit, save_items_path=save_path)

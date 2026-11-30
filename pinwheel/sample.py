@@ -32,11 +32,16 @@ def complete(model, tok, prompt, max_new_tokens=200, temperature=0.8, top_k=50, 
     return tok.decode(out)
 
 
-def load_checkpoint(path, device="cuda"):
+def load_checkpoint(path, device="cuda", quant=None):
+    """Model and tokenizer of a checkpoint; quant names a pinwheel.quant scheme to round the weights to."""
     ckpt = torch.load(path, map_location=device)
     model = GPT(GPTConfig(**ckpt["model_config"])).to(device)
     model.load_state_dict(ckpt["model"])
     model.eval()
+    if quant:
+        from pinwheel.quant import quantize
+
+        quantize(model, quant)
     tok = load_tokenizer(Path(ckpt["train_config"]["data_dir"]).parent / "tokenizer.json")
     return model, tok
 
