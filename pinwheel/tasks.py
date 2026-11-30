@@ -11,6 +11,11 @@ count  Countdown: reach the target from k numbers, each used exactly once, with 
 An item is a reading-QA item (pinwheel.qa) with a few more keys: task, target (the worked solution the SFT trains on),
 and for count the numbers and the goal. check(item, text) says whether a model's text solves the item: for track
 and mult only the final "Answer: N" counts, for count every step must be legal and end at the goal.
+
+with_state(item) writes the solution with what is left after each step, so that when to stop can be read off the last
+line instead of counted: for count the numbers on hand ("Left 3 8 2."), for mult the part of the second number not yet
+multiplied ("Left 73000.", down to "Left 0."); the next partial product's multiplier is the lowest nonzero digit of it,
+with its place.
 """
 
 import random
@@ -115,13 +120,37 @@ def make(task, level, rng):
 
 ANSWER = re.compile(r"Answer: (\d+)\s*$")
 STEP = re.compile(r"(\d+) ([-+*/]) (\d+) = (\d+)\.")
+LEFT = re.compile(r"\s*Left( \d+)+\.")
+
+
+def with_state(item):
+    """The item with its solution written in the state format (see the module docstring); track is unchanged."""
+    if item["task"] == "count":
+        hand, lines = list(item["numbers"]), []
+        for a, op, b, c in STEP.findall(item["target"]):
+            hand.remove(int(a))
+            hand.remove(int(b))
+            hand.append(int(c))
+            lines.append(f"{a} {op} {b} = {c}. Left {' '.join(map(str, hand))}.")
+        return {**item, "target": " ".join(lines)}
+    if item["task"] == "mult":
+        b = int(item["question"].removeprefix("What is ").rstrip("?").split(" * ")[1])
+        steps = item["target"].split(". ")
+        lines, left = [], b
+        for s in steps:
+            if " * " in s:
+                left -= int(s.split(" * ")[1].split(" = ")[0])
+                s = f"{s}. Left {left}"
+            lines.append(s)
+        return {**item, "target": ". ".join(lines)}
+    return item
 
 
 def check(item, text):
     if item["task"] != "count":
         m = ANSWER.search(text)
         return bool(m) and m.group(1) == item["answers"][0]
-    text = text.strip()
+    text = LEFT.sub("", text).strip()  # the state format's lists are notes: only the steps are checked
     steps = STEP.findall(text)
     if " ".join(f"{a} {op} {b} = {c}." for a, op, b, c in steps) != " ".join(text.split()):
         return False  # anything besides steps

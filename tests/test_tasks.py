@@ -53,3 +53,25 @@ def test_random_rate_is_a_probability_of_solving():
     it = {"task": "count", "numbers": [3, 5], "goal": 8, "answers": ["8"]}
     # moves from (5, 3): + 8, * 15, - 2: one in three reaches 8
     assert abs(tasks.random_rate(it, n=3000) - 1 / 3) < 0.04
+
+
+def test_state_format_checks_and_tracks_what_is_left():
+    rng = random.Random(2)
+    for _ in range(200):
+        for task, level in [("track", rng.randint(1, 12)), ("mult", (rng.randint(1, 6), rng.randint(1, 6))),
+                            ("count", rng.randint(3, 6))]:
+            it = tasks.make(task, level, rng)
+            s = tasks.with_state(it)
+            assert tasks.check(s, s["target"]), s
+            lefts = [x.removeprefix("Left ") for x in s["target"].split(". ") if x.startswith("Left ")]
+            if task == "count":
+                assert len(lefts) == level - 1 and lefts[-1].rstrip(".") == str(it["goal"])
+                assert [len(x.split()) for x in lefts] == list(range(level - 1, 0, -1))
+            if task == "mult":
+                b = it["question"].rstrip("?").split(" * ")[1]
+                assert len(lefts) == sum(d != "0" for d in b) and lefts[-1] == "0"
+            if task == "track":
+                assert s == it
+    it = {"task": "count", "numbers": [2, 25, 6, 6], "goal": 50, "answers": ["50"]}
+    assert tasks.check(it, "6 / 6 = 1. Left 2 25 1. 25 * 2 = 50. Left 1 50. 50 * 1 = 50. Left 50.")
+    assert not tasks.check(it, "6 / 6 = 1. Left 2 25 1. 25 * 2 = 50. Left 1 50.")  # the 1 is left unused
