@@ -20,6 +20,7 @@ from pathlib import Path
 
 import torch
 
+from pinwheel import tasks
 from pinwheel.bench import paired_diff_test
 
 QA_DIR = Path("data/tok8192/qa")
@@ -29,9 +30,10 @@ PUNCT = set(string.punctuation)
 
 
 def prompt_ids(tok, context, question):
-    """<|bos|><|user|>{context}\\n\\nQuestion: {question}<|end|><|assistant|>"""
+    """<|bos|><|user|>{context}\\n\\nQuestion: {question}<|end|><|assistant|>, or just the question without context."""
     s = lambda name: tok.token_to_id(f"<|{name}|>")
-    return [s("bos"), s("user"), *tok.encode(f"{context}\n\nQuestion: {question}").ids, s("end"), s("assistant")]
+    text = f"{context}\n\nQuestion: {question}" if context else question
+    return [s("bos"), s("user"), *tok.encode(text).ids, s("end"), s("assistant")]
 
 
 def answer_ids(tok, answer):
@@ -59,6 +61,14 @@ def f1(pred, gold):
 def score(pred, answers):
     """(EM, F1) of a prediction against the best-matching gold answer."""
     return max(float(normalize(pred) == normalize(a)) for a in answers), max(f1(pred, a) for a in answers)
+
+
+def score_item(it, pred):
+    """(EM, F1) of a prediction for an item; a reasoning item (pinwheel.tasks) scores 1 for both if it is solved."""
+    if "task" in it:
+        ok = float(tasks.check(it, pred))
+        return ok, ok
+    return score(pred, it["answers"])
 
 
 @torch.no_grad()
@@ -107,14 +117,15 @@ def pass_at_k(n, c, k):
     return 1.0 if n - c < k else 1.0 - math.prod((n - c - i) / (n - i) for i in range(k))
 
 
-def sample_evaluate(model, tok, items, n, batch_size=64, seed=0):
+def sample_evaluate(model, tok, items, n, batch_size=64, seed=0, max_new_tokens=MAX_ANSWER_TOKENS):
     """n answers per item at temperature 1: one row per item with every sample's EM and F1."""
     gen = torch.Generator(device=next(model.parameters()).device).manual_seed(seed)
     prompts = [prompt_ids(tok, it["context"], it["question"]) for it in items]
-    ids = answer_tokens(model, tok, [p for p in prompts for _ in range(n)], batch_size, temperature=1.0, generator=gen)
+    ids = answer_tokens(model, tok, [p for p in prompts for _ in range(n)], batch_size, max_new_tokens,
+                        temperature=1.0, generator=gen)
     rows = []
     for j, it in enumerate(items):
-        scores = [score(answer_text(tok, a), it["answers"]) for a in ids[j * n : (j + 1) * n]]
+        scores = [score_item(it, answer_text(tok, a)) for a in ids[j * n : (j + 1) * n]]
         rows.append({"id": it["id"], "subset": it.get("subset", ""), "em": [e for e, _ in scores],
                      "f1": [f for _, f in scores]})
     return rows
@@ -145,7 +156,7 @@ def evaluate(model, tok, items, batch_size=64, max_new_tokens=MAX_ANSWER_TOKENS)
                            max_new_tokens)
     rows = []
     for it, pred in zip(items, preds):
-        em, f = score(pred, it["answers"])
+        em, f = score_item(it, pred)
         row = {"id": it["id"], "subset": it.get("subset", ""), "pred": pred, "em": em, "f1": f}
         if "orig_answers" in it:
             row["stale"] = score(pred, it["orig_answers"])[0]
@@ -231,7 +242,8 @@ def main():
         t0 = time.time()
         if args.sample:
             with torch.autocast("cuda", dtype=torch.bfloat16):
-                rows = sample_evaluate(model, tok, load_set(name, args.limit), args.sample, args.batch_size)
+                rows = sample_evaluate(model, tok, load_set(name, args.limit), args.sample, args.batch_size,
+                                       max_new_tokens=args.max_new_tokens)
             s = summarize_samples(rows)
             print(f"{name}: n {len(rows)} x {args.sample} samples ({time.time() - t0:.0f} s)  "
                   + "  ".join(f"{k} {v:.2f}" for k, v in s.items()))

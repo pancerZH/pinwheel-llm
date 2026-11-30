@@ -1,8 +1,9 @@
-"""Supervised fine-tuning for reading QA (stage 5a): SQuAD passages, the loss on the answer tokens only.
+"""Supervised fine-tuning on question-answer items, the loss on the answer tokens only: reading QA (stage 5a, SQuAD
+passages) or worked solutions of generated reasoning problems (stage 6, pinwheel.tasks).
 
     uv run python -m pinwheel.sft --base ckpt/4b-anneal-m2-10b.pt --run 5a-m2-lr3e-4 --lr 3e-4 --muon_lr 3e-4
 
-Starts from a pretrained checkpoint's weights with fresh optimizers (Muon for the blocks' matrices, AdamW for the
+Starts from a pretrained checkpoint's weights (with --init random only from its architecture) with fresh optimizers (Muon for the blocks' matrices, AdamW for the
 rest, as in pretraining), warms up, then decays linearly to 0 over `epochs` passes of the training set. Examples of
 similar length share a batch, padded with <|pad|>; the same seed gives every base the same batches. At the end it
 answers the held-out dev set greedily, saves ckpt/<run>.pt (it loads like any checkpoint) and appends a row to
@@ -29,6 +30,7 @@ from pinwheel.train import git_sha, make_optimizers
 @dataclass
 class SFTConfig:
     base: str = ""  # pretrained checkpoint
+    init: str = "base"  # base: its weights; random: only its architecture and tokenizer (training from scratch)
     run: str = ""
     note: str = ""
     seed: int = 0  # batch order
@@ -55,11 +57,12 @@ def parse_args():
 
 
 def encode(tok, items):
-    """(token ids of prompt + answer + <|end|>, index of the first answer token) per item."""
+    """(token ids of prompt + answer + <|end|>, index of the first answer token) per item. The answer is the item's
+    target (a worked solution) if it has one, else its first gold answer."""
     out = []
     for it in items:
         prompt = prompt_ids(tok, it["context"], it["question"])
-        out.append((prompt + answer_ids(tok, it["answers"][0]), len(prompt)))
+        out.append((prompt + answer_ids(tok, it.get("target", it["answers"][0])), len(prompt)))
     return out
 
 
@@ -121,7 +124,9 @@ def main():
     base = torch.load(cfg.base, map_location=device, weights_only=True)
     mcfg = GPTConfig(**base["model_config"])
     model = GPT(mcfg).to(device)
-    model.load_state_dict(base["model"])
+    assert cfg.init in ("base", "random"), cfg.init
+    if cfg.init == "base":
+        model.load_state_dict(base["model"])
     tok = load_tokenizer(Path(base["train_config"]["data_dir"]).parent / "tokenizer.json")
     pad = tok.token_to_id("<|pad|>")
     train = encode(tok, load_set(cfg.train_set))
