@@ -10,6 +10,11 @@ the same gives no gradient. The loss is the clipped policy-gradient objective av
 step, so the probability ratio is 1 and the clipping never acts: REINFORCE with the group mean as baseline. The model
 sees only the rewards, never the gold answers. Saves ckpt/<run>.pt and a row of runs/grpo.tsv like pinwheel.sft.
 
+With --curriculum (stage 6) the problems are generated as it goes (pinwheel.tasks), each task on its own ladder of
+levels, starting one level above the SFT data: a task's problems are at its top level half the time (--stretch), else
+at the two levels below, and the top level moves up once `promote` of the samples there were right over the last
+`window` groups. It runs --steps steps; nothing but the checker's verdict ever reaches the model.
+
 With --reward judge (stage 5e, summaries) an LLM scores each question's group of answers together, 1-10 each
 (pinwheel.judge); a group the judge failed on gets no gradient, and every call goes to runs/<run>/judge.jsonl.
 """
@@ -18,6 +23,8 @@ import argparse
 import copy
 import json
 import math
+import random
+import re
 import time
 from collections import Counter
 from dataclasses import asdict, dataclass, fields
@@ -27,9 +34,10 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+from pinwheel import tasks
 from pinwheel.judge import score_groups
 from pinwheel.model import GPT, GPTConfig
-from pinwheel.qa import answer_text, answer_tokens, evaluate, load_set, normalize, prompt_ids, score, summarize
+from pinwheel.qa import answer_text, answer_tokens, evaluate, load_set, normalize, prompt_ids, score_item, summarize
 from pinwheel.sft import collate
 from pinwheel.tokenizer import load_tokenizer
 from pinwheel.train import git_sha, make_optimizers
@@ -62,6 +70,12 @@ class GRPOConfig:
     micro_tokens: int = 16384  # padded tokens per forward pass (16 full-length passages fit in 16 GB, uncompiled)
     max_new_tokens: int = 32
     eval_every: int = 100  # steps between greedy dev F1 (and a checkpoint)
+    curriculum: str = ""  # generate problems of these tasks as it goes, e.g. track,mult,count (see the docstring)
+    start: str = "track:7,mult:5,count:5"  # with curriculum: each task's first top level
+    steps: int = 0  # with curriculum: how many steps
+    stretch: float = 0.5
+    promote: float = 0.7
+    window: int = 64
 
 
 def parse_args():
@@ -78,11 +92,58 @@ def recall(pred, gold):
     return sum((Counter(p) & Counter(g)).values()) / len(g) if g else float(not p)
 
 
-REWARDS = {
-    "f1": lambda pred, answers: score(pred, answers)[1],
-    "em": lambda pred, answers: score(pred, answers)[0],
-    "recall": lambda pred, answers: max(recall(pred, a) for a in answers),
+REWARDS = {  # (prediction, item) -> reward; on a reasoning item (pinwheel.tasks) f1 and em are both 1 if it is solved
+    "f1": lambda pred, it: score_item(it, pred)[1],
+    "em": lambda pred, it: score_item(it, pred)[0],
+    "recall": lambda pred, it: max(recall(pred, a) for a in it["answers"]),
 }
+
+
+class Curriculum:
+    """Problems of several tasks at rising levels; see the module docstring. A mult level L is an n x m product with
+    max(n, m) = L; track and count levels are pinwheel.tasks's d and k."""
+
+    TOP = {"track": 13, "mult": 9, "count": 8}  # track: 2d letters out of 26
+
+    def __init__(self, cfg, seed):
+        self.cfg, self.rng = cfg, random.Random(seed)
+        start = dict(kv.split(":") for kv in cfg.start.split(","))
+        self.top = {t: int(start[t]) for t in cfg.curriculum.split(",")}
+        self.recent = {t: [] for t in self.top}  # solved share of each recent group at the top level
+
+    def level(self, task):
+        top = self.top[task]
+        L = top if self.rng.random() < self.cfg.stretch else self.rng.choice([top - 2, top - 1])
+        if task != "mult":
+            return L
+        return self.rng.choice([(L, m) for m in range(1, L + 1)] + [(n, L) for n in range(1, L)])
+
+    def draw(self, n):
+        out = []
+        for k in range(n):
+            task = list(self.top)[k % len(self.top)]
+            it = tasks.make(task, self.level(task), self.rng)
+            out.append({"id": f"cur-{it['subset']}", **it})
+        return out
+
+    def update(self, items, rewards):
+        """rewards: one row of group rewards per item. Returns the tasks that moved up."""
+        moved = []
+        for it, r in zip(items, rewards):
+            t = it["task"]
+            level = max(int(x) for x in re.findall(r"\d+", it["subset"]))
+            if level != self.top[t]:
+                continue
+            self.recent[t] = (self.recent[t] + [sum(r) / len(r)])[-self.cfg.window :]
+            if (len(self.recent[t]) == self.cfg.window and sum(self.recent[t]) / self.cfg.window >= self.cfg.promote
+                    and self.top[t] < self.TOP[t]):
+                self.top[t] += 1
+                self.recent[t] = []
+                moved.append(t)
+        return moved
+
+    def solved(self):
+        return {t: round(sum(r) / len(r), 3) if r else None for t, r in self.recent.items()}
 
 
 def advantages(rewards, group, std=True):
@@ -133,11 +194,14 @@ def main():
     ref = copy.deepcopy(model).eval().requires_grad_(False) if cfg.beta else None
     tok = load_tokenizer(Path(base["train_config"]["data_dir"]).parent / "tokenizer.json")
     pad = tok.token_to_id("<|pad|>")
-    items = load_set(cfg.train_set)
-    prompts = [prompt_ids(tok, it["context"], it["question"]) for it in items]
     dev_items = load_set(cfg.dev_set)
-    max_steps = math.ceil(cfg.epochs * len(items) / cfg.prompts)
-    order = np.concatenate([rng.permutation(len(items)) for _ in range(math.ceil(cfg.epochs) + 1)])
+    if cfg.curriculum:
+        ladder = Curriculum(cfg, cfg.seed)
+        n_items, max_steps = cfg.steps * cfg.prompts, cfg.steps
+    else:
+        items = load_set(cfg.train_set)
+        n_items, max_steps = len(items), math.ceil(cfg.epochs * len(items) / cfg.prompts)
+        order = np.concatenate([rng.permutation(len(items)) for _ in range(math.ceil(cfg.epochs) + 1)])
     params = list(model.parameters())
     optimizers = make_optimizers(model, cfg)
 
@@ -149,7 +213,7 @@ def main():
     log = open(out / "log.jsonl", "a")
     judge_log = open(out / "judge.jsonl", "a") if cfg.reward == "judge" else None
     autocast = torch.autocast("cuda", dtype=torch.bfloat16)
-    print(f"run {run}: {len(items)} questions, {max_steps} steps of {cfg.prompts} x {cfg.group} answers")
+    print(f"run {run}: {n_items} questions, {max_steps} steps of {cfg.prompts} x {cfg.group} answers")
 
     def record(**r):
         log.write(json.dumps(r) + "\n")
@@ -174,24 +238,31 @@ def main():
             for group in opt.param_groups:
                 group["lr"] = group["base_lr"] * frac
         t0 = time.time()
-        qs = order[step * cfg.prompts : (step + 1) * cfg.prompts].tolist()
+        if cfg.curriculum:
+            batch = ladder.draw(cfg.prompts)
+        else:
+            batch = [items[i] for i in order[step * cfg.prompts : (step + 1) * cfg.prompts]]
+        prompts = [prompt_ids(tok, it["context"], it["question"]) for it in batch]
         with autocast:
-            answers = answer_tokens(model, tok, [prompts[i] for i in qs for _ in range(cfg.group)],
+            answers = answer_tokens(model, tok, [p for p in prompts for _ in range(cfg.group)],
                                     max_new_tokens=cfg.max_new_tokens, temperature=1.0, generator=gen)
         t_judge, judge_fail = time.time(), 0
         if cfg.reward == "judge":
             texts = [answer_text(tok, a) for a in answers]
-            groups = [(items[i]["context"], texts[k * cfg.group : (k + 1) * cfg.group]) for k, i in enumerate(qs)]
+            groups = [(it["context"], texts[k * cfg.group : (k + 1) * cfg.group]) for k, it in enumerate(batch)]
             scored = score_groups(groups, cfg.judge_model, cfg.judge_workers, judge_log,
-                                  extra=[{"step": step, "id": items[i]["id"]} for i in qs])
+                                  extra=[{"step": step, "id": it["id"]} for it in batch])
             judge_fail = sum(s is None for s in scored)
             rewards = [float(x) for s in scored for x in (s if s is not None else [0] * cfg.group)]
         else:
-            rewards = [REWARDS[cfg.reward](answer_text(tok, a), items[i]["answers"])
-                       for i, a in zip((i for i in qs for _ in range(cfg.group)), answers)]
+            rewards = [REWARDS[cfg.reward](answer_text(tok, a), it)
+                       for it, a in zip((it for it in batch for _ in range(cfg.group)), answers)]
         t_judge = time.time() - t_judge
+        if cfg.curriculum:
+            for t in ladder.update(batch, torch.tensor(rewards).view(-1, cfg.group).tolist()):
+                record(step=step, moved_up=t, top=dict(ladder.top))
         adv = advantages(rewards, cfg.group, cfg.adv_std).to(device)
-        examples = [(prompts[i] + a, len(prompts[i])) for i, a in zip((i for i in qs for _ in range(cfg.group)),
+        examples = [(p + a, len(p)) for p, a in zip((p for p in prompts for _ in range(cfg.group)),
                                                                      answers)]
         n_tokens = torch.tensor([len(a) for a in answers], device=device, dtype=torch.float32)
         chunks, cur = [], []  # forward passes of similar lengths, at most micro_tokens each with padding
@@ -239,7 +310,8 @@ def main():
                    kl=stats["kl"] / len(examples), logp=stats["logp"] / len(examples),
                    clipped=stats["clipped"] / n_tokens.sum().item(), grad_norm=grad_norm.item(), lr_frac=frac,
                    sample_s=round(t_sample - t_judge, 2), judge_s=round(t_judge, 1), judge_fail=judge_fail,
-                   step_s=round(time.time() - t0, 2))
+                   step_s=round(time.time() - t0, 2), **({"top": dict(ladder.top), "solved": ladder.solved()}
+                                                         if cfg.curriculum else {}))
         if (step + 1) % cfg.eval_every == 0 and step + 1 < max_steps:
             record(step=step + 1, dev_f1=dev_f1()[1]["f1"])
             save(step + 1)

@@ -9,6 +9,10 @@ reason-dev     the training levels: track 250 per d, mult 100 per n x m, count 7
 reason-track   test: d 1-12, 200 each
 reason-mult    test: n, m 1-6, 100 each
 reason-count   test: k 3-6, 500 each
+reason-hard-dev    above the training levels, for choosing RL settings (stage 6b): track d 7-12 and count k 5-6,
+                   100 each; mult 25 per n x m with max(n, m) 5-6
+reason-hard-train  the same levels, 1,400 problems per track level, 430 per mult n x m, 4,300 per count k (stage 6b's
+                   SFT with labels on harder problems)
 """
 
 import json
@@ -21,6 +25,8 @@ from pinwheel.tasks import make
 
 TRAIN_LEVELS = {"track": range(1, 7), "mult": list(product(range(1, 5), repeat=2)), "count": (3, 4)}
 TRAIN_PER_TASK = 200_000
+HARD_LEVELS = {"track": range(7, 13), "mult": [(n, m) for n, m in product(range(1, 7), repeat=2) if max(n, m) >= 5],
+               "count": (5, 6)}
 
 
 def items(task, levels, per_level, rng, prefix):
@@ -60,6 +66,11 @@ def main():
               f"{sum(seen[s] for s in total if s not in memorized)} held-out duplicates left out")
     rng.shuffle(train)
     sets["reason-train"] = train
+    for name, per, seed in (("reason-hard-dev", {"track": 100, "mult": 25, "count": 100}, 7),
+                            ("reason-hard-train", {"track": 1400, "mult": 430, "count": 4300}, 8)):
+        rng = random.Random(seed)
+        sets[name] = [it for task, levels in HARD_LEVELS.items() for it in items(task, levels, per[task], rng, name)]
+        rng.shuffle(sets[name])
     for name, rows in sets.items():
         with open(QA_DIR / f"{name}.jsonl", "w") as f:
             f.writelines(json.dumps(it) + "\n" for it in rows)

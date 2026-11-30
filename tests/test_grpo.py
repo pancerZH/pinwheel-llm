@@ -1,6 +1,6 @@
 import torch
 
-from pinwheel.grpo import REWARDS, GRPOConfig, advantages, policy_loss, token_logprobs
+from pinwheel.grpo import REWARDS, Curriculum, GRPOConfig, advantages, policy_loss, token_logprobs
 from pinwheel.model import GPT, GPTConfig
 from pinwheel.qa import pass_at_k, summarize_samples
 from pinwheel.sft import answer_nll, collate, encode
@@ -16,11 +16,14 @@ def test_advantages_are_centred_per_group_and_zero_when_a_group_agrees():
 
 
 def test_rewards_and_the_flawed_recall_reward():
-    answers = ["Denver Broncos"]
-    assert REWARDS["f1"]("Denver Broncos", answers) == 1.0
-    assert REWARDS["em"]("the Denver Broncos", answers) == 1.0
+    item = {"answers": ["Denver Broncos"]}
+    assert REWARDS["f1"]("Denver Broncos", item) == 1.0
+    assert REWARDS["em"]("the Denver Broncos", item) == 1.0
     long = "The Denver Broncos won the game in 2016 at Levi's Stadium"
-    assert REWARDS["recall"](long, answers) == 1.0 and REWARDS["f1"](long, answers) < 0.4
+    assert REWARDS["recall"](long, item) == 1.0 and REWARDS["f1"](long, item) < 0.4
+    sum_item = {"task": "mult", "answers": ["12"]}  # a reasoning item: solved or not
+    assert REWARDS["em"]("3 * 4 = 12. Answer: 12", sum_item) == REWARDS["f1"]("Answer: 12", sum_item) == 1.0
+    assert REWARDS["f1"]("Answer: 13", sum_item) == 0.0
 
 
 def test_policy_loss_is_reinforce_on_fresh_samples_and_clips_stale_ones():
@@ -61,3 +64,19 @@ def test_pass_at_k_and_sample_summary():
     s = summarize_samples(rows)
     assert s["f1"] == 100 * (0.375 + 0.2) / 2 and s["same8"] == 50.0
     assert s["pass@1"] == 100 * 0.25 / 2 and s["best2_f1"] == 100 * (1.0 + 0.2) / 2 and "pass@8" not in s
+
+
+def test_curriculum_draws_near_the_top_level_and_moves_up_once_it_is_mostly_solved():
+    cfg = GRPOConfig(curriculum="track,mult,count", start="track:7,mult:5,count:5", window=4, promote=0.7)
+    ladder = Curriculum(cfg, 0)
+    items = ladder.draw(300)
+    assert {it["task"] for it in items} == {"track", "mult", "count"}
+    assert {it["subset"] for it in items if it["task"] == "track"} == {"track-05", "track-06", "track-07"}
+    assert {it["subset"] for it in items if it["task"] == "count"} == {"count-3", "count-4", "count-5"}
+    sizes = [tuple(map(int, it["subset"][5:].split("x"))) for it in items if it["task"] == "mult"]
+    assert {max(s) for s in sizes} == {3, 4, 5} and (1, 5) in sizes and (5, 2) in sizes
+    top = [it for it in items if it["subset"] == "track-07"][:4]
+    low = [it for it in items if it["subset"] == "track-06"][:1]
+    assert ladder.update(top[:3] + low, [[1, 1, 0, 1]] * 3 + [[1, 1, 1, 1]]) == []  # 3 groups at the top so far
+    assert ladder.update(top[3:], [[1, 1, 1, 0]]) == ["track"] and ladder.top["track"] == 8
+    assert ladder.solved()["track"] is None and ladder.top["count"] == 5
