@@ -143,6 +143,20 @@ Check published results before each experiment; where a reliable result exists, 
 - RL sharpens rather than widens: pass@1 51.6 → 60.3 on squad-val, but pass@16 80.8 → 77.2 (mrqa-ood 48.7 → 43.1); from 4 samples on the start model answers more questions. More SFT spreads the samples instead.
 - Checks on the RL recipe, one seed each: a reward that counts only recall (flawed on purpose) doubles the answer length and costs 5.3 on mrqa-ood; RL straight from the base, without SFT, learns (dev F1 2.5 → 54.6) but never learns to stop, and instead pads the 32-token budget with `#` after the answer, which the SQuAD normalization deletes (94% of its answers). An EM reward, no KL, and groups of 4 or 16 stay within the noise of a single run (rerunning the same config moved mrqa-ood by 0.9).
 - Sampling speed: decoding prompts of different lengths as one batch (`GPT.generate_ragged`) cut a sampling step from 2.6 s to 0.4 s. With a mask, PyTorch's attention falls back to a slow kernel for grouped-query attention, so the query heads that share a key head go in as extra query rows.
+- ✅ An LLM judge as the reward (`pinwheel/judge.py`, `scripts/xsum_data.py`):
+  - **Task.** One-sentence summaries of BBC articles (XSum: the article without its lead sentence; the lead is the reference). M2 is fine-tuned on 100k articles, then trained with GRPO on 16 other articles × 8 samples per step for 150 steps, with one of two rewards:
+    - a 1–10 score from Gemini 4 Neon (High), called through the agy CLI once per group;
+    - word F1 against the reference.
+  - **Blind judging.** On 200 test articles, the start, both RL models and the reference were shuffled and scored together:
+    - The judge-trained model gains +1.05 with Neon and +1.10 with Claude Opus 5.5, a judge it never saw (p ≈ 1e-12). The judges agree article by article (r = 0.90 on the per-article gain).
+    - The F1-trained model gains nothing (−0.07 / −0.04), though its word F1 rises by 2.2.
+    - The judge-trained model's word F1 falls by 2.1.
+  - **What the judge reward buys.** No sign of gaming the judge at this length, but what it buys is narrow:
+    - Its summaries are 30% shorter, copy three times as many 4-grams from the article, and invent fewer names and numbers: 21% of them contain one the article lacks, against 55% at the start.
+    - Scored separately for faithfulness and for informativeness, it gains +1.9 / +1.8 on faithfulness (Neon / Opus) and nothing on informativeness (−0.1 / +0.0).
+    - The F1 reward leans the other way: +0.34 / +0.16 on informativeness (significant with Neon only), nothing on faithfulness.
+  - **Distance to the reference.** The human reference scores 7.3–7.6 and the best model 3.6; the gap is mostly informativeness, which neither reward moved much.
+  - **Quota.** Neon allows about 1,400 calls per 5 hours, which capped the run at 150 steps.
 - Goal: a measurable gain on an automatic eval, plus a CPU inference demo.
 
 ## Code
