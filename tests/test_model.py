@@ -174,3 +174,29 @@ def test_n_loop_runs_fewer_passes_with_the_first_loop_embeddings():
         h = model.blocks[b](h, cos, sin)
     torch.testing.assert_close(model(x, n_loop=2), torch.nn.functional.linear(model.norm(h), model.tok_emb.weight))
     assert model.flops_per_token(64, 2) < model.flops_per_token(64)
+
+
+
+def decode_logits(model, steps):
+    """The tokens a generator yields and the last-position logits of the forward passes that produced them."""
+    seen, forward = [], model.forward
+    model.forward = lambda *args, **kwargs: seen.append(forward(*args, **kwargs)) or seen[-1]
+    tokens = torch.stack(list(steps), 1)
+    del model.forward
+    return tokens, [out[:, -1] for out in seen[-(tokens.size(1) - 1):]]
+
+
+def test_ragged_generation_matches_one_prompt_at_a_time():
+    gpt2 = GPTConfig(**{**TINY.__dict__, "arch": "gpt2", "n_kv_head": 4})
+    for cfg in (TINY, gpt2, LOOPED):
+        torch.manual_seed(0)
+        model = GPT(cfg).eval()
+        # Different lengths, two of the same length, and one prompt twice (prefilled once for both rows).
+        prompts = [torch.randint(0, cfg.vocab_size, (n,)).tolist() for n in (5, 9, 9, 12)]
+        prompts.append(prompts[1])
+        tokens, logits = decode_logits(model, model.generate_ragged(prompts, 8, temperature=0, prefill_rows=1))
+        for r, p in enumerate(prompts):
+            alone_tokens, alone_logits = decode_logits(model, model.generate(torch.tensor([p]), 8, temperature=0))
+            assert tokens[r].tolist() == alone_tokens[0].tolist()
+            for step, alone in zip(logits, alone_logits):
+                torch.testing.assert_close(step[r], alone[0], atol=1e-5, rtol=1e-4)

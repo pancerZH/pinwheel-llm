@@ -63,29 +63,32 @@ def score(pred, answers):
 
 @torch.no_grad()
 def answer_tokens(model, tok, prompts, batch_size=64, max_new_tokens=MAX_ANSWER_TOKENS, temperature=0.0,
-                  generator=None):
+                  generator=None, batch_tokens=2**18):
     """The answer to every prompt (lists of token ids): up to and including <|end|>, or max_new_tokens without it.
 
-    Greedy at temperature 0, else sampled. Prompts of the same length share a batch, so there is no padding to mask.
+    Greedy at temperature 0, else sampled. Prompts sorted by length are decoded together while the batch's cache
+    (rows x the longest prompt plus max_new_tokens) stays within batch_tokens; batch_size distinct prompts of one
+    length are prefilled together (GPT.generate_ragged).
     """
     device = next(model.parameters()).device
     end = tok.token_to_id("<|end|>")
-    by_len = defaultdict(list)
-    for i, p in enumerate(prompts):
-        by_len[len(p)].append(i)
+    order = sorted(range(len(prompts)), key=lambda i: len(prompts[i]))
     out = [None] * len(prompts)
-    for rows in by_len.values():
-        for k in range(0, len(rows), batch_size):
-            chunk = rows[k : k + batch_size]
-            x = torch.tensor([prompts[i] for i in chunk], device=device)
-            steps, done = [], torch.zeros(len(chunk), dtype=torch.bool, device=device)
-            for t in model.generate(x, max_new_tokens, temperature=temperature, generator=generator):
-                steps.append(t)
-                done |= t == end
-                if done.all():
-                    break
-            for i, ids in zip(chunk, torch.stack(steps, 1).tolist()):
-                out[i] = ids[: ids.index(end) + 1] if end in ids else ids
+    k = 0
+    while k < len(order):
+        n = 1
+        while k + n < len(order) and (n + 1) * (len(prompts[order[k + n]]) + max_new_tokens) <= batch_tokens:
+            n += 1
+        chunk, k = order[k : k + n], k + n
+        steps, done = [], torch.zeros(len(chunk), dtype=torch.bool, device=device)
+        for t in model.generate_ragged([prompts[i] for i in chunk], max_new_tokens, temperature=temperature,
+                                       generator=generator, prefill_rows=batch_size):
+            steps.append(t)
+            done |= t == end
+            if done.all():
+                break
+        for i, ids in zip(chunk, torch.stack(steps, 1).tolist()):
+            out[i] = ids[: ids.index(end) + 1] if end in ids else ids
     return out
 
 

@@ -16,6 +16,7 @@ i + k + 1 through the shared output head. forward(..., mtp=True) returns their l
 """
 
 import math
+from collections import defaultdict
 from dataclasses import dataclass, replace
 
 import torch
@@ -56,10 +57,24 @@ def apply_rope(x, cos, sin):
 
 
 class KVCache:
-    """Keys and values of one layer, filled in as tokens are generated."""
+    """Keys and values of one layer, filled in as tokens are generated.
+
+    For prompts of different lengths (GPT.generate_ragged) every prompt is put in right-aligned, so all rows
+    write their next token into the same slot; `start` is the slot where each row's prompt begins, and
+    `mask` hides the empty slots in front of it.
+    """
 
     def __init__(self, max_len):
         self.max_len, self.pos, self.k, self.v = max_len, 0, None, None
+        self.start = self.mask = None
+
+    def put(self, rows, k, v, end, batch):
+        """The prefilled keys and values of some rows of a batch, placed so they end just before slot `end`."""
+        if self.k is None:
+            self.k = k.new_zeros(batch, k.size(1), self.max_len, k.size(3))
+            self.v = v.new_zeros(batch, v.size(1), self.max_len, v.size(3))
+        self.k[rows, :, end - k.size(2) : end] = k
+        self.v[rows, :, end - v.size(2) : end] = v
 
     def update(self, k, v):
         B, H, T, D = k.shape
@@ -97,8 +112,16 @@ class Attention(nn.Module):
             q, k = apply_rope(q, cos, sin), apply_rope(k, cos, sin)
         if cache is not None:
             k, v = cache.update(k, v)
-        # A prompt needs the causal mask; a single new token may see everything in the cache.
-        y = F.scaled_dot_product_attention(q, k, v, is_causal=T > 1, enable_gqa=True)
+        if cache is not None and cache.mask is not None:
+            # Prompts of different lengths, one new token each: the mask hides the empty slots before each prompt.
+            # With a mask SDPA's GQA falls back to a slow kernel (10x here), so the query heads that share a key
+            # head go in as that head's query rows instead.
+            q = q.reshape(B, self.n_kv_head, -1, self.head_dim)
+            y = F.scaled_dot_product_attention(q, k, v, attn_mask=cache.mask[..., : k.size(2)])
+            y = y.reshape(B, self.n_head, T, self.head_dim)
+        else:
+            # A prompt needs the causal mask; a single new token may see everything in the cache.
+            y = F.scaled_dot_product_attention(q, k, v, is_causal=T > 1, enable_gqa=True)
         return self.wo(y.transpose(1, 2).reshape(B, T, -1))
 
 
@@ -230,12 +253,17 @@ class GPT(nn.Module):
         """The residual stream after the last block, and the RoPE tables of these positions."""
         T = idx.size(1)
         pos = caches[0].pos if caches else 0
+        start = caches[0].start if caches else None
+        # Rows of different lengths count positions from the start of their own prompt: (B, T).
+        positions = None if start is None else pos - start[:, None] + torch.arange(T, device=idx.device)
         x = self.tok_emb(idx)
-        if self.pos_emb is None:
+        if self.pos_emb is None and positions is None:
             cos, sin = self.cos[pos : pos + T], self.sin[pos : pos + T]
+        elif self.pos_emb is None:
+            cos, sin = self.cos[positions][:, None], self.sin[positions][:, None]  # (B, 1, T, head_dim / 2)
         else:
             cos = sin = None
-            x = x + self.pos_emb(torch.arange(pos, pos + T, device=idx.device))
+            x = x + self.pos_emb(torch.arange(pos, pos + T, device=idx.device) if positions is None else positions)
         order = self.order if n_loop is None else self.loop_order(n_loop)
         for i, (b, loop) in enumerate(order):
             if loop is not None:
@@ -277,6 +305,47 @@ class GPT(nn.Module):
         max_new_tokens = min(max_new_tokens, self.cfg.max_seq_len - idx.size(1))
         caches = [KVCache(idx.size(1) + max_new_tokens) for _ in self.order]  # one per layer run
         logits = self(idx, caches=caches)[:, -1]
+        yield from self._decode(logits, caches, max_new_tokens, temperature, top_k, top_p, generator)
+
+    @torch.no_grad()
+    def generate_ragged(self, prompts, max_new_tokens, temperature=1.0, top_k=None, top_p=None, generator=None,
+                        prefill_rows=64):
+        """generate() for prompts of different lengths (lists of ids), decoded together as one batch.
+
+        Each distinct prompt is prefilled once, with up to prefill_rows others of its length and no padding;
+        its keys and values then go right-aligned into one cache for all the rows that hold it.
+        """
+        device = self.tok_emb.weight.device
+        end = max(map(len, prompts))
+        max_new_tokens = min(max_new_tokens, self.cfg.max_seq_len - end)
+        caches = [KVCache(end + max_new_tokens) for _ in self.order]
+        rows_of = defaultdict(list)  # distinct prompt -> the rows that hold it
+        for i, p in enumerate(prompts):
+            rows_of[tuple(p)].append(i)
+        by_len = defaultdict(list)
+        for p in rows_of:
+            by_len[len(p)].append(p)
+        logits = None
+        for group in by_len.values():
+            for k in range(0, len(group), prefill_rows):
+                chunk = group[k : k + prefill_rows]
+                sub = [KVCache(len(chunk[0])) for _ in self.order]
+                out = self(torch.tensor(chunk, device=device), caches=sub)[:, -1]
+                src = torch.tensor([j for j, p in enumerate(chunk) for _ in rows_of[p]], device=device)
+                rows = torch.tensor([r for p in chunk for r in rows_of[p]], device=device)
+                if logits is None:
+                    logits = out.new_empty(len(prompts), out.size(-1))
+                logits[rows] = out[src]
+                for cache, s in zip(caches, sub):
+                    cache.put(rows, s.k[src], s.v[src], end, len(prompts))
+        start = end - torch.tensor([len(p) for p in prompts], device=device)
+        mask = (torch.arange(end + max_new_tokens, device=device) >= start[:, None])[:, None, None]  # (B, 1, 1, S)
+        for cache in caches:
+            cache.pos, cache.start, cache.mask = end, start, mask
+        yield from self._decode(logits, caches, max_new_tokens, temperature, top_k, top_p, generator)
+
+    def _decode(self, logits, caches, max_new_tokens, temperature, top_k, top_p, generator):
+        """Sample from the prompt's last logits, then feed each new token back through the cache."""
         for i in range(max_new_tokens):
             next_id = sample_next(logits, temperature, top_k, top_p, generator)
             yield next_id
