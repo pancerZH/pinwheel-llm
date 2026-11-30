@@ -10,6 +10,8 @@ It does not depend on the vocabulary, but it does depend on the data, so compare
 
 **Experiment tree: <https://pancerzh.github.io/pinwheel-llm/tree/>** shows every run as a node: the change it tested, its val BPB against the run it branched from, and what was concluded. It is built by `scripts/tree.py`.
 
+**In-browser demo: <https://pancerzh.github.io/pinwheel-llm/demo/>** answers a question about a passage with the reading-QA model (M2 fine-tuned on SQuAD), quantized to 4 or 8 bits and run on your CPU by llama.cpp compiled to WebAssembly. The model (31.5 or 54 MB) is downloaded when you first ask. The weights are CC BY-SA 4.0, since SQuAD is. It is built by `scripts/demo_site.py` from `demo/index.html`.
+
 ## Quick start
 
 ```
@@ -169,6 +171,7 @@ Check published results before each experiment; where a reliable result exists, 
     - A 512-token prompt takes about 0.1 s in every format, since reading the prompt is bound by compute.
     - A SQuAD answer (about 200 prompt tokens) takes 65 / 49 / 37 ms in f32 / q8_0 / q4_0, and 162 ms with q4_0 on one thread.
   - **PyTorch's own kernels.** Its int8 and int4 weight-only kernels are slower than fp32 on this AVX2-only CPU: 2 to 6 s for the same prompt.
+  - **In the browser.** The same q4_0 / q8_0 files run in the browser (wllama, llama.cpp in WebAssembly, on the CPU). With 8 threads, a SQuAD question takes about 120 ms and decoding 1.2 / 1.9 ms per token, close to native; with one thread it is about 0.65 s per question. A static host cannot send the cross-origin isolation headers that threads need, so the demo adds them with a service worker (coi-serviceworker).
 - Goal, met: a measurable gain on an automatic eval (RL over SFT on the out-of-domain reading-QA sets, +1.5 over four seeds) and a CPU inference demo (`python -m pinwheel.cpu ask`: an answer in about 40 ms with the 31.5 MB q4_0 file).
 
 ## Code
@@ -200,6 +203,7 @@ scripts/decontam.py          mark val tokens found verbatim in a training file (
 scripts/anneal_data.py       tokenize high-quality sources and mix them by token share for a quality cooldown
 scripts/qa_data.py           SQuAD / MRQA test sets in the QA format
 scripts/xsum_data.py         XSum one-sentence summaries in the QA format
+scripts/demo_site.py         assemble the in-browser demo (demo/index.html, wllama, the GGUF files) into runs/demo/
 ```
 
 ## License

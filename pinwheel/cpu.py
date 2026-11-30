@@ -41,7 +41,7 @@ def gguf_path(run, typ):
     return OUT / f"{run}-{typ}.gguf"
 
 
-def write_f32(ckpt_path, out):
+def write_f32(ckpt_path, out, name=None, license=None):
     import gguf
 
     ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=True)
@@ -49,6 +49,10 @@ def write_f32(ckpt_path, out):
     if cfg["arch"] != "llama" or not cfg["qk_norm"] or cfg["n_loop"] != 1 or cfg["mtp"]:
         raise ValueError("only the v1 recipe maps onto qwen3: llama arch, QK-Norm, no loop")
     w = gguf.GGUFWriter(str(out), "qwen3")
+    if name:
+        w.add_name(name)
+    if license:
+        w.add_license(license)
     w.add_context_length(cfg["max_seq_len"])
     w.add_embedding_length(cfg["d_model"])
     w.add_block_count(cfg["n_layer"])
@@ -112,11 +116,11 @@ def to_checkpoint(gguf_file, ckpt_path, out):
     return types
 
 
-def export(ckpt_path, types):
+def export(ckpt_path, types, name=None, license=None):
     run = Path(ckpt_path).stem
     OUT.mkdir(parents=True, exist_ok=True)
     f32 = gguf_path(run, "f32")
-    write_f32(ckpt_path, f32)
+    write_f32(ckpt_path, f32, name, license)
     print(f"{f32}: {f32.stat().st_size / 1e6:.1f} MB")
     for typ in types:
         q = gguf_path(run, typ)
@@ -268,12 +272,14 @@ def main():
     p.add_argument("--limit", type=int, default=200)
     p.add_argument("--context", help="ask: a file with the passage")
     p.add_argument("--question", help="ask: the question")
+    p.add_argument("--name", help="export: the model name in the GGUF metadata")
+    p.add_argument("--license", help="export: the license in the GGUF metadata, e.g. cc-by-sa-4.0")
     p.add_argument("--prompt_len", type=int, default=512)
     p.add_argument("--new_tokens", type=int, default=128)
     p.add_argument("--reps", type=int, default=3)
     args = p.parse_args()
     if args.command == "export":
-        export(args.ckpt, args.types)
+        export(args.ckpt, args.types, args.name, args.license)
     elif args.command == "check":
         check(args.ckpt, args.types, args.data_dir, args.windows, args.set, args.limit, args.threads)
     elif args.command == "speed":

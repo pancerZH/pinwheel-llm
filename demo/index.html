@@ -1,0 +1,107 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>pinwheel: a 50M-parameter reader in your browser</title>
+<!-- Adds the cross-origin isolation headers GitHub Pages cannot send, so the model can use several threads. -->
+<script src="coi-serviceworker.js"></script>
+<style>
+  body { font: 15px/1.55 system-ui, sans-serif; max-width: 760px; margin: 2em auto; padding: 0 1em; color: #222; }
+  h1 { font-size: 1.6em; margin-bottom: .2em; }
+  textarea, input[type=text] { width: 100%; box-sizing: border-box; font: inherit; padding: .5em; }
+  textarea { height: 12em; }
+  label { display: block; margin-top: .8em; }
+  fieldset { border: 1px solid #ddd; margin-top: 1em; }
+  button { font: inherit; padding: .45em 1.4em; margin-top: .8em; }
+  #answer { font-size: 1.35em; font-weight: 600; margin: .8em 0 .2em; min-height: 1.5em; }
+  .note, footer { color: #666; font-size: .9em; }
+  footer { margin-top: 2.5em; border-top: 1px solid #eee; padding-top: 1em; }
+</style>
+</head>
+<body>
+<h1>A 50M-parameter reader, running in your browser</h1>
+<p>A small language model trained from scratch in <a href="https://github.com/pancerZH/pinwheel-llm">pinwheel-llm</a>,
+fine-tuned on SQuAD to answer a question by copying a short span from the passage. It runs on your CPU with llama.cpp
+compiled to WebAssembly (<a href="https://github.com/ngxson/wllama">wllama</a>); nothing is sent to a server.</p>
+
+<fieldset>
+  <legend>Model (downloaded when you first ask, then cached by the browser)</legend>
+  <label><input type="radio" name="model" value="q4_0" checked> q4_0, 31.5 MB: fastest, slightly less accurate</label>
+  <label><input type="radio" name="model" value="q8_0"> q8_0, 54 MB: as accurate as the unquantized model</label>
+</fieldset>
+
+<label>Passage (English, up to about 700 words)
+<textarea id="context">The Rhine is a European river that begins in the Swiss canton of Graubünden in the southeastern Swiss Alps, forms part of the Swiss-Austrian, Swiss-Liechtenstein, Swiss-German and then the Franco-German border, then flows through the German Rhineland and the Netherlands and eventually empties into the North Sea. It is about 1,230 kilometres long.</textarea></label>
+<label>Question <input type="text" id="question" value="Where does the Rhine empty into?"></label>
+<button id="ask">Answer</button>
+<div id="answer"></div>
+<div id="timing" class="note"></div>
+<p id="status" class="note"></p>
+
+<footer>
+  <p>The model only reads: it answers with words from the passage and knows little beyond it. If the passage does not
+  contain the answer, it still picks something. On the SQuAD validation set it gets about 72 F1; quantization costs
+  q4_0 about 0.7.</p>
+  <p>Model weights (<a href="models/pinwheel-50m-reading-qa-q4_0.gguf">q4_0</a>,
+  <a href="models/pinwheel-50m-reading-qa-q8_0.gguf">q8_0</a>, GGUF) are licensed under
+  <a href="https://creativecommons.org/licenses/by-sa/4.0/">CC BY-SA 4.0</a>. The base model was pretrained on
+  FineWeb-Edu, Cosmopedia v2 and FineMath (Hugging Face, ODC-By 1.0) and fine-tuned on SQuAD v1.1 (Rajpurkar et al.,
+  CC BY-SA 4.0). Code: Apache-2.0. wllama and coi-serviceworker: MIT (<a href="LICENSES.txt">licenses</a>).</p>
+</footer>
+
+<script type="module">
+import { Wllama } from './wllama/wllama.js';
+
+const $ = (id) => document.getElementById(id);
+const MAX_ANSWER = 32, N_CTX = 1024;
+let wllama = null, loaded = null;
+
+async function load(model) {
+  if (loaded === model) return;
+  if (wllama) await wllama.exit();
+  loaded = null;
+  wllama = new Wllama({ default: './wllama/wllama.wasm' });
+  const t0 = performance.now();
+  await wllama.loadModelFromUrl(`./models/pinwheel-50m-reading-qa-${model}.gguf`, {
+    n_ctx: N_CTX, n_batch: N_CTX, n_gpu_layers: 0, warmup: true,
+    progressCallback: ({ loaded: done, total }) => {
+      $('status').textContent = `Downloading ${model}: ${Math.round(100 * done / total)}%`;
+    },
+  });
+  loaded = model;
+  $('status').textContent = `${model} loaded in ${((performance.now() - t0) / 1000).toFixed(1)} s, ` +
+    `${wllama.getNumThreads()} thread(s).`;
+}
+
+// The prompt template the model was fine-tuned on (pinwheel.qa).
+async function answer(context, question) {
+  const prompt = `<|bos|><|user|>${context}\n\nQuestion: ${question}<|end|><|assistant|>`;
+  const n = (await wllama.tokenize(prompt)).length;
+  if (n + MAX_ANSWER > N_CTX) throw new Error(`The passage is too long: ${n} tokens, the limit is ${N_CTX - MAX_ANSWER}.`);
+  const t = performance.now();
+  const r = await wllama.createCompletion({ prompt, max_tokens: MAX_ANSWER, temperature: 0, top_k: 1 });
+  return { text: r.choices[0].text.trim(), ms: performance.now() - t, timings: r.timings };
+}
+
+$('ask').onclick = async () => {
+  $('ask').disabled = true;
+  $('answer').textContent = '';
+  $('timing').textContent = '';
+  try {
+    await load(document.querySelector('input[name=model]:checked').value);
+    $('answer').textContent = '…';
+    const r = await answer($('context').value.split(/\s+/).join(' ').trim(), $('question').value.trim());
+    $('answer').textContent = r.text || '(no answer)';
+    const tm = r.timings;
+    $('timing').textContent = `${Math.round(r.ms)} ms` + (tm ? `: read ${tm.prompt_n} tokens in ` +
+      `${Math.round(tm.prompt_ms)} ms, wrote ${tm.predicted_n} at ${tm.predicted_per_token_ms.toFixed(1)} ms each` : '');
+  } catch (e) {
+    $('answer').textContent = '';
+    $('status').textContent = String(e.message || e);
+  }
+  $('ask').disabled = false;
+};
+</script>
+</body>
+</html>
