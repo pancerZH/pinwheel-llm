@@ -70,15 +70,16 @@ def targets(x):
 QK = ("tok_emb.", "attn_norm.", "attn.wq.", "attn.wk.", "attn.q_norm.", "attn.k_norm.")
 
 
-def mimic_loss(model, x, layers=None):
-    """Mean cross-entropy over the (lowest `layers`) layers and kept rows, and the attention mass each head puts on
-    its target."""
+def mimic_loss(model, x, layers=None, kinds=("assoc", "prev")):
+    """Mean cross-entropy over the (lowest `layers`) layers, the kinds of head asked for and their kept rows, and the
+    attention mass each kind of head puts on its target (association, previous token)."""
     assoc, has, prev, has_prev = targets(x)
     losses, masses = [], []
     for logp in head_logprobs(model, x)[:layers]:
-        for j, (t, m) in enumerate(((assoc, has), (prev, has_prev))):
+        for j, (kind, t, m) in enumerate((("assoc", assoc, has), ("prev", prev, has_prev))):
             lp = logp[:, j].clamp(min=-1e4)  # -inf above the diagonal, where the target is 0
-            losses.append(-(t * lp).sum(-1)[m].mean())
+            if kind in kinds:
+                losses.append(-(t * lp).sum(-1)[m].mean())
             masses.append((t * lp.exp()).sum(-1)[m].mean())
     return torch.stack(losses).mean(), torch.stack(masses).view(-1, 2).mean(0)
 
@@ -95,6 +96,7 @@ def main():
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--params", default="qk", choices=("qk", "all"))
     ap.add_argument("--layers", type=int, default=None, help="mimic in this many of the lowest layers (default all)")
+    ap.add_argument("--kinds", default="assoc,prev", help="which heads to mimic: assoc, prev or both")
     ap.add_argument("--until", default="", help="A,P: stop once the association mass reaches A and the previous-token mass P")
     args = ap.parse_args()
     torch.manual_seed(args.seed)
@@ -112,7 +114,7 @@ def main():
         x = pool[torch.randint(len(pool), (args.batch, args.length), device="cuda")]
         x[:, 0] = bos
         with torch.autocast("cuda", dtype=torch.bfloat16):
-            loss, mass = mimic_loss(model, x, args.layers)
+            loss, mass = mimic_loss(model, x, args.layers, args.kinds.split(","))
         until = [float(v) for v in args.until.split(",")] if args.until else None
         done = step == args.steps or (until and mass[0].item() >= until[0] and mass[1].item() >= until[1])
         if step % 100 == 0 or done:
