@@ -1630,6 +1630,7 @@ function resetGame() {
   updateStatsUI();
   renderHistory();
   updatePromptPreview();
+  updateAutoButton();
 }
 
 // ---------- Wllama Inference ----------
@@ -1773,6 +1774,7 @@ function renderProbs(dec) {
 function updateAutoButton() {
   const btn = $('btn-auto');
   btn.classList.toggle('running', autoRunning);
+  btn.disabled = gameOver;
   $('auto-label').textContent = autoRunning ? I18N[lang].pause : I18N[lang].auto_play;
   $('btn-step').disabled = autoRunning || busy || gameOver;
 }
@@ -1828,7 +1830,7 @@ async function runSingleStep() {
 }
 
 async function startAuto() {
-  if (gameOver) resetGame();
+  if (gameOver) return;
   if (autoRunning) {
     stopAuto();
     return;
@@ -1859,6 +1861,7 @@ async function startAuto() {
       break;
     } finally {
       busy = false;
+      updateAutoButton();
     }
     if (!autoRunning || myToken !== autoToken || gameOver) break;
     const wait = Math.max(0, STEP_INTERVAL_MS - (performance.now() - t0));
