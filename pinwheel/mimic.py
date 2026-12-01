@@ -4,7 +4,12 @@ another to the token just before it, then saved as a checkpoint to fine-tune fro
 else is trained for: no text, no boards. The loss is the cross-entropy of each head's attention against its target
 pattern (uniform over the earlier copies; all on the previous token); rows with no earlier copy are left out.
 
-    uv run python -m pinwheel.mimic --base ckpt/4b-anneal-m2-10b.pt --out ckpt/7m-mimic-init.pt
+--params qk trains only what feeds the queries and keys (embedding, attention norms, wq, wk, q/k norms): every
+other weight keeps its initialization, so the zero-initialized outputs of attention and MLP stay zero. --layers
+mimics in the lowest layers only; --until stops once the association heads put that much attention on their target.
+
+    uv run python -m pinwheel.mimic --base ckpt/4b-anneal-m2-10b.pt --out ckpt/7m-mimic-init.pt --params all
+    uv run python -m pinwheel.mimic --base ckpt/4b-anneal-m2-10b.pt --out ckpt/7m-gentle-init.pt --layers 5 --until 0.6
 """
 
 import argparse
@@ -61,11 +66,15 @@ def targets(x):
     return assoc, has, prev, has_prev
 
 
-def mimic_loss(model, x):
-    """Mean cross-entropy over layers and kept rows, and the attention mass each head puts on its target."""
+QK = ("tok_emb.", "attn_norm.", "attn.wq.", "attn.wk.", "attn.q_norm.", "attn.k_norm.")
+
+
+def mimic_loss(model, x, layers=None):
+    """Mean cross-entropy over the (lowest `layers`) layers and kept rows, and the attention mass each head puts on
+    its target."""
     assoc, has, prev, has_prev = targets(x)
     losses, masses = [], []
-    for logp in head_logprobs(model, x):
+    for logp in head_logprobs(model, x)[:layers]:
         for j, (t, m) in enumerate(((assoc, has), (prev, has_prev))):
             lp = logp[:, j].clamp(min=-1e4)  # -inf above the diagonal, where the target is 0
             losses.append(-(t * lp).sum(-1)[m].mean())
@@ -83,6 +92,9 @@ def main():
     ap.add_argument("--pool", type=int, default=64, help="tokens to draw from: the 16 board letters and others")
     ap.add_argument("--lr", type=float, default=1e-3)
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--params", default="qk", choices=("qk", "all"))
+    ap.add_argument("--layers", type=int, default=None, help="mimic in this many of the lowest layers (default all)")
+    ap.add_argument("--until", type=float, default=0.0, help="stop once the association mass reaches this")
     args = ap.parse_args()
     torch.manual_seed(args.seed)
     base = torch.load(args.base, map_location="cpu", weights_only=True)
@@ -92,20 +104,22 @@ def main():
     others = [i for i in torch.randperm(1000).tolist() if i not in letters and i >= 16][: args.pool - 16]
     pool = torch.tensor(letters + others, device="cuda")
     bos = tok.token_to_id("<|bos|>")
-    opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.0)
+    params = [p for k, p in model.named_parameters() if args.params == "all" or any(q in k for q in QK)]
+    opt = torch.optim.AdamW(params, lr=args.lr, weight_decay=0.0)
     start = time.time()
     for step in range(args.steps + 1):
         x = pool[torch.randint(len(pool), (args.batch, args.length), device="cuda")]
         x[:, 0] = bos
         with torch.autocast("cuda", dtype=torch.bfloat16):
-            loss, mass = mimic_loss(model, x)
-        if step % 100 == 0:
+            loss, mass = mimic_loss(model, x, args.layers)
+        done = step == args.steps or (args.until and mass[0].item() >= args.until)
+        if step % 100 == 0 or done:
             print(f"step {step}  loss {loss.item():.4f}  association {mass[0].item():.3f}  previous token "
                   f"{mass[1].item():.3f}  ({time.time() - start:.0f} s)", flush=True)
-        if step == args.steps:
+        if done:
             break
         loss.backward()
-        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        torch.nn.utils.clip_grad_norm_(params, 1.0)
         opt.step()
         opt.zero_grad(set_to_none=True)
     Path(args.out).parent.mkdir(parents=True, exist_ok=True)

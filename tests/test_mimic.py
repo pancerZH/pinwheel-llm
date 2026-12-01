@@ -25,3 +25,20 @@ def test_mimicking_teaches_both_heads():
         opt.step()
         opt.zero_grad()
     assert mass[0] > 0.5 and mass[1] > 0.9, mass  # evenly over earlier copies is hard with RoPE; M2 itself reaches 0.58
+
+
+def test_qk_only_mimicking_leaves_the_outputs_alone():
+    torch.manual_seed(0)
+    model = GPT(TINY)
+    from pinwheel.mimic import QK
+    before = {k: w.clone() for k, w in model.state_dict().items()}
+    params = [p for k, p in model.named_parameters() if any(q in k for q in QK)]
+    opt = torch.optim.AdamW(params, lr=3e-3)
+    for _ in range(20):
+        loss, _ = mimic_loss(model, torch.randint(8, (8, 16)), layers=1)
+        loss.backward()
+        opt.step()
+        opt.zero_grad()
+    after = model.state_dict()
+    assert all(torch.equal(after[k], before[k]) for k in after if not any(q in k for q in QK))
+    assert not torch.equal(after["blocks.0.attn.wq.weight"], before["blocks.0.attn.wq.weight"])
