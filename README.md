@@ -250,6 +250,62 @@ Check published results before each experiment; where a reliable result exists, 
     - So writing lowest digit first raises the ceiling but not the reach. Steps, digits or zeros: any length the model has not seen fails the same way.
 - Stopped here. RL with a checked answer goes past the SFT boundary where the next level is sometimes solved: tracking, and Countdown k 5 with more samples. A level that is never solved needs demonstrations, and each level needs its own. The common wall is the length learned in SFT.
 
+### Stage 7: playing a 2048-style sliding tile game (M7)
+- **Setup.**
+  - The game runs on a 64-bit bitboard (`pinwheel/tiles.py`).
+  - The model reads the board as one token per cell (the tile's exponent written as a letter) and answers with one word, the move. Illegal moves are masked (`pinwheel/play.py`).
+  - The teacher is expectimax to depth 3 with nneonneo's heuristic: 96% of its games reach 2048 and 72% reach 4096.
+  - Every number below comes from 200–400 games the model plays itself.
+  - A small n-tuple network trained by TD wins over 97% of games (Szubert & Jaśkowski 2014), so the question is not whether the game can be learned. It is what a language model brings to it and what it cannot learn.
+- ✅ **Baselines** (mean score, share of games reaching 2048):
+
+  | random | greedy | corner | depth 1 | depth 2 | depth 3 (teacher) |
+  |---|---|---|---|---|---|
+  | 1.1k, 0 | 2.0k, 0 | 2.6k, 0 | 4.2k, 0 | 31.8k, 66% | 67.2k, 96% |
+
+- ✅ **Imitating the teacher** (SFT on its moves, starting from M2):
+
+  | training data | mean score | reach 2048 | reach 4096 |
+  |---|---|---|---|
+  | 0.89M teacher decisions, 1 pass | 12.6k | 14% | 0 |
+  | the same, 3 passes | 21.7k | 44% | 4% |
+  | the same, 10 passes | 23.4k | 49% | 8% |
+  | DAgger, two rounds (1.7M decisions), 3 passes | 30.1k | 67% | 16% |
+  | **9.4M fresh teacher decisions, 1 pass** | **41.9k** | **80%** | **37%** |
+
+  - **Agreement with the teacher does not predict play.** Five variants agree with the teacher on 73–75% of its moves, yet reach 2048 in 2% to 23% of games. A model that memorized the data agrees most often (81%) and still reaches only 16%.
+  - **Errors compound.** On the boards the student reaches itself, it agrees with the teacher 9 points less often and makes costly mistakes twice as often. It does not fall apart after one error: it plays a little worse everywhere and collapses in the last ~30 moves.
+    - DAgger (the teacher labels the student's own boards) lifts it from 23% to 62%, then stops.
+  - **That ceiling was the amount of data.** Fresh data beats repeated data at the same number of steps: 80% against 49%. Without DAgger or search, imitation passes depth-2 expectimax.
+  - **Weighting matters a little.** Weighting each decision by how much a wrong move costs (the gap between the teacher's best two moves) adds 6 points over two seeds. Resampling toward crowded boards makes it worse.
+- ✅ **Looking one move ahead:**
+  - The prompt also shows the four boards each move would leave, computed by the program.
+    - With the same 0.89M decisions, 14% becomes 75%.
+    - With 4.7M fresh decisions it reaches 87% (4096: 52%, mean 54.2k, 81% of the teacher's score).
+  - When the model writes those four boards itself, it gets them right 99.9% of the time, yet plays at only 56%.
+    - The loss is averaged over the ~100 answer tokens, and the move is one of them.
+    - Weighting the move's loss 20 times lifts it to 74% when the model writes the boards, and 80% when the program does.
+- ✅ **Why language pretraining helps a board game.** M2 against the same model from random init:
+  - **The gap is real and lasting.** With 0.89M decisions and 1 pass: mean 12.6k against 8.8k, 2048 in 14% against 2%. Training 3 times longer does not close it. With 9.4M fresh decisions it shrinks to 41.9k against 36.1k but stays.
+  - **1B tokens of pretraining give all of it.** Checkpoints at 1, 2, 4, 8 and 10B tokens play alike (val BPB 1.061 → 0.984).
+  - **It is not the weights' statistics.** M2's weights shuffled within each tensor, or with each matrix's rows and columns permuted (singular values kept), play like random init.
+  - **It is not token meaning.** Assigning the letters to tile sizes in shuffled order changes nothing.
+  - **It is not one part.**
+    - Keeping only M2's attention, or only its MLPs, plays like random init.
+    - Keeping only its embedding recovers 30% of the gap.
+    - Attention plus embedding is worse than random init. Only the whole network carries it.
+  - **What is visible.** M2 already has heads that attend to earlier copies of the same token (the LEGO paper's association heads) and heads that attend to the previous token, which on the board is the cell to the left.
+    - Fine-tuning reuses them and grows heads that look 5 tokens back, at the cell above.
+    - Random-init models never grow clean heads, even with 9.4M decisions. They reach 72% some other way.
+  - **Planting such heads.** Previous-token heads planted in a random-init model recover about half the gap.
+    - How: a few dozen steps on random token sequences, updating only queries and keys.
+    - A control with random target positions recovers nothing.
+    - Planting them hard (all weights, 2000 steps) ruins the model: mean 2.7k.
+  - **Removing such heads.** Removing M2's previous-token heads costs nothing, because other heads take over.
+    - Removing one particular set of four heads with no visible pattern costs 2.6k (two seeds).
+    - Removing any one of those four costs nothing.
+  - So pretraining gives a starting point where generic local attention is easy to grow and to rebuild. About half of it can be planted. The rest is spread across the network.
+
 ## Code
 
 ```
@@ -268,6 +324,9 @@ pinwheel/judge.py            an LLM judge called through the agy CLI, and blind 
 pinwheel/quant.py            weight-only int8 / int4 rounding in PyTorch, CPU kernels against the GPU
 pinwheel/cpu.py              GGUF export and llama.cpp on the CPU (uv sync --group cpu): check, speed, ask
 pinwheel/tasks.py            generated reasoning problems (tracking, multiplication, Countdown): solutions and a checker
+pinwheel/tiles.py            a 2048-style sliding tile game on a bitboard, its text forms, and baseline and expectimax players
+pinwheel/play.py             the model as a tile-game player (move token, worked answer), scored in games and on the teacher's moves
+pinwheel/mimic.py            mimicking initialization: plant association and previous-token heads in a random model
 scripts/prepare.py           train the tokenizer, tokenize datasets
 scripts/plot.py              plot loss / BPB curves
 scripts/scaling.py           fit and plot the mini scaling law (run via scripts/scaling.sh)
@@ -283,6 +342,10 @@ scripts/xsum_data.py         XSum one-sentence summaries in the QA format
 scripts/reader_data.py       broader reading-QA training data (SQuAD 2.0, Natural Questions, HotpotQA) and its test sets
 scripts/demo_site.py         assemble the in-browser demo (demo/index.html, wllama, the GGUF files) into runs/demo/
 scripts/reason_data.py       the reasoning problems' training, dev and test sets (stage 6)
+scripts/tiles_play.py        play the baselines and the teacher, and save the teacher's decisions (stage 7)
+scripts/tiles_data.py        the teacher's decisions as training and dev sets (plain, weighted, with lookahead or worked answers)
+scripts/tiles_label.py       the teacher's values for the boards a student reached (DAgger)
+scripts/tiles_heads.py       which attention heads look at the same tile, the cell on the left and the cell above
 ```
 
 ## License
