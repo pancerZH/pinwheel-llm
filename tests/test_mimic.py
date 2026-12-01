@@ -42,3 +42,10 @@ def test_qk_only_mimicking_leaves_the_outputs_alone():
     after = model.state_dict()
     assert all(torch.equal(after[k], before[k]) for k in after if not any(q in k for q in QK))
     assert not torch.equal(after["blocks.0.attn.wq.weight"], before["blocks.0.attn.wq.weight"])
+
+
+def test_random_target_control():
+    from pinwheel.mimic import random_target
+    t, has = random_target(torch.zeros(4, 6, dtype=torch.long))
+    assert torch.equal(t.sum(-1)[:, 1:], torch.ones(4, 5)) and not has[:, 0].any()
+    assert (t.triu() == 0).all()  # only earlier positions

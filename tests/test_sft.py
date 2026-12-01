@@ -27,3 +27,15 @@ def test_init_weights_shuffle_permute_and_keep():
             assert torch.allclose(torch.linalg.svdvals(p), torch.linalg.svdvals(w), atol=1e-4)
         attn_or_emb = ".attn." in k or ".attn_norm." in k or k in ("tok_emb.weight", "norm.weight")
         assert torch.equal(c, w if attn_or_emb else fresh[k]), k
+
+
+def test_init_weights_ablate_heads():
+    state = pretrained()
+    model = GPT(TINY)
+    init_weights(model, state, "ablate:1.2", seed=0)
+    sd, hd = model.state_dict(), TINY.d_model // TINY.n_head
+    rows = slice(2 * hd, 3 * hd)
+    assert not torch.equal(sd["blocks.1.attn.wq.weight"][rows], state["blocks.1.attn.wq.weight"][rows])
+    assert sd["blocks.1.attn.wo.weight"][:, rows].abs().sum() == 0
+    assert torch.equal(sd["blocks.1.attn.wq.weight"][:rows.start], state["blocks.1.attn.wq.weight"][:rows.start])
+    assert torch.equal(sd["blocks.0.attn.wq.weight"], state["blocks.0.attn.wq.weight"])

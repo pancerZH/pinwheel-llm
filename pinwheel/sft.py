@@ -121,7 +121,9 @@ def init_weights(model, state, how, seed):
     permute  each matrix's rows and columns in random orders (vectors shuffled): each matrix keeps its singular
              values, but no layer lines up with the next any more;
     keep:<parts>  random init, then the pretrained weights of some parts, comma-separated: attn (the attention
-             layers and their norms), mlp (the MLPs and their norms), emb (the embedding and the final norm)."""
+             layers and their norms), mlp (the MLPs and their norms), emb (the embedding and the final norm);
+    ablate:<layer.head,...>  the pretrained weights, but those heads' query rows re-drawn at random and their output
+             columns zeroed (a head's keys and values are shared with its GQA pair, so they stay)."""
     g = torch.Generator().manual_seed(seed)
     perm = lambda n: torch.randperm(n, generator=g).to(next(iter(state.values())).device)
     if how == "base":
@@ -140,6 +142,15 @@ def init_weights(model, state, how, seed):
         own = model.state_dict()
         own.update({k: w for k, w in state.items() if any(KEEP[p](k) for p in parts)})
         model.load_state_dict(own)
+    elif how.startswith("ablate:"):
+        model.load_state_dict(state)
+        with torch.no_grad():
+            for spec in how.removeprefix("ablate:").split(","):
+                layer, head = map(int, spec.split("."))
+                attn = model.blocks[layer].attn
+                rows = slice(head * attn.head_dim, (head + 1) * attn.head_dim)
+                attn.wq.weight[rows] = torch.randn_like(attn.wq.weight[rows]) * attn.wq.weight.std()
+                attn.wo.weight[:, rows] = 0.0
     else:
         assert how == "random", how
 

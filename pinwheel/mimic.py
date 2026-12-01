@@ -53,6 +53,18 @@ def head_logprobs(model, x, heads=HEADS):
     return out
 
 
+def random_target(x):
+    """A control: each row's target is one earlier position drawn at random (B, T, T), and the rows that have one."""
+    B, T = x.shape
+    pick = (torch.rand(B, T, device=x.device) * torch.arange(T, device=x.device)).long()  # 0 .. t-1 for row t
+    t = torch.zeros(B, T, T, device=x.device)
+    t.scatter_(2, pick[..., None], 1.0)
+    t[:, 0] = 0.0  # the first token has nothing earlier
+    has = torch.ones(B, T, dtype=torch.bool, device=x.device)
+    has[:, 0] = False
+    return t, has
+
+
 def targets(x):
     """(association target, its row mask, previous-token target, its row mask), each target (B, T, T)."""
     B, T = x.shape
@@ -74,6 +86,9 @@ def mimic_loss(model, x, layers=None, kinds=("assoc", "prev")):
     """Mean cross-entropy over the (lowest `layers`) layers, the kinds of head asked for and their kept rows, and the
     attention mass each kind of head puts on its target (association, previous token)."""
     assoc, has, prev, has_prev = targets(x)
+    if "random" in kinds:  # the second head chases a random earlier position instead of the previous one
+        prev, has_prev = random_target(x)
+        kinds = (*kinds, "prev")
     losses, masses = [], []
     for logp in head_logprobs(model, x)[:layers]:
         for j, (kind, t, m) in enumerate((("assoc", assoc, has), ("prev", prev, has_prev))):
@@ -96,12 +111,17 @@ def main():
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--params", default="qk", choices=("qk", "all"))
     ap.add_argument("--layers", type=int, default=None, help="mimic in this many of the lowest layers (default all)")
-    ap.add_argument("--kinds", default="assoc,prev", help="which heads to mimic: assoc, prev or both")
+    ap.add_argument("--kinds", default="assoc,prev",
+                    help="which heads to mimic: assoc, prev, or random (a control: random earlier positions)")
+    ap.add_argument("--keep", default="", help="start from the base's weights of these parts (pinwheel.sft.KEEP)")
     ap.add_argument("--until", default="", help="A,P: stop once the association mass reaches A and the previous-token mass P")
     args = ap.parse_args()
     torch.manual_seed(args.seed)
     base = torch.load(args.base, map_location="cpu", weights_only=True)
     model = GPT(GPTConfig(**base["model_config"])).cuda()
+    if args.keep:
+        from pinwheel.sft import init_weights
+        init_weights(model, {k: w.cuda() for k, w in base["model"].items()}, f"keep:{args.keep}", args.seed)
     tok = load_tokenizer(Path(base["train_config"]["data_dir"]).parent / "tokenizer.json")
     letters = [tok.encode(" " + chr(97 + i)).ids[0] for i in range(16)]
     others = [i for i in torch.randperm(1000).tolist() if i not in letters and i >= 16][: args.pool - 16]

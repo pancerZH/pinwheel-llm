@@ -19,6 +19,7 @@ each board with what every move makes of it (tiles.lookahead_text).
 
     uv run python scripts/tiles_data.py
     uv run python scripts/tiles_data.py --add "data/tiles/dagger-r1-labeled.npz" --sets gap --suffix=-d1
+    uv run python scripts/tiles_data.py --data "data/tiles/fresh/x3-*.npz" --sets plain --suffix=-fresh
 """
 
 import argparse
@@ -65,13 +66,14 @@ def write(name, its):
 
 def main():
     ap = argparse.ArgumentParser()
+    ap.add_argument("--data", default="data/tiles/x3-*.npz", help="the teacher's games (a glob)")
     ap.add_argument("--add", nargs="*", default=[], help="more decision files (globs) for training")
     ap.add_argument("--sets", nargs="*", default=["plain", "num", "empty", "gap", "dev"],
                     help="any of plain num empty gap dev shuffled")
     ap.add_argument("--suffix", default="")
     ap.add_argument("--lookahead", action="store_true")
     args = ap.parse_args()
-    d = load("data/tiles/x3-*.npz", *args.add)
+    d = load(args.data, *args.add)
     rng = np.random.default_rng(0)
     held_out = np.isin(d["game"], DEV_SEEDS)
     choice = d["legal"].sum(1) > 1
