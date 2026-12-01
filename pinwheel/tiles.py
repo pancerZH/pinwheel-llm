@@ -13,7 +13,8 @@ the heuristic of nneonneo's 2048-ai; info holds every legal move's value, for a 
 
 board_text is the board as the model reads it: one token per cell, the exponent as a letter (" a" empty, " b" a 2,
 " l" a 2048), rows on lines of their own; with numbers=True the tile values instead ("2048 16 4 2"). Another alphabet
-(16 letters, the i-th for exponent i) breaks the match between alphabetical order and tile size.
+(16 letters, the i-th for exponent i) breaks the match between alphabetical order and tile size. lookahead_text adds
+the board each move leads to.
 """
 
 import random
@@ -133,6 +134,16 @@ def board_text(b, numbers=False, alphabet=ALPHABET):
     if numbers:
         return "\n".join(" ".join(map(str, row)) for row in to_rows(b))
     return "\n".join("".join(" " + alphabet[e] for e in _line(b >> (16 * r))) for r in range(4))
+
+
+def lookahead_text(b):
+    """The board, then what each move would leave (before the new tile), "-" for a move that changes nothing: what a
+    player that looks one move ahead sees (stage 7d)."""
+    lines = [board_text(b), ""]
+    for m in MOVES:
+        after = move(b, m)[0]
+        lines.append(f"{m}:\n{board_text(after)}" if after != b else f"{m}: -")
+    return "\n".join(lines)
 
 
 def evaluate(b):

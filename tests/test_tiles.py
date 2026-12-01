@@ -94,3 +94,11 @@ def test_board_text_in_another_alphabet():
     b = from_rows([[2, 0, 0, 4], [0] * 4, [0] * 4, [0] * 4])
     assert sorted(SHUFFLED) == sorted(ALPHABET) and SHUFFLED != ALPHABET
     assert board_text(b, alphabet=SHUFFLED).split("\n")[0] == "".join(" " + SHUFFLED[e] for e in (1, 0, 0, 2))
+
+
+def test_lookahead_text_shows_each_move_or_a_dash():
+    from pinwheel.tiles import lookahead_text
+    b = from_rows([[2, 2, 0, 0], [0] * 4, [0] * 4, [0] * 4])
+    text = lookahead_text(b)
+    assert text.startswith(board_text(b) + "\n\nup: -\ndown:\n")
+    assert "left:\n" + board_text(from_rows([[4, 0, 0, 0], [0] * 4, [0] * 4, [0] * 4])) in text
