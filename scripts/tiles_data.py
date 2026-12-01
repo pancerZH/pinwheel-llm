@@ -15,7 +15,7 @@ Sets, in the QA directory:
 (scripts/tiles_label.py, DAgger); --sets and --suffix write only some sets, under other names.
 
     uv run python scripts/tiles_data.py
-    uv run python scripts/tiles_data.py --add "data/tiles/dagger-r1-labeled.npz" --sets gap --suffix -d1
+    uv run python scripts/tiles_data.py --add "data/tiles/dagger-r1-labeled.npz" --sets gap --suffix=-d1
 """
 
 import argparse
