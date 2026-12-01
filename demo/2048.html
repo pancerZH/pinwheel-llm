@@ -919,6 +919,11 @@
     footer { grid-template-columns: 1fr; }
   }
 
+  /* Touch screens have no keyboard: hide the shortcut hint (Auto Play turns into Pause while running) */
+  @media (hover: none) and (pointer: coarse) {
+    .shortcuts-hint { display: none; }
+  }
+
   @media (max-width: 480px) {
     :root {
       --cell: min(76px, calc((100vw - 92px) / 4));
@@ -1035,7 +1040,7 @@
       </div>
 
       <div class="board-foot">
-        <span data-i18n="shortcuts"><span class="kbd">Space</span> 自动/暂停 · <span class="kbd">N</span> 单步 · 方向键手操</span>
+        <span class="shortcuts-hint" data-i18n="shortcuts"><span class="kbd">Space</span> 自动/暂停 · <span class="kbd">N</span> 单步 · 方向键手操</span>
         <label class="letter-toggle">
           <input type="checkbox" id="chk-letters">
           <span data-i18n="show_letters">显示字母编码</span>
