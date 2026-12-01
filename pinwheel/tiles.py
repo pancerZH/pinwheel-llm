@@ -10,12 +10,19 @@ nothing is not legal; the game ends when no move is. The score adds the value of
 Players take (board, legal moves, rng) and return (move, info): random, greedy (the move that scores most now),
 corner (the first legal move of down, left, right, up) and expectimax (search over moves and tiles to a depth, with
 the heuristic of nneonneo's 2048-ai; info holds every legal move's value, for a student to learn from).
+
+board_text is the board as the model reads it: one token per cell, the exponent as a letter (" a" empty, " b" a 2,
+" l" a 2048), rows on lines of their own; with numbers=True the tile values instead ("2048 16 4 2").
 """
 
 import random
+import statistics
+from collections import Counter
 
 MOVES = ("up", "down", "left", "right")
+QUESTION = "Which way?"
 ROW = 0xFFFF
+REACHED = (256, 512, 1024, 2048, 4096, 8192, 16384)
 
 
 def _line(x):
@@ -119,6 +126,12 @@ def to_rows(b):
     return [[2**e if e else 0 for e in _line(b >> (16 * r))] for r in range(4)]
 
 
+def board_text(b, numbers=False):
+    if numbers:
+        return "\n".join(" ".join(map(str, row)) for row in to_rows(b))
+    return "\n".join("".join(" " + chr(97 + e) for e in _line(b >> (16 * r))) for r in range(4))
+
+
 def evaluate(b):
     return _sum(b, HEUR) + _sum(transpose(b), HEUR)
 
@@ -181,3 +194,23 @@ def play(player, seed, record=False, max_moves=None):
         b, s = move(b, m)
         b, score, n = spawn(b, rng), score + s, n + 1
     return {"score": score, "max_tile": max_tile(b), "moves": n, "board": b, "states": states}
+
+
+def summary(games):
+    """How far games of one player got: games are dicts with score, max_tile, moves and seconds."""
+    moves = sum(g["moves"] for g in games)
+    return {
+        "games": len(games),
+        "mean_score": statistics.mean(g["score"] for g in games),
+        "median_score": statistics.median(g["score"] for g in games),
+        "mean_moves": moves / len(games),
+        "ms_per_move": 1000 * sum(g["seconds"] for g in games) / moves,
+        "reached": {t: sum(g["max_tile"] >= t for g in games) / len(games) for t in REACHED},
+        "max_tile": dict(sorted(Counter(g["max_tile"] for g in games).items())),
+    }
+
+
+def summary_line(name, r):
+    return (f"{name:7} games {r['games']:5}  mean {r['mean_score']:8.0f}  median {r['median_score']:8.0f}  "
+            f"moves {r['mean_moves']:6.0f}  {r['ms_per_move']:6.2f} ms/move  reached "
+            + "  ".join(f"{t} {100 * v:.0f}%" for t, v in r["reached"].items()))

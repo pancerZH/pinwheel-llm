@@ -1,7 +1,7 @@
 import random
 
 from pinwheel.tiles import (
-    corner_player, empty_cells, expectimax_player, from_rows, legal_moves, max_tile, move, move_values, play,
+    board_text, corner_player, empty_cells, expectimax_player, from_rows, legal_moves, max_tile, move, move_values, play,
     random_player, spawn, to_rows, transpose,
 )
 
@@ -81,3 +81,9 @@ def test_games_end_and_expectimax_values_every_legal_move():
     smart = [play(expectimax_player(1), seed=s)["score"] for s in range(3)]
     dumb = [play(random_player, seed=s)["score"] for s in range(3)]
     assert sum(smart) > 2 * sum(dumb)
+
+
+def test_board_text_is_one_letter_per_cell_or_the_tile_values():
+    b = from_rows([[2, 0, 0, 4], [0, 8, 2, 0], [2048, 16, 4, 2], [0, 0, 0, 2]])
+    assert board_text(b) == " b a a c\n a d b a\n l e c b\n a a a b"
+    assert board_text(b, numbers=True) == "2 0 0 4\n0 8 2 0\n2048 16 4 2\n0 0 0 2"

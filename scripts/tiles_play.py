@@ -1,15 +1,15 @@
 """Play games of the tile game (pinwheel/tiles.py) with baseline players, report how far they get, and for recorded
 players describe their decisions and save every one of them as training data (stage 7a).
 
-Players: random, greedy, corner, x<d> (expectimax to depth d). Game i is played with seed i: training data comes from
-these seeds, so a student is evaluated on others.
+Players: random, greedy, corner, x<d> (expectimax to depth d). Games are played with seeds first_seed, first_seed + 1,
+...; a recorded player's decisions go to data/tiles/<player>-seeds<first>-<last>.npz. Teacher data uses seeds below
+a million; students are evaluated from seed 1,000,000 on (pinwheel.play).
 
     uv run python scripts/tiles_play.py random:1000 greedy:1000 corner:1000 x1:200 x2:200 x3:100 --record x3
 """
 
 import argparse
 import json
-import statistics
 import time
 from collections import Counter
 from multiprocessing import Pool
@@ -20,7 +20,6 @@ import numpy as np
 from pinwheel import tiles
 
 PLAYERS = {"random": tiles.random_player, "greedy": tiles.greedy_player, "corner": tiles.corner_player}
-TILES = (256, 512, 1024, 2048, 4096, 8192, 16384)
 EMPTY_CELL = 540  # what one more empty cell adds to the heuristic: 270 in its row and 270 in its column
 
 
@@ -33,19 +32,6 @@ def game(job):
     start = time.time()
     g = tiles.play(player(name), seed, record=record)
     return {**g, "seconds": time.time() - start, "seed": seed}
-
-
-def summary(games):
-    moves = sum(g["moves"] for g in games)
-    return {
-        "games": len(games),
-        "mean_score": statistics.mean(g["score"] for g in games),
-        "median_score": statistics.median(g["score"] for g in games),
-        "mean_moves": moves / len(games),
-        "ms_per_move": 1000 * sum(g["seconds"] for g in games) / moves,
-        "reached": {t: sum(g["max_tile"] >= t for g in games) / len(games) for t in TILES},
-        "max_tile": dict(sorted(Counter(g["max_tile"] for g in games).items())),
-    }
 
 
 def decisions(games):
@@ -89,6 +75,7 @@ def main():
     ap.add_argument("--record", nargs="*", default=[], help="players whose every decision is kept")
     ap.add_argument("--out", default="runs/tiles/7a.json")
     ap.add_argument("--data_dir", default="data/tiles")
+    ap.add_argument("--first_seed", type=int, default=0)
     ap.add_argument("--workers", type=int, default=16)
     args = ap.parse_args()
     report = {}
@@ -96,15 +83,14 @@ def main():
         for play in args.plays:
             name, n = play.split(":")
             start = time.time()
-            games = pool.map(game, [(name, seed, name in args.record) for seed in range(int(n))], chunksize=1)
-            report[name] = summary(games)
+            seeds = range(args.first_seed, args.first_seed + int(n))
+            games = pool.map(game, [(name, seed, name in args.record) for seed in seeds], chunksize=1)
+            report[name] = tiles.summary(games)
             if name in args.record:
                 report[name]["decisions"] = decisions(games)
-                save(games, Path(args.data_dir) / f"{name}.npz")
+                save(games, Path(args.data_dir) / f"{name}-seeds{seeds[0]}-{seeds[-1]}.npz")
             r = report[name]
-            print(f"{name:7} games {r['games']:5}  mean {r['mean_score']:8.0f}  median {r['median_score']:8.0f}  "
-                  f"moves {r['mean_moves']:6.0f}  {r['ms_per_move']:6.2f} ms/move  ({time.time() - start:.0f} s)  reached "
-                  + "  ".join(f"{t} {100 * v:.0f}%" for t, v in r["reached"].items()), flush=True)
+            print(f"{tiles.summary_line(name, r)}  ({time.time() - start:.0f} s)", flush=True)
             if "decisions" in r:
                 print(f"        {json.dumps(r['decisions'])}", flush=True)
     Path(args.out).parent.mkdir(parents=True, exist_ok=True)
