@@ -42,9 +42,11 @@ def test_init_weights_ablate_heads():
 
 
 def test_collate_weights_and_decision_only():
-    from pinwheel.sft import collate
+    from pinwheel.sft import collate, target_weights
     examples = [([1, 2, 3, 10, 11, 12, 99], 3)]  # prompt 1 2 3; answer 10 11 12 (12 = the move), then <|end|> 99
-    x, y, w = collate(examples, [0], pad=0, device="cpu", final_weight=5.0)
-    assert y[0].tolist() == [-100, -100, 10, 11, 12, 99] and w[0].tolist() == [0, 0, 1, 1, 5, 1]
-    x, y, w = collate(examples, [0], pad=0, device="cpu", decision_only=True)
-    assert y[0].tolist() == [-100, -100, -100, -100, 12, 99] and w[0].tolist() == [0, 0, 0, 0, 1, 1]
+    x, y = collate(examples, [0], pad=0, device="cpu")
+    assert y[0].tolist() == [-100, -100, 10, 11, 12, 99]
+    assert target_weights(examples, [0], y, 5.0)[0].tolist() == [0, 0, 1, 1, 5, 1]
+    x, y = collate(examples, [0], pad=0, device="cpu", decision_only=True)
+    assert y[0].tolist() == [-100, -100, -100, -100, 12, 99]
+    assert target_weights(examples, [0], y, 1.0)[0].tolist() == [0, 0, 0, 0, 1, 1]

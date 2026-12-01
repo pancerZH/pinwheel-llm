@@ -82,22 +82,27 @@ def epoch_batches(examples, batch_size, rng, window=50):
     return out
 
 
-def collate(examples, rows, pad, device, final_weight=1.0, decision_only=False):
-    """Inputs, targets and target weights (B, T); every target is -100 (ignored) except the answer tokens and
-    <|end|> (with decision_only, the last answer token and <|end|>); the last answer token weighs final_weight."""
+def collate(examples, rows, pad, device, decision_only=False):
+    """Inputs and targets (B, T); every target is -100 (ignored) except the answer tokens and <|end|> (with
+    decision_only, only the answer's last token and <|end|>)."""
     T = max(len(examples[i][0]) for i in rows) - 1
     x = torch.full((len(rows), T), pad, dtype=torch.long)
     y = torch.full((len(rows), T), -100, dtype=torch.long)
-    w = torch.zeros((len(rows), T))
     for r, i in enumerate(rows):
         ids, start = examples[i]
         ids = torch.tensor(ids)
         x[r, : len(ids) - 1] = ids[:-1]
         first = len(ids) - 3 if decision_only else start - 1
         y[r, first : len(ids) - 1] = ids[first + 1 :]  # position j predicts token j + 1
-        w[r, first : len(ids) - 1] = 1.0
-        w[r, len(ids) - 3] = final_weight
-    return x.to(device), y.to(device), w.to(device)
+    return x.to(device), y.to(device)
+
+
+def target_weights(examples, rows, y, final_weight):
+    """1 on every kept target, final_weight on the answer's last token before <|end|>."""
+    w = (y != -100).float()
+    for r, i in enumerate(rows):
+        w[r, len(examples[i][0]) - 3] = final_weight
+    return w
 
 
 def answer_nll(model, x, y, w=None):
@@ -112,7 +117,7 @@ def answer_loss(model, examples, rows, micro_batch, pad, device, decision_only=F
     """Summed cross-entropy over the answer tokens of `rows` (unweighted), and how many tokens that is."""
     total, n = torch.zeros((), device=device), 0
     for k in range(0, len(rows), micro_batch):
-        x, y, _ = collate(examples, rows[k : k + micro_batch], pad, device, decision_only=decision_only)
+        x, y = collate(examples, rows[k : k + micro_batch], pad, device, decision_only)
         total = total + answer_nll(model, x, y)
         n += int((y != -100).sum())
     return total, n
@@ -226,7 +231,9 @@ def main():
         n_answer = sum(answer_len(i) - 1 + cfg.final_weight for i in rows)  # the total weight
         loss_sum, n_tokens = torch.zeros((), device=device), 0
         for k in range(0, len(rows), cfg.micro_batch):
-            x, y, w = collate(train, rows[k : k + cfg.micro_batch], pad, device, cfg.final_weight, cfg.decision_only)
+            chunk = rows[k : k + cfg.micro_batch]
+            x, y = collate(train, chunk, pad, device, cfg.decision_only)
+            w = target_weights(train, chunk, y, cfg.final_weight)
             with autocast:
                 loss = answer_nll(model, x, y, w)
             (loss / n_answer).backward()  # the mean over the whole batch's answer tokens

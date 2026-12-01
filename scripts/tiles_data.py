@@ -104,7 +104,8 @@ def main():
     for name in args.sets:
         if name in sets:
             sets[name]()
-    dev = rng.choice(np.flatnonzero(held_out & choice), 4000, replace=False)
+    if "dev" in args.sets or "shuffled" in args.sets:
+        dev = rng.choice(np.flatnonzero(held_out & choice), 4000, replace=False)
     if "dev" in args.sets:
         write(f"tiles-dev{x}", items(d, dev, values=True, lookahead=la, think=th))
         write(f"tiles-dev-num{x}", items(d, dev, numbers=True, values=True))
