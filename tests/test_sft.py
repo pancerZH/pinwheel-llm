@@ -50,3 +50,20 @@ def test_collate_weights_and_decision_only():
     x, y = collate(examples, [0], pad=0, device="cpu", decision_only=True)
     assert y[0].tolist() == [-100, -100, -100, -100, 12, 99]
     assert target_weights(examples, [0], y, 1.0)[0].tolist() == [0, 0, 0, 0, 1, 1]
+
+
+def test_move_choice_loss_is_a_softmax_over_the_choices_only():
+    from pinwheel.sft import answer_loss, answer_nll, collate
+    torch.manual_seed(0)
+    model = GPT(TINY)
+    with torch.no_grad():
+        model.tok_emb.weight.normal_()
+    examples = [([1, 2, 3, 10, 11, 12, 99], 3), ([4, 5, 13, 99], 2)]  # moves 12 and 13, then <|end|> 99
+    choices = torch.tensor([12, 13, 14, 15])
+    x, y = collate(examples, [0, 1], pad=0, device="cpu", decision_only=True)
+    h = model.hidden(x)
+    want = sum(torch.nn.functional.cross_entropy(h[r, t] @ model.tok_emb.weight[choices].T, torch.tensor(c))
+               for r, t, c in [(0, 4, 0), (1, 1, 1)])
+    assert torch.allclose(answer_nll(model, x, y, choices=choices), want, atol=1e-5)
+    total, n = answer_loss(model, examples, [0, 1], 2, 0, "cpu", choices=choices)
+    assert n == 2 and torch.allclose(total, want, atol=1e-5)

@@ -58,6 +58,8 @@ class SFTConfig:
     replay_seqs: int = 0  # windows of it per step: their mean next-token loss, times replay_weight, joins the step's
     replay_len: int = 1024  # loss (itself the mean over the answer tokens), so token counts do not set the balance
     replay_weight: float = 1.0
+    move_choice: bool = False  # 2048 moves: the loss is a 4-way softmax over the move tokens' logits (what play compares),
+    # with no pull on the rest of the vocabulary and none on <|end|>
 
 
 def parse_args():
@@ -113,21 +115,24 @@ def target_weights(examples, rows, y, final_weight):
     return w
 
 
-def answer_nll(model, x, y, w=None):
-    """Summed (weighted) cross-entropy over the answer tokens; the output head runs only where a target is kept."""
-    keep = y != -100
-    logits = F.linear(model.hidden(x)[keep], model.tok_emb.weight)
-    ce = F.cross_entropy(logits.float(), y[keep], reduction="none")
+def answer_nll(model, x, y, w=None, choices=None):
+    """Summed (weighted) cross-entropy over the answer tokens; the output head runs only where a target is kept.
+    With choices (token ids), only targets among them count, each a softmax over those tokens' logits alone."""
+    keep = y != -100 if choices is None else torch.isin(y, choices)
+    head = model.tok_emb.weight if choices is None else model.tok_emb.weight[choices]
+    logits = F.linear(model.hidden(x)[keep], head)
+    target = y[keep] if choices is None else (y[keep][:, None] == choices).float().argmax(-1)
+    ce = F.cross_entropy(logits.float(), target, reduction="none")
     return (ce if w is None else ce * w[keep]).sum()
 
 
-def answer_loss(model, examples, rows, micro_batch, pad, device, decision_only=False):
+def answer_loss(model, examples, rows, micro_batch, pad, device, decision_only=False, choices=None):
     """Summed cross-entropy over the answer tokens of `rows` (unweighted), and how many tokens that is."""
     total, n = torch.zeros((), device=device), 0
     for k in range(0, len(rows), micro_batch):
-        x, y = collate(examples, rows[k : k + micro_batch], pad, device, decision_only)
-        total = total + answer_nll(model, x, y)
-        n += int((y != -100).sum())
+        x, y = collate(examples, rows[k : k + micro_batch], pad, device, decision_only or choices is not None)
+        total = total + answer_nll(model, x, y, choices=choices)
+        n += int((y != -100).sum() if choices is None else torch.isin(y, choices).sum())
     return total, n
 
 
@@ -206,6 +211,11 @@ def main():
         np.random.seed(cfg.seed)  # its windows
     tok = load_tokenizer(Path(base["train_config"]["data_dir"]).parent / "tokenizer.json")
     pad = tok.token_to_id("<|pad|>")
+    choices = None
+    if cfg.move_choice:
+        from pinwheel import tiles
+
+        choices = torch.tensor([tok.encode(" " + m).ids[0] for m in tiles.MOVES], device=device)
     train = encode(tok, load_set(cfg.train_set))
     dev_items = load_set(cfg.dev_set)
     dev = encode(tok, dev_items)
@@ -233,7 +243,8 @@ def main():
 
     def dev_loss():
         with torch.no_grad(), autocast:
-            total, n = answer_loss(model, dev, list(range(len(dev))), cfg.micro_batch, pad, device, cfg.decision_only)
+            total, n = answer_loss(model, dev, list(range(len(dev))), cfg.micro_batch, pad, device, cfg.decision_only,
+                                   choices)
         return total.item() / n
 
     t_start = time.time()
@@ -247,14 +258,14 @@ def main():
         t0 = time.time()
         rows = plan[step]
         answer_len = lambda i: 2 if cfg.decision_only else len(train[i][0]) - train[i][1]
-        n_answer = sum(answer_len(i) - 1 + cfg.final_weight for i in rows)  # the total weight
+        n_answer = len(rows) if choices is not None else sum(answer_len(i) - 1 + cfg.final_weight for i in rows)
         loss_sum, n_tokens = torch.zeros((), device=device), 0
         for k in range(0, len(rows), cfg.micro_batch):
             chunk = rows[k : k + cfg.micro_batch]
-            x, y = collate(train, chunk, pad, device, cfg.decision_only)
-            w = target_weights(train, chunk, y, cfg.final_weight)
+            x, y = collate(train, chunk, pad, device, cfg.decision_only or choices is not None)
+            w = None if choices is not None else target_weights(train, chunk, y, cfg.final_weight)
             with autocast:
-                loss = answer_nll(model, x, y, w)
+                loss = answer_nll(model, x, y, w, choices)
             (loss / n_answer).backward()  # the mean over the whole batch's answer tokens
             loss_sum += loss.detach()
             n_tokens += x.numel()
