@@ -11,9 +11,14 @@ Sets, in the QA directory:
                      moves, in empty cells, clipped to 0.1-10 (near ties count little)
   tiles-dev, tiles-dev-num  4000 decisions of the held-out games, with the board and every move's value
 
+--add takes more decision files into training, such as the teacher's verdicts on boards a student reached
+(scripts/tiles_label.py, DAgger); --sets and --suffix write only some sets, under other names.
+
     uv run python scripts/tiles_data.py
+    uv run python scripts/tiles_data.py --add "data/tiles/dagger-r1-labeled.npz" --sets gap --suffix -d1
 """
 
+import argparse
 import glob
 import json
 
@@ -26,9 +31,12 @@ DEV_SEEDS = range(290, 300)
 EMPTY_CELL = 540  # what one more empty cell adds to the teacher's heuristic
 
 
-def load(pattern="data/tiles/x3-*.npz"):
-    parts = [np.load(f) for f in sorted(glob.glob(pattern))]
-    return {k: np.concatenate([p[k] for p in parts]) for k in parts[0].files}
+KEYS = ("board", "legal", "move", "value", "game", "step")
+
+
+def load(*patterns):
+    parts = [np.load(f) for pattern in patterns for f in sorted(glob.glob(pattern))]
+    return {k: np.concatenate([p[k] for p in parts]) for k in KEYS}
 
 
 def items(d, rows, numbers=False, values=False):
@@ -51,7 +59,12 @@ def write(name, its):
 
 
 def main():
-    d = load()
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--add", nargs="*", default=[], help="more decision files (globs) for training")
+    ap.add_argument("--sets", nargs="*", default=["plain", "num", "empty", "gap", "dev"])
+    ap.add_argument("--suffix", default="")
+    args = ap.parse_args()
+    d = load("data/tiles/x3-*.npz", *args.add)
     rng = np.random.default_rng(0)
     held_out = np.isin(d["game"], DEV_SEEDS)
     choice = d["legal"].sum(1) > 1
@@ -65,16 +78,21 @@ def main():
         return rng.choice(train, size=len(train), p=p)
 
     by_empty, by_gap = draws(1 / (1 + empty)), draws(np.clip(gap, 0.1, 10))
-    for name, rows in (("tiles-train", train), ("tiles-train-empty", by_empty), ("tiles-train-gap", by_gap)):
+    x = args.suffix
+    for name, rows in ((f"tiles-train{x}", train), (f"tiles-train-empty{x}", by_empty), (f"tiles-train-gap{x}", by_gap)):
         print(f"{name}: at most 2 empty cells {100 * (empty[rows] <= 2).mean():.1f}%, "
               f"gap under half an empty cell {100 * (gap[rows] < 0.5).mean():.1f}%")
-    write("tiles-train", items(d, train))
-    write("tiles-train-num", items(d, train, numbers=True))
-    write("tiles-train-empty", items(d, by_empty))
-    write("tiles-train-gap", items(d, by_gap))
-    dev = rng.choice(np.flatnonzero(held_out & choice), 4000, replace=False)
-    write("tiles-dev", items(d, dev, values=True))
-    write("tiles-dev-num", items(d, dev, numbers=True, values=True))
+    sets = {"plain": lambda: write(f"tiles-train{x}", items(d, train)),
+            "num": lambda: write(f"tiles-train-num{x}", items(d, train, numbers=True)),
+            "empty": lambda: write(f"tiles-train-empty{x}", items(d, by_empty)),
+            "gap": lambda: write(f"tiles-train-gap{x}", items(d, by_gap))}
+    for name in args.sets:
+        if name in sets:
+            sets[name]()
+    if "dev" in args.sets:
+        dev = rng.choice(np.flatnonzero(held_out & choice), 4000, replace=False)
+        write(f"tiles-dev{x}", items(d, dev, values=True))
+        write(f"tiles-dev-num{x}", items(d, dev, numbers=True, values=True))
 
 
 if __name__ == "__main__":
