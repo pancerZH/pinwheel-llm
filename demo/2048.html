@@ -1,0 +1,1916 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pinwheel 2048 · 50M 语言模型在浏览器里玩 2048</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg%20xmlns=%22http://www.w3.org/2000/svg%22%20viewBox=%220%200%2064%2064%22%3E%3Crect%20x=%224%22%20y=%224%22%20width=%2256%22%20height=%2256%22%20rx=%2214%22%20fill=%22%231a1715%22/%3E%3Crect%20x=%2211%22%20y=%2211%22%20width=%2219%22%20height=%2219%22%20rx=%225%22%20fill=%22%23f5e4d3%22/%3E%3Crect%20x=%2234%22%20y=%2211%22%20width=%2219%22%20height=%2219%22%20rx=%225%22%20fill=%22%23dc764b%22/%3E%3Crect%20x=%2211%22%20y=%2234%22%20width=%2219%22%20height=%2219%22%20rx=%225%22%20fill=%22%23d9a03b%22/%3E%3Crect%20x=%2234%22%20y=%2234%22%20width=%2219%22%20height=%2219%22%20rx=%225%22%20fill=%22%230d7680%22%20stroke=%22%23e6b85c%22%20stroke-width=%221.8%22/%3E%3C/svg%3E">
+<!-- Adds the cross-origin isolation headers GitHub Pages cannot send, so wllama can use multiple threads. -->
+<script src="coi-serviceworker.js"></script>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Libre+Franklin:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&family=Noto+Sans+SC:wght@400;500;700;800&display=swap">
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #f8ede5;
+    --bg-accent: #f2e1d5;
+    --panel: #fffbf8;
+    --subtle: #f3e5db;
+    --board-bg: #dfd0c4;
+    --slot-bg: #ebe0d7;
+    --ink: #1a1715;
+    --ink-2: #4c4540;
+    --muted: #7d726b;
+    --line: #e6d5ca;
+    --line-strong: #cfb8aa;
+    --teal: #0d7680;
+    --teal-dark: #08575e;
+    --teal-soft: #d9eeec;
+    --teal-glow: rgba(13, 118, 128, 0.22);
+    --amber: #b37218;
+    --amber-soft: #faeacc;
+    --claret: #9e2541;
+    --on-teal: #ffffff;
+    --shadow-card: 0 1px 2px rgba(26, 23, 21, 0.04), 0 8px 24px rgba(84, 52, 34, 0.06);
+    --shadow-board: inset 0 2px 6px rgba(60, 40, 26, 0.09), 0 12px 32px rgba(72, 46, 28, 0.09);
+    --shadow-tile: 0 2px 5px rgba(30, 20, 14, 0.14), inset 0 1px 0 rgba(255, 255, 255, 0.24);
+    --sans: "Libre Franklin", -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Noto Sans SC", "Microsoft YaHei", sans-serif;
+    --mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Noto Sans SC", "PingFang SC", "Microsoft YaHei", monospace;
+    --cell: 92px;
+    --gap: 11px;
+    --pad: 12px;
+  }
+
+  :root[data-theme="dark"] {
+    --bg: #151210;
+    --bg-accent: #1d1815;
+    --panel: #201b18;
+    --subtle: #2a231f;
+    --board-bg: #181411;
+    --slot-bg: #27201c;
+    --ink: #f3eae3;
+    --ink-2: #c9bdb4;
+    --muted: #93867d;
+    --line: #342c27;
+    --line-strong: #4a3f38;
+    --teal: #38b2bc;
+    --teal-dark: #25919b;
+    --teal-soft: #153437;
+    --teal-glow: rgba(56, 178, 188, 0.28);
+    --amber: #e2a74d;
+    --amber-soft: #362814;
+    --claret: #e06384;
+    --on-teal: #0b1e20;
+    --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.28), 0 10px 28px rgba(0, 0, 0, 0.34);
+    --shadow-board: inset 0 2px 8px rgba(0, 0, 0, 0.5), 0 14px 36px rgba(0, 0, 0, 0.45);
+    --shadow-tile: 0 3px 8px rgba(0, 0, 0, 0.36), inset 0 1px 0 rgba(255, 255, 255, 0.12);
+  }
+
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: var(--bg);
+    color: var(--ink);
+    font: 15px/1.55 var(--sans);
+    -webkit-font-smoothing: antialiased;
+    min-height: 100%;
+  }
+
+  body {
+    background-image:
+      radial-gradient(900px 420px at 14% -8%, var(--bg-accent) 0%, transparent 72%),
+      radial-gradient(700px 360px at 92% 6%, var(--teal-soft) 0%, transparent 66%);
+  }
+
+  button {
+    font: inherit;
+    color: inherit;
+    cursor: pointer;
+  }
+
+  a {
+    color: var(--teal);
+    text-decoration: none;
+  }
+  a:hover { text-decoration: underline; }
+
+  .page {
+    max-width: 1040px;
+    margin: 0 auto;
+    padding: 20px 20px 48px;
+  }
+
+  /* Header */
+  header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    flex-wrap: wrap;
+    padding-bottom: 18px;
+    margin-bottom: 24px;
+    border-bottom: 1px solid var(--line);
+  }
+
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 13px;
+    min-width: 0;
+  }
+
+  .brand-mark {
+    width: 38px;
+    height: 38px;
+    flex-shrink: 0;
+    border-radius: 10px;
+    box-shadow: 0 2px 8px rgba(26, 23, 21, 0.14);
+  }
+
+  .brand h1 {
+    margin: 0;
+    font-size: 20px;
+    font-weight: 800;
+    letter-spacing: -0.025em;
+    line-height: 1.15;
+  }
+
+  .brand .sub {
+    margin: 2px 0 0;
+    font-size: 13px;
+    color: var(--muted);
+  }
+
+  .top-right {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+
+  .toggles {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
+  }
+
+  .nav-links {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    font-size: 13px;
+    color: var(--muted);
+  }
+  .nav-links a {
+    color: var(--ink-2);
+    font-weight: 500;
+  }
+  .nav-links a:hover { color: var(--teal); text-decoration: none; }
+
+  .pill-switch {
+    display: inline-flex;
+    border: 1px solid var(--line-strong);
+    border-radius: 8px;
+    background: var(--panel);
+    overflow: hidden;
+  }
+  .pill-switch button {
+    border: 0;
+    background: transparent;
+    padding: 4px 10px;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--muted);
+    transition: background .15s, color .15s;
+  }
+  .pill-switch button.active {
+    background: var(--ink);
+    color: var(--panel);
+  }
+
+  /* Main two-column studio */
+  .studio {
+    display: grid;
+    grid-template-columns: auto minmax(300px, 1fr);
+    gap: 28px;
+    align-items: start;
+  }
+
+  /* Left: Hero Board Stage */
+  .stage {
+    width: calc(var(--cell) * 4 + var(--gap) * 3 + var(--pad) * 2);
+    max-width: 100%;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+
+  .metrics-strip {
+    display: grid;
+    grid-template-columns: 1.35fr 1fr 0.85fr 1fr;
+    gap: 8px;
+  }
+
+  .metric {
+    position: relative;
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 11px;
+    padding: 9px 12px 8px;
+    box-shadow: var(--shadow-card);
+  }
+
+  .metric .label {
+    font-size: 11px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--muted);
+  }
+
+  .metric .val {
+    font-size: 21px;
+    font-weight: 800;
+    letter-spacing: -0.025em;
+    line-height: 1.18;
+    font-variant-numeric: tabular-nums;
+    margin-top: 2px;
+  }
+
+  .metric.accent .val { color: var(--teal); }
+
+  .score-pop {
+    position: absolute;
+    right: 10px;
+    top: 8px;
+    font-size: 12.5px;
+    font-weight: 700;
+    color: var(--teal);
+    font-variant-numeric: tabular-nums;
+    pointer-events: none;
+    animation: scoreRise 680ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  }
+  @keyframes scoreRise {
+    0% { opacity: 0; transform: translateY(6px); }
+    20% { opacity: 1; transform: translateY(0); }
+    100% { opacity: 0; transform: translateY(-18px); }
+  }
+
+  /* 4x4 Tactile Board */
+  .board-frame {
+    position: relative;
+    padding: var(--pad);
+    background: var(--board-bg);
+    border-radius: 16px;
+    border: 1px solid var(--line-strong);
+    box-shadow: var(--shadow-board);
+    user-select: none;
+    touch-action: none;
+  }
+
+  .board-grid {
+    position: relative;
+    width: calc(var(--cell) * 4 + var(--gap) * 3);
+    height: calc(var(--cell) * 4 + var(--gap) * 3);
+    display: grid;
+    grid-template-columns: repeat(4, var(--cell));
+    grid-template-rows: repeat(4, var(--cell));
+    gap: var(--gap);
+  }
+
+  .slot {
+    background: var(--slot-bg);
+    border-radius: 10px;
+    box-shadow: inset 0 1px 3px rgba(45, 32, 22, 0.08);
+  }
+
+  .tiles-layer {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+  }
+
+  .tile {
+    position: absolute;
+    top: 0;
+    left: 0;
+    width: var(--cell);
+    height: var(--cell);
+    transform: translate3d(
+      calc(var(--c) * (var(--cell) + var(--gap))),
+      calc(var(--r) * (var(--cell) + var(--gap))),
+      0
+    );
+    transition: transform 135ms cubic-bezier(0.22, 1, 0.36, 1);
+    z-index: 2;
+    will-change: transform;
+  }
+
+  .tile.dying { z-index: 1; }
+
+  .tile-inner {
+    width: 100%;
+    height: 100%;
+    border-radius: 10px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    font-weight: 800;
+    letter-spacing: -0.03em;
+    font-variant-numeric: tabular-nums;
+    box-shadow: var(--shadow-tile);
+    border: 1px solid rgba(26, 23, 21, 0.08);
+    position: relative;
+  }
+
+  .tile-inner .num { line-height: 1; }
+  .tile-inner .tok-letter {
+    position: absolute;
+    right: 6px;
+    bottom: 4px;
+    font: 500 10px/1 var(--mono);
+    opacity: 0;
+    transition: opacity .18s;
+  }
+  .show-letters .tile-inner .tok-letter { opacity: 0.62; }
+
+  .tile.new .tile-inner {
+    animation: tileSpawn 170ms cubic-bezier(0.22, 1, 0.36, 1) 55ms both;
+  }
+  .tile.merged .tile-inner {
+    animation: tileMerge 190ms cubic-bezier(0.22, 1, 0.36, 1) 70ms both;
+  }
+
+  @keyframes tileSpawn {
+    0% { opacity: 0; transform: scale(0.45); }
+    100% { opacity: 1; transform: scale(1); }
+  }
+  @keyframes tileMerge {
+    0% { transform: scale(0.82); }
+    55% { transform: scale(1.11); }
+    100% { transform: scale(1); }
+  }
+
+  /* Curated Editorial-Ceramic Tile Palette */
+  .t-2    { background: #fdf8f4; color: #2b2522; font-size: 33px; }
+  .t-4    { background: #f5e4d3; color: #2b2522; font-size: 33px; }
+  .t-8    { background: #e9a276; color: #ffffff; font-size: 33px; }
+  .t-16   { background: #dc764b; color: #ffffff; font-size: 31px; }
+  .t-32   { background: #cc513b; color: #ffffff; font-size: 31px; }
+  .t-64   { background: #9e2541; color: #ffffff; font-size: 31px; }
+  .t-128  { background: #d9a03b; color: #ffffff; font-size: 27px; box-shadow: 0 3px 10px rgba(217, 160, 59, 0.32), inset 0 1px 0 rgba(255,255,255,0.28); }
+  .t-256  { background: #c98b24; color: #ffffff; font-size: 27px; box-shadow: 0 3px 12px rgba(201, 139, 36, 0.36), inset 0 1px 0 rgba(255,255,255,0.28); }
+  .t-512  { background: #b37218; color: #ffffff; font-size: 27px; box-shadow: 0 3px 14px rgba(179, 114, 24, 0.4), inset 0 1px 0 rgba(255,255,255,0.25); }
+  .t-1024 { background: #0d7680; color: #ffffff; font-size: 22px; box-shadow: 0 4px 16px rgba(13, 118, 128, 0.42), inset 0 1px 0 rgba(255,255,255,0.28); }
+  .t-2048 {
+    background: linear-gradient(145deg, #0b6d76 0%, #074c52 100%);
+    color: #fff6e0;
+    font-size: 22px;
+    border-color: #e6b85c;
+    box-shadow: 0 0 0 1.5px #e6b85c, 0 5px 20px rgba(13, 118, 128, 0.5);
+  }
+  .t-4096 {
+    background: linear-gradient(145deg, #324991 0%, #1f2e63 100%);
+    color: #fff5d6;
+    font-size: 22px;
+    border-color: #e6b85c;
+    box-shadow: 0 0 0 1.5px #e6b85c, 0 5px 22px rgba(43, 61, 122, 0.52);
+  }
+  .t-super {
+    background: linear-gradient(145deg, #272220 0%, #12100f 100%);
+    color: #f3c86b;
+    font-size: 21px;
+    border-color: #e6b85c;
+    box-shadow: 0 0 0 1.5px #e6b85c, 0 5px 22px rgba(230, 184, 92, 0.36);
+  }
+
+  :root[data-theme="dark"] .t-2 { background: #3b332e; color: #f4ebe4; border-color: rgba(255,255,255,0.06); }
+  :root[data-theme="dark"] .t-4 { background: #52443a; color: #f8eee6; border-color: rgba(255,255,255,0.08); }
+
+  /* Directional Whisper Edge Pulse */
+  .edge-pulse {
+    position: absolute;
+    pointer-events: none;
+    border-radius: 999px;
+    background: var(--teal);
+    opacity: 0;
+    transition: opacity 220ms ease;
+  }
+  .edge-pulse.up    { top: 3px; left: 50%; width: 52px; height: 3.5px; transform: translateX(-50%); }
+  .edge-pulse.down  { bottom: 3px; left: 50%; width: 52px; height: 3.5px; transform: translateX(-50%); }
+  .edge-pulse.left  { left: 3px; top: 50%; width: 3.5px; height: 52px; transform: translateY(-50%); }
+  .edge-pulse.right { right: 3px; top: 50%; width: 3.5px; height: 52px; transform: translateY(-50%); }
+  .edge-pulse.lit   { opacity: 0.9; }
+
+  /* Milestone Toast (Non-blocking!) */
+  .milestone-toast {
+    position: absolute;
+    top: 16px;
+    left: 50%;
+    transform: translate(-50%, -10px);
+    background: var(--ink);
+    color: #fff6e0;
+    border: 1px solid #e6b85c;
+    padding: 6px 14px;
+    border-radius: 999px;
+    font-size: 13px;
+    font-weight: 700;
+    letter-spacing: 0.01em;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.25);
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 260ms, transform 260ms cubic-bezier(0.22, 1, 0.36, 1);
+    z-index: 9;
+    white-space: nowrap;
+  }
+  .milestone-toast.show {
+    opacity: 1;
+    transform: translate(-50%, 0);
+  }
+
+  /* Game Over Overlay */
+  .board-overlay {
+    position: absolute;
+    inset: 0;
+    border-radius: 15px;
+    background: rgba(248, 237, 229, 0.84);
+    backdrop-filter: blur(5px);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+    z-index: 10;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 220ms ease;
+    text-align: center;
+    padding: 20px;
+  }
+  :root[data-theme="dark"] .board-overlay { background: rgba(21, 18, 16, 0.84); }
+  .board-overlay.show { opacity: 1; pointer-events: auto; }
+  .board-overlay h2 { margin: 0; font-size: 26px; font-weight: 800; letter-spacing: -0.02em; }
+  .board-overlay p { margin: 0; color: var(--ink-2); font-size: 14px; font-variant-numeric: tabular-nums; }
+
+  /* Primary Controls Bar */
+  .controls-bar {
+    display: grid;
+    grid-template-columns: 1.35fr 1fr auto;
+    gap: 10px;
+  }
+
+  .btn {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    min-height: 44px;
+    padding: 0 16px;
+    border-radius: 11px;
+    border: 1px solid var(--line-strong);
+    background: var(--panel);
+    color: var(--ink);
+    font-size: 14px;
+    font-weight: 700;
+    box-shadow: var(--shadow-card);
+    transition: transform .1s, background .15s, border-color .15s, box-shadow .15s;
+    overflow: hidden;
+  }
+  .btn:hover:not(:disabled) {
+    border-color: var(--teal);
+    background: var(--subtle);
+  }
+  .btn:active:not(:disabled) { transform: translateY(1px); }
+  .btn:disabled { opacity: 0.52; cursor: not-allowed; }
+
+  .btn-primary {
+    background: var(--teal);
+    border-color: var(--teal-dark);
+    color: var(--on-teal);
+    box-shadow: 0 3px 12px var(--teal-glow);
+  }
+  .btn-primary:hover:not(:disabled) {
+    background: var(--teal-dark);
+    border-color: var(--teal-dark);
+    color: var(--on-teal);
+  }
+  .btn-primary.running {
+    background: var(--ink);
+    border-color: var(--ink);
+    color: var(--panel);
+    box-shadow: 0 3px 14px rgba(26, 23, 21, 0.22);
+  }
+  .btn-primary.running:hover:not(:disabled) {
+    background: var(--ink-2);
+    border-color: var(--ink-2);
+    color: var(--panel);
+  }
+
+  .btn .cadence-tag {
+    font: 600 11px/1 var(--mono);
+    padding: 3px 6px;
+    border-radius: 5px;
+    background: rgba(255, 255, 255, 0.18);
+  }
+  .btn-primary.running .cadence-tag {
+    background: rgba(255, 255, 255, 0.14);
+  }
+
+  .pulse-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: #5ce6d0;
+    display: none;
+    animation: beat 0.5s ease-in-out infinite;
+  }
+  .btn-primary.running .pulse-dot { display: inline-block; }
+  @keyframes beat {
+    0%, 100% { transform: scale(0.85); opacity: 0.6; }
+    50% { transform: scale(1.25); opacity: 1; }
+  }
+
+  .board-foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    font-size: 12px;
+    color: var(--muted);
+    padding: 0 2px;
+  }
+  .kbd {
+    display: inline-block;
+    padding: 1px 5px;
+    border: 1px solid var(--line-strong);
+    border-radius: 4px;
+    background: var(--panel);
+    font: 500 11px var(--mono);
+    color: var(--ink-2);
+  }
+  .letter-toggle {
+    border: 0;
+    background: transparent;
+    padding: 2px 0;
+    color: var(--ink-2);
+    font-size: 12px;
+    font-weight: 600;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+  }
+  .letter-toggle:hover { color: var(--teal); }
+  .letter-toggle input { accent-color: var(--teal); margin: 0; }
+
+  /* Right Column: Model Brain & Telemetry */
+  .sidebar {
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+    min-width: 0;
+  }
+
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 14px;
+    padding: 16px 18px;
+    box-shadow: var(--shadow-card);
+  }
+
+  .card-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 12px;
+  }
+  .card-head h2 {
+    margin: 0;
+    font-size: 14px;
+    font-weight: 800;
+    letter-spacing: -0.01em;
+  }
+  .card-head .meta {
+    font: 500 12px var(--mono);
+    color: var(--muted);
+  }
+
+  /* Model Selector Radio Cards */
+  .model-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 10px;
+  }
+
+  .model-opt {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    padding: 11px 12px;
+    border: 1.5px solid var(--line);
+    border-radius: 11px;
+    background: var(--bg);
+    cursor: pointer;
+    transition: border-color .15s, background .15s, box-shadow .15s;
+  }
+  .model-opt:hover { border-color: var(--line-strong); }
+  .model-opt input {
+    position: absolute;
+    opacity: 0;
+    pointer-events: none;
+  }
+  .model-opt.selected {
+    border-color: var(--teal);
+    background: var(--panel);
+    box-shadow: 0 0 0 3px var(--teal-glow);
+  }
+  .model-opt .m-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+  .model-opt .m-name {
+    font: 700 14px var(--mono);
+    color: var(--ink);
+  }
+  .model-opt .m-size {
+    font: 600 11.5px var(--mono);
+    color: var(--teal);
+    background: var(--teal-soft);
+    padding: 1px 6px;
+    border-radius: 5px;
+  }
+  .model-opt .m-desc {
+    font-size: 12px;
+    color: var(--muted);
+    line-height: 1.35;
+  }
+  .model-opt .m-stat {
+    font: 500 11.5px var(--mono);
+    color: var(--ink-2);
+    margin-top: 2px;
+  }
+
+  /* Runtime / Download Status */
+  .status-line {
+    margin-top: 12px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    font-size: 12.5px;
+    color: var(--ink-2);
+    min-height: 20px;
+  }
+  .status-dot {
+    display: inline-block;
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--line-strong);
+    margin-right: 7px;
+    vertical-align: middle;
+  }
+  .status-dot.ready { background: var(--teal); }
+  .status-dot.busy  { background: var(--amber); animation: beat 0.8s infinite; }
+  .status-dot.err   { background: var(--claret); }
+
+  .progress-track {
+    height: 4px;
+    border-radius: 999px;
+    background: var(--subtle);
+    margin-top: 8px;
+    overflow: hidden;
+    display: none;
+  }
+  .progress-track.show { display: block; }
+  .progress-fill {
+    height: 100%;
+    width: 0%;
+    background: var(--teal);
+    border-radius: 999px;
+    transition: width 120ms linear;
+  }
+
+  /* Decision Probability Bars */
+  .probs {
+    display: grid;
+    gap: 9px;
+  }
+
+  .prob-row {
+    display: grid;
+    grid-template-columns: 58px 1fr 48px;
+    align-items: center;
+    gap: 10px;
+    font-size: 13px;
+  }
+
+  .prob-dir {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-weight: 700;
+    color: var(--ink-2);
+  }
+  .prob-dir .arrow {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 22px;
+    height: 22px;
+    border-radius: 6px;
+    background: var(--subtle);
+    font-size: 12px;
+    color: var(--ink);
+  }
+
+  .prob-track {
+    height: 12px;
+    background: var(--subtle);
+    border-radius: 999px;
+    overflow: hidden;
+  }
+  .prob-bar {
+    height: 100%;
+    width: 0%;
+    background: color-mix(in srgb, var(--ink) 20%, transparent);
+    border-radius: 999px;
+    transition: width 210ms cubic-bezier(0.22, 1, 0.36, 1), background 180ms;
+  }
+
+  .prob-pct {
+    text-align: right;
+    font: 600 12.5px var(--mono);
+    font-variant-numeric: tabular-nums;
+    color: var(--muted);
+  }
+
+  .prob-row.chosen .prob-dir { color: var(--teal); }
+  .prob-row.chosen .prob-dir .arrow { background: var(--teal); color: var(--on-teal); }
+  .prob-row.chosen .prob-bar { background: var(--teal); }
+  .prob-row.chosen .prob-pct { color: var(--teal); font-weight: 700; }
+
+  .prob-row.illegal { opacity: 0.42; }
+  .prob-row.illegal .prob-dir span:last-child { text-decoration: line-through; }
+
+  .timing-row {
+    margin-top: 13px;
+    padding-top: 11px;
+    border-top: 1px solid var(--line);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    font: 500 12px var(--mono);
+    color: var(--muted);
+    flex-wrap: wrap;
+  }
+
+  .history-ribbon {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-wrap: wrap;
+    margin-top: 10px;
+  }
+  .history-ribbon .h-lbl {
+    font-size: 11.5px;
+    color: var(--muted);
+    margin-right: 4px;
+  }
+  .h-chip {
+    width: 21px;
+    height: 21px;
+    border-radius: 5px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 11px;
+    font-weight: 700;
+    background: var(--subtle);
+    color: var(--ink-2);
+  }
+  .h-chip.latest {
+    background: var(--teal);
+    color: var(--on-teal);
+  }
+  .h-chip.human {
+    background: var(--amber-soft);
+    color: var(--amber);
+  }
+
+  /* Collapsible Prompt Inspector */
+  details.inspector {
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 14px;
+    box-shadow: var(--shadow-card);
+    overflow: hidden;
+  }
+  details.inspector summary {
+    padding: 13px 18px;
+    font-size: 13.5px;
+    font-weight: 700;
+    cursor: pointer;
+    list-style: none;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    color: var(--ink-2);
+  }
+  details.inspector summary::-webkit-details-marker { display: none; }
+  details.inspector summary::after {
+    content: "▾";
+    font-size: 13px;
+    color: var(--muted);
+    transition: transform .18s;
+  }
+  details.inspector[open] summary::after { transform: rotate(180deg); }
+  details.inspector .ins-body {
+    padding: 0 18px 16px;
+    border-top: 1px solid var(--line);
+  }
+  details.inspector .ins-note {
+    font-size: 12px;
+    color: var(--muted);
+    margin: 10px 0 8px;
+    line-height: 1.45;
+  }
+  details.inspector pre {
+    margin: 0;
+    padding: 10px 12px;
+    border-radius: 9px;
+    background: var(--bg);
+    border: 1px solid var(--line);
+    font: 11.5px/1.45 var(--mono);
+    color: var(--ink-2);
+    overflow-x: auto;
+    max-height: 230px;
+  }
+
+  /* Benchmark mini table inside footer */
+  footer {
+    margin-top: 34px;
+    padding-top: 22px;
+    border-top: 1px solid var(--line);
+    display: grid;
+    grid-template-columns: 1.25fr 1fr;
+    gap: 24px;
+    font-size: 13px;
+    color: var(--muted);
+  }
+  footer h3 {
+    margin: 0 0 8px;
+    font-size: 13.5px;
+    font-weight: 700;
+    color: var(--ink);
+  }
+  footer p { margin: 0 0 8px; line-height: 1.6; }
+
+  .bench-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12.5px;
+    font-variant-numeric: tabular-nums;
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    overflow: hidden;
+  }
+  .bench-table th, .bench-table td {
+    padding: 7px 10px;
+    text-align: right;
+    border-bottom: 1px solid var(--line);
+  }
+  .bench-table td:first-child {
+    text-align: left;
+    font-family: var(--mono);
+    font-weight: 600;
+    color: var(--ink);
+  }
+  .bench-table th:first-child {
+    text-align: left;
+    color: var(--muted);
+  }
+  .bench-table th {
+    font-family: var(--sans);
+    font-weight: 600;
+    color: var(--muted);
+    background: var(--subtle);
+  }
+  .bench-table tr:last-child td { border-bottom: 0; }
+
+  /* Responsive */
+  @media (max-width: 860px) {
+    .studio {
+      grid-template-columns: 1fr;
+      justify-items: center;
+    }
+    .sidebar { width: 100%; max-width: 480px; }
+    footer { grid-template-columns: 1fr; }
+  }
+
+  @media (max-width: 480px) {
+    :root {
+      --cell: min(76px, calc((100vw - 92px) / 4));
+      --gap: 8px;
+      --pad: 10px;
+    }
+    .page { padding: 14px 12px 36px; }
+    .metrics-strip { grid-template-columns: repeat(2, 1fr); }
+    .controls-bar { grid-template-columns: 1fr 1fr; }
+    .controls-bar #btn-new { grid-column: span 2; }
+    .t-2, .t-4, .t-8 { font-size: 26px; }
+    .t-16, .t-32, .t-64 { font-size: 24px; }
+    .t-128, .t-256, .t-512 { font-size: 21px; }
+    .t-1024, .t-2048, .t-4096, .t-super { font-size: 17px; }
+  }
+</style>
+</head>
+<body>
+<div class="page">
+  <header>
+    <div class="brand">
+      <svg class="brand-mark" viewBox="0 0 64 64" aria-hidden="true">
+        <rect width="64" height="64" rx="14" fill="#1a1715"/>
+        <rect x="9" y="9" width="21" height="21" rx="5.5" fill="#f5e4d3"/>
+        <rect x="34" y="9" width="21" height="21" rx="5.5" fill="#dc764b"/>
+        <rect x="9" y="34" width="21" height="21" rx="5.5" fill="#d9a03b"/>
+        <rect x="34" y="34" width="21" height="21" rx="5.5" fill="#0d7680" stroke="#e6b85c" stroke-width="1.8"/>
+      </svg>
+      <div>
+        <h1 data-i18n="title">Pinwheel 2048</h1>
+        <p class="sub" data-i18n="subtitle">50M 参数小语言模型，纯本地 WebAssembly 实时下 2048</p>
+      </div>
+    </div>
+
+    <div class="top-right">
+      <nav class="nav-links">
+        <a href="../" data-i18n="nav_flow">数据流</a>
+        <a href="../tree/" data-i18n="nav_tree">实验树</a>
+        <a href="../demo/" data-i18n="nav_qa">阅读问答</a>
+        <a href="https://github.com/pancerZH/pinwheel-llm" target="_blank" rel="noopener">GitHub</a>
+      </nav>
+      <div class="toggles">
+        <div class="pill-switch" role="group" aria-label="Language">
+          <button id="lang-zh" class="active">中文</button>
+          <button id="lang-en">EN</button>
+        </div>
+        <div class="pill-switch" role="group" aria-label="Theme">
+          <button id="theme-light" data-i18n="light">浅色</button>
+          <button id="theme-dark" data-i18n="dark">深色</button>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <main class="studio">
+    <!-- Left Column: Board Stage -->
+    <section class="stage">
+      <div class="metrics-strip">
+        <div class="metric" id="score-box">
+          <div class="label" data-i18n="score">得分</div>
+          <div class="val" id="val-score">0</div>
+        </div>
+        <div class="metric accent">
+          <div class="label" data-i18n="max_tile">最高格</div>
+          <div class="val" id="val-max">2</div>
+        </div>
+        <div class="metric">
+          <div class="label" data-i18n="moves">步数</div>
+          <div class="val" id="val-moves">0</div>
+        </div>
+        <div class="metric">
+          <div class="label" data-i18n="best">最佳</div>
+          <div class="val" id="val-best">0</div>
+        </div>
+      </div>
+
+      <div class="board-frame" id="board-frame">
+        <div class="edge-pulse up" id="edge-up"></div>
+        <div class="edge-pulse down" id="edge-down"></div>
+        <div class="edge-pulse left" id="edge-left"></div>
+        <div class="edge-pulse right" id="edge-right"></div>
+
+        <div class="milestone-toast" id="milestone-toast"></div>
+
+        <div class="board-grid" id="board-grid">
+          <div class="slot"></div><div class="slot"></div><div class="slot"></div><div class="slot"></div>
+          <div class="slot"></div><div class="slot"></div><div class="slot"></div><div class="slot"></div>
+          <div class="slot"></div><div class="slot"></div><div class="slot"></div><div class="slot"></div>
+          <div class="slot"></div><div class="slot"></div><div class="slot"></div><div class="slot"></div>
+          <div class="tiles-layer" id="tiles-layer"></div>
+        </div>
+
+        <div class="board-overlay" id="game-over">
+          <h2 data-i18n="game_over">本局结束</h2>
+          <p id="game-over-summary"></p>
+          <button class="btn btn-primary" id="btn-retry" data-i18n="play_again">再来一局</button>
+        </div>
+      </div>
+
+      <div class="controls-bar">
+        <button class="btn btn-primary" id="btn-auto">
+          <span class="pulse-dot"></span>
+          <span id="auto-label" data-i18n="auto_play">自动玩</span>
+          <span class="cadence-tag">0.5s</span>
+        </button>
+        <button class="btn" id="btn-step">
+          <span>↦</span>
+          <span data-i18n="step_once">走一步</span>
+        </button>
+        <button class="btn" id="btn-new" title="New game">
+          <span>↻</span>
+          <span data-i18n="new_game">新局</span>
+        </button>
+      </div>
+
+      <div class="board-foot">
+        <span data-i18n="shortcuts"><span class="kbd">Space</span> 自动/暂停 · <span class="kbd">N</span> 单步 · 方向键手操</span>
+        <label class="letter-toggle">
+          <input type="checkbox" id="chk-letters">
+          <span data-i18n="show_letters">显示字母编码</span>
+        </label>
+      </div>
+    </section>
+
+    <!-- Right Column: Model Brain & Telemetry -->
+    <aside class="sidebar">
+      <div class="card">
+        <div class="card-head">
+          <h2 data-i18n="model_title">模型权重（本地运行）</h2>
+          <span class="meta" id="runtime-badge">WebAssembly</span>
+        </div>
+
+        <div class="model-grid" id="model-grid">
+          <label class="model-opt selected" data-model="q4_0">
+            <input type="radio" name="model" value="q4_0" checked>
+            <div class="m-top">
+              <span class="m-name">q4_0</span>
+              <span class="m-size">31.5 MB</span>
+            </div>
+            <div class="m-desc" data-i18n="q4_desc">更快更小，默认推荐</div>
+            <div class="m-stat">2048: 91% · 52.1k</div>
+          </label>
+
+          <label class="model-opt" data-model="q8_0">
+            <input type="radio" name="model" value="q8_0">
+            <div class="m-top">
+              <span class="m-name">q8_0</span>
+              <span class="m-size">54.2 MB</span>
+            </div>
+            <div class="m-desc" data-i18n="q8_desc">8 位量化，几乎无损</div>
+            <div class="m-stat">2048: 91% · 56.1k</div>
+          </label>
+        </div>
+
+        <div class="status-line">
+          <span><span class="status-dot" id="status-dot"></span><span id="status-text" data-i18n="status_idle">首次点击「自动玩」或「走一步」时按需下载并缓存在浏览器</span></span>
+        </div>
+        <div class="progress-track" id="progress-track">
+          <div class="progress-fill" id="progress-fill"></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2 data-i18n="decision_title">模型这一步怎么想</h2>
+          <span class="meta" id="chosen-badge">—</span>
+        </div>
+
+        <div class="probs" id="probs-list">
+          <div class="prob-row" data-move="up">
+            <div class="prob-dir"><span class="arrow">↑</span><span data-i18n="dir_up">上</span></div>
+            <div class="prob-track"><div class="prob-bar"></div></div>
+            <div class="prob-pct">—</div>
+          </div>
+          <div class="prob-row" data-move="down">
+            <div class="prob-dir"><span class="arrow">↓</span><span data-i18n="dir_down">下</span></div>
+            <div class="prob-track"><div class="prob-bar"></div></div>
+            <div class="prob-pct">—</div>
+          </div>
+          <div class="prob-row" data-move="left">
+            <div class="prob-dir"><span class="arrow">←</span><span data-i18n="dir_left">左</span></div>
+            <div class="prob-track"><div class="prob-bar"></div></div>
+            <div class="prob-pct">—</div>
+          </div>
+          <div class="prob-row" data-move="right">
+            <div class="prob-dir"><span class="arrow">→</span><span data-i18n="dir_right">右</span></div>
+            <div class="prob-track"><div class="prob-bar"></div></div>
+            <div class="prob-pct">—</div>
+          </div>
+        </div>
+
+        <div class="timing-row">
+          <span id="timing-text" data-i18n="timing_idle">等待模型走子…</span>
+          <span id="threads-text"></span>
+        </div>
+
+        <div class="history-ribbon" id="history-ribbon">
+          <span class="h-lbl" data-i18n="recent_moves">近期走法</span>
+        </div>
+      </div>
+
+      <details class="inspector">
+        <summary data-i18n="inspector_title">模型实际读到的文本（一步前瞻）</summary>
+        <div class="ins-body">
+          <p class="ins-note" data-i18n="inspector_note">
+            这个模型本质上是个 50M 参数的纯文本语言模型：每格用 1 个字母表示指数（<code>a</code>=空, <code>b</code>=2, …, <code>l</code>=2048），并把四个方向走一步后的局面拼进提示，让模型输出下一个 token（<code>up</code> / <code>down</code> / <code>left</code> / <code>right</code>），非法方向会被屏蔽。
+          </p>
+          <pre id="prompt-preview"></pre>
+        </div>
+      </details>
+    </aside>
+  </main>
+
+  <footer>
+    <div>
+      <h3 data-i18n="about_title">关于这个 50M 模型</h3>
+      <p data-i18n="about_p1">
+        底座是 <a href="https://github.com/pancerZH/pinwheel-llm">pinwheel-llm</a> 从零预训练的 50.7M 参数 Llama 式英文语言模型（10 层、宽 640、QK-Norm、tied embeddings），再在 468 万条深度 3 Expectimax 老师的一步前瞻决策上监督微调 1 遍。推理完全在你浏览器的 CPU 上通过 WebAssembly（<a href="https://github.com/ngxson/wllama">wllama</a> / llama.cpp）完成，不上传任何数据。
+      </p>
+      <p data-i18n="about_p2">
+        权重下载：<a href="models/pinwheel-50m-2048-q4_0.gguf">q4_0 (31.5 MB)</a> ·
+        <a href="models/pinwheel-50m-2048-q8_0.gguf">q8_0 (54.2 MB)</a>（Apache-2.0）。
+        预训练数据：FineWeb-Edu、Cosmopedia v2、FineMath（ODC-By 1.0）；对局数据由本仓库位棋盘模拟器与 Expectimax 老师合成。wllama 与 coi-serviceworker 协议见 <a href="LICENSES.txt">LICENSES.txt</a>。
+      </p>
+    </div>
+
+    <div>
+      <h3 data-i18n="bench_title">量化前后实测（400 局）</h3>
+      <table class="bench-table">
+        <thead>
+          <tr>
+            <th data-i18n="th_model">版本</th>
+            <th data-i18n="th_size">体积</th>
+            <th data-i18n="th_mean">均分</th>
+            <th>2048</th>
+            <th>4096</th>
+            <th>8192</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>bf16</td>
+            <td>194 MB</td>
+            <td>54,233</td>
+            <td>87.3%</td>
+            <td>52.5%</td>
+            <td>7.5%</td>
+          </tr>
+          <tr>
+            <td>q8_0</td>
+            <td>54.2 MB</td>
+            <td>56,130</td>
+            <td>90.5%</td>
+            <td>57.3%</td>
+            <td>6.0%</td>
+          </tr>
+          <tr>
+            <td>q4_0</td>
+            <td>31.5 MB</td>
+            <td>52,078</td>
+            <td>91.3%</td>
+            <td>47.8%</td>
+            <td>4.3%</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </footer>
+</div>
+
+<script type="module">
+import { Wllama } from './wllama/wllama.js';
+
+const ALPHABET = 'abcdefghijklmnop';
+const MOVES = ['up', 'down', 'left', 'right'];
+const ARROWS = { up: '↑', down: '↓', left: '←', right: '→' };
+const MOVE_IDS = { up: 619, down: 1162, left: 1883, right: 1015 };
+const LOGIT_BIAS = { 619: 50, 1162: 50, 1883: 50, 1015: 50 };
+const STEP_INTERVAL_MS = 500;
+const N_CTX = 256;
+
+const I18N = {
+  zh: {
+    title: 'Pinwheel 2048',
+    subtitle: '50M 参数小语言模型，纯本地 WebAssembly 实时下 2048',
+    nav_flow: '数据流', nav_tree: '实验树', nav_qa: '阅读问答',
+    light: '浅色', dark: '深色',
+    score: '得分', max_tile: '最高格', moves: '步数', best: '最佳',
+    game_over: '本局结束', play_again: '再来一局',
+    auto_play: '自动玩', pause: '暂停', step_once: '走一步', new_game: '新局',
+    shortcuts: '<span class="kbd">Space</span> 自动/暂停 · <span class="kbd">N</span> 单步 · 方向键手操',
+    show_letters: '显示字母编码',
+    model_title: '模型权重（本地运行）',
+    q4_desc: '更快更小，默认推荐',
+    q8_desc: '8 位量化，几乎无损',
+    status_idle: '首次点击「自动玩」或「走一步」时按需下载并缓存在浏览器',
+    decision_title: '模型这一步怎么想',
+    dir_up: '上', dir_down: '下', dir_left: '左', dir_right: '右',
+    timing_idle: '等待模型走子…',
+    recent_moves: '近期走法',
+    inspector_title: '模型实际读到的文本（一步前瞻）',
+    inspector_note: '这个模型本质上是个 50M 参数的纯文本语言模型：每格用 1 个字母表示指数（<code>a</code>=空, <code>b</code>=2, …, <code>l</code>=2048），并把四个方向走一步后的局面拼进提示，让模型输出下一个 token（<code>up</code> / <code>down</code> / <code>left</code> / <code>right</code>），非法方向会被屏蔽。',
+    about_title: '关于这个 50M 模型',
+    about_p1: '底座是 <a href="https://github.com/pancerZH/pinwheel-llm">pinwheel-llm</a> 从零预训练的 50.7M 参数 Llama 式英文语言模型（10 层、宽 640、QK-Norm、tied embeddings），再在 468 万条深度 3 Expectimax 老师的一步前瞻决策上监督微调 1 遍。推理完全在你浏览器的 CPU 上通过 WebAssembly（<a href="https://github.com/ngxson/wllama">wllama</a> / llama.cpp）完成，不上传任何数据。',
+    about_p2: '权重下载：<a href="models/pinwheel-50m-2048-q4_0.gguf">q4_0 (31.5 MB)</a> · <a href="models/pinwheel-50m-2048-q8_0.gguf">q8_0 (54.2 MB)</a>（Apache-2.0）。预训练数据：FineWeb-Edu、Cosmopedia v2、FineMath（ODC-By 1.0）；对局数据由本仓库位棋盘模拟器与 Expectimax 老师合成。wllama 与 coi-serviceworker 协议见 <a href="LICENSES.txt">LICENSES.txt</a>。',
+    bench_title: '量化前后实测（400 局）',
+    th_model: '版本', th_size: '体积', th_mean: '均分',
+    downloading: (m, pct) => `正在下载 ${m}：${pct}%`,
+    loading_wasm: (m) => `正在初始化 ${m}…`,
+    loaded: (m, sec, th) => `${m} 已就绪（加载 ${sec}s · ${th} 线程）`,
+    thinking: '推理中…',
+    step_timing: (ms, toks) => `本步 ${ms} ms · 读入 ${toks} tokens`,
+    threads_fmt: (n) => `${n} 线程`,
+    milestone: (v) => `达成 ${v}！继续冲分`,
+    over_summary: (s, mx, mv) => `得分 ${s.toLocaleString()} · 最高 ${mx} · 共 ${mv} 步`,
+    dir_name: { up: '上', down: '下', left: '左', right: '右' },
+    illegal_tag: '不可走',
+  },
+  en: {
+    title: 'Pinwheel 2048',
+    subtitle: 'A 50M language model playing 2048 locally in WebAssembly',
+    nav_flow: 'Data Flow', nav_tree: 'Tree', nav_qa: 'Reader QA',
+    light: 'Light', dark: 'Dark',
+    score: 'Score', max_tile: 'Max Tile', moves: 'Moves', best: 'Best',
+    game_over: 'Game Over', play_again: 'Play Again',
+    auto_play: 'Auto Play', pause: 'Pause', step_once: 'Step', new_game: 'New',
+    shortcuts: '<span class="kbd">Space</span> Auto/Pause · <span class="kbd">N</span> Step · Arrows to play',
+    show_letters: 'Show letter tokens',
+    model_title: 'Model Weights (On-Device)',
+    q4_desc: 'Smaller & faster (recommended)',
+    q8_desc: '8-bit quantized, nearly lossless',
+    status_idle: 'Downloaded on demand on first Auto Play or Step, then cached locally',
+    decision_title: 'Model Move Probabilities',
+    dir_up: 'Up', dir_down: 'Down', dir_left: 'Left', dir_right: 'Right',
+    timing_idle: 'Waiting for first move…',
+    recent_moves: 'Recent',
+    inspector_title: 'Exact Text Prompt Seen by the Model (1-Step Lookahead)',
+    inspector_note: 'This is a plain 50M-parameter text language model: each cell is one letter token (<code>a</code>=empty, <code>b</code>=2, …, <code>l</code>=2048), followed by the four one-move lookahead boards. It predicts one direction token (<code>up</code> / <code>down</code> / <code>left</code> / <code>right</code>), with illegal moves masked.',
+    about_title: 'About This 50M Model',
+    about_p1: 'Built on a 50.7M Llama-style English LM trained from scratch in <a href="https://github.com/pancerZH/pinwheel-llm">pinwheel-llm</a> (10 layers, width 640, QK-Norm, tied embeddings), then fine-tuned for 1 pass on 4.68M one-move lookahead decisions from a depth-3 expectimax teacher. Runs 100% locally on your CPU via WebAssembly (<a href="https://github.com/ngxson/wllama">wllama</a> / llama.cpp).',
+    about_p2: 'Weights: <a href="models/pinwheel-50m-2048-q4_0.gguf">q4_0 (31.5 MB)</a> · <a href="models/pinwheel-50m-2048-q8_0.gguf">q8_0 (54.2 MB)</a> (Apache-2.0). Pretrained on FineWeb-Edu, Cosmopedia v2, FineMath (ODC-By 1.0); game data generated by our bitboard simulator and expectimax teacher. Third-party licenses in <a href="LICENSES.txt">LICENSES.txt</a>.',
+    bench_title: 'Quantization Eval (400 Games)',
+    th_model: 'Quant', th_size: 'Size', th_mean: 'Mean',
+    downloading: (m, pct) => `Downloading ${m}: ${pct}%`,
+    loading_wasm: (m) => `Initializing ${m}…`,
+    loaded: (m, sec, th) => `${m} ready (${sec}s · ${th} thread${th === 1 ? '' : 's'})`,
+    thinking: 'Thinking…',
+    step_timing: (ms, toks) => `${ms} ms · ${toks} prompt tokens`,
+    threads_fmt: (n) => `${n} thread${n === 1 ? '' : 's'}`,
+    milestone: (v) => `Reached ${v}! Keep going`,
+    over_summary: (s, mx, mv) => `Score ${s.toLocaleString()} · Max ${mx} · ${mv} moves`,
+    dir_name: { up: 'Up', down: 'Down', left: 'Left', right: 'Right' },
+    illegal_tag: 'blocked',
+  }
+};
+
+const $ = (id) => document.getElementById(id);
+let lang = localStorage.getItem('pinwheel_2048_lang') || 'zh';
+let theme = localStorage.getItem('pinwheel_2048_theme') ||
+  (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+
+function applyTheme(t) {
+  theme = t;
+  document.documentElement.dataset.theme = t;
+  localStorage.setItem('pinwheel_2048_theme', t);
+  $('theme-light').classList.toggle('active', t === 'light');
+  $('theme-dark').classList.toggle('active', t === 'dark');
+}
+
+function applyLang(l) {
+  lang = l;
+  document.documentElement.lang = l === 'zh' ? 'zh-CN' : 'en';
+  localStorage.setItem('pinwheel_2048_lang', l);
+  $('lang-zh').classList.toggle('active', l === 'zh');
+  $('lang-en').classList.toggle('active', l === 'en');
+  const dict = I18N[l];
+  document.querySelectorAll('[data-i18n]').forEach((el) => {
+    const k = el.dataset.i18n;
+    if (typeof dict[k] === 'string') el.innerHTML = dict[k];
+  });
+  if (lastLoadInfo && loadedModel === selectedModel()) {
+    setStatus('ready', dict.loaded(lastLoadInfo.model, lastLoadInfo.sec, lastLoadInfo.threads));
+    $('runtime-badge').textContent = `WASM · ${dict.threads_fmt(lastLoadInfo.threads)}`;
+    $('threads-text').textContent = `${lastLoadInfo.model} · ${dict.threads_fmt(lastLoadInfo.threads)}`;
+  }
+  updateAutoButton();
+  if (lastDecision) renderProbs(lastDecision);
+  if (gameOver) $('game-over-summary').textContent = dict.over_summary(score, maxTile(), movesCount);
+}
+
+$('lang-zh').onclick = () => applyLang('zh');
+$('lang-en').onclick = () => applyLang('en');
+$('theme-light').onclick = () => applyTheme('light');
+$('theme-dark').onclick = () => applyTheme('dark');
+$('chk-letters').onchange = (e) => $('board-frame').classList.toggle('show-letters', e.target.checked);
+
+// ---------- 2048 Engine (exact bitboard semantics from pinwheel/tiles.py) ----------
+let grid = [];        // 4x4 of exponents (0..15)
+let tiles = [];       // [{ id, r, c, exp, dom }]
+let nextTileId = 1;
+let score = 0;
+let bestScore = Number(localStorage.getItem('pinwheel_2048_best') || 0);
+let movesCount = 0;
+let gameOver = false;
+let reachedMilestones = new Set();
+let moveHistory = []; // [{ move, by: 'ai'|'human' }]
+let lastDecision = null;
+
+function emptyGrid() {
+  return [[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0]];
+}
+
+function slideLineValues(line) {
+  const nz = line.filter((e) => e > 0);
+  const out = [];
+  let pts = 0;
+  let i = 0;
+  while (i < nz.length) {
+    if (i + 1 < nz.length && nz[i] === nz[i + 1] && nz[i] < 15) {
+      const merged = nz[i] + 1;
+      out.push(merged);
+      pts += (1 << merged);
+      i += 2;
+    } else {
+      out.push(nz[i]);
+      i += 1;
+    }
+  }
+  while (out.length < 4) out.push(0);
+  return { out, pts };
+}
+
+function simulateMove(g, dir) {
+  const next = emptyGrid();
+  let pts = 0;
+  let moved = false;
+  for (let i = 0; i < 4; i++) {
+    let line;
+    if (dir === 'left') line = [g[i][0], g[i][1], g[i][2], g[i][3]];
+    else if (dir === 'right') line = [g[i][3], g[i][2], g[i][1], g[i][0]];
+    else if (dir === 'up') line = [g[0][i], g[1][i], g[2][i], g[3][i]];
+    else line = [g[3][i], g[2][i], g[1][i], g[0][i]];
+    const res = slideLineValues(line);
+    pts += res.pts;
+    for (let j = 0; j < 4; j++) {
+      const v = res.out[j];
+      let r, c;
+      if (dir === 'left') { r = i; c = j; }
+      else if (dir === 'right') { r = i; c = 3 - j; }
+      else if (dir === 'up') { r = j; c = i; }
+      else { r = 3 - j; c = i; }
+      next[r][c] = v;
+      if (v !== g[r][c]) moved = true;
+    }
+  }
+  return { next, pts, moved };
+}
+
+function legalMoves(g) {
+  return MOVES.filter((m) => simulateMove(g, m).moved);
+}
+
+function boardText(g) {
+  return g.map((row) => row.map((e) => ' ' + ALPHABET[e]).join('')).join('\n');
+}
+
+function aftersText(g) {
+  return MOVES.map((m) => {
+    const { next, moved } = simulateMove(g, m);
+    return moved ? `${m}:\n${boardText(next)}` : `${m}: -`;
+  }).join('\n');
+}
+
+function lookaheadText(g) {
+  return `${boardText(g)}\n\n${aftersText(g)}`;
+}
+
+function buildPrompt(g) {
+  return `<|bos|><|user|>${lookaheadText(g)}\n\nQuestion: Which way?<|end|><|assistant|>`;
+}
+
+function maxTile() {
+  let mx = 0;
+  for (let r = 0; r < 4; r++) for (let c = 0; c < 4; c++) if (grid[r][c] > mx) mx = grid[r][c];
+  return mx ? (1 << mx) : 0;
+}
+
+// ---------- Animated DOM Tile Layer ----------
+function tileClass(exp) {
+  const val = 1 << exp;
+  return val <= 4096 ? `t-${val}` : 't-super';
+}
+
+function createTileEl(t, cls = '') {
+  const el = document.createElement('div');
+  el.className = 'tile' + (cls ? ' ' + cls : '');
+  el.style.setProperty('--r', t.r);
+  el.style.setProperty('--c', t.c);
+  const inner = document.createElement('div');
+  inner.className = `tile-inner ${tileClass(t.exp)}`;
+  const num = document.createElement('span');
+  num.className = 'num';
+  num.textContent = String(1 << t.exp);
+  const letEl = document.createElement('span');
+  letEl.className = 'tok-letter';
+  letEl.textContent = ALPHABET[t.exp];
+  inner.append(num, letEl);
+  el.appendChild(inner);
+  $('tiles-layer').appendChild(el);
+  return el;
+}
+
+function spawnRandomTile() {
+  const empties = [];
+  for (let r = 0; r < 4; r++) for (let c = 0; c < 4; c++) if (grid[r][c] === 0) empties.push([r, c]);
+  if (!empties.length) return;
+  const [r, c] = empties[Math.floor(Math.random() * empties.length)];
+  const exp = Math.random() < 0.9 ? 1 : 2;
+  grid[r][c] = exp;
+  const t = { id: nextTileId++, r, c, exp, dom: null };
+  t.dom = createTileEl(t, 'new');
+  tiles.push(t);
+}
+
+function flashEdge(dir) {
+  const el = $('edge-' + dir);
+  if (!el) return;
+  el.classList.add('lit');
+  clearTimeout(el._timer);
+  el._timer = setTimeout(() => el.classList.remove('lit'), 260);
+}
+
+function showScorePop(pts) {
+  if (pts <= 0) return;
+  const pop = document.createElement('span');
+  pop.className = 'score-pop';
+  pop.textContent = `+${pts}`;
+  $('score-box').appendChild(pop);
+  setTimeout(() => pop.remove(), 700);
+}
+
+let toastTimer = null;
+function showMilestone(val) {
+  const toast = $('milestone-toast');
+  toast.textContent = I18N[lang].milestone(val);
+  toast.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => toast.classList.remove('show'), 2600);
+}
+
+function applyMove(dir, by = 'ai') {
+  if (gameOver) return false;
+  const check = simulateMove(grid, dir);
+  if (!check.moved) return false;
+
+  // Map current tiles by position
+  const byPos = Array.from({ length: 4 }, () => Array(4).fill(null));
+  for (const t of tiles) byPos[t.r][t.c] = t;
+
+  const newGrid = emptyGrid();
+  const nextTiles = [];
+  const dyingDoms = [];
+  let gained = 0;
+
+  for (let i = 0; i < 4; i++) {
+    const coords = [];
+    for (let j = 0; j < 4; j++) {
+      if (dir === 'left') coords.push([i, j]);
+      else if (dir === 'right') coords.push([i, 3 - j]);
+      else if (dir === 'up') coords.push([j, i]);
+      else coords.push([3 - j, i]);
+    }
+    const lineTiles = coords.map(([r, c]) => byPos[r][c]).filter(Boolean);
+    let outIdx = 0;
+    let k = 0;
+    while (k < lineTiles.length) {
+      const [dr, dc] = coords[outIdx];
+      const a = lineTiles[k];
+      if (k + 1 < lineTiles.length && a.exp === lineTiles[k + 1].exp && a.exp < 15) {
+        const b = lineTiles[k + 1];
+        const mExp = a.exp + 1;
+        gained += (1 << mExp);
+        newGrid[dr][dc] = mExp;
+        // Slide both source tiles to (dr, dc) and remove after transition
+        for (const src of [a, b]) {
+          src.dom.classList.remove('new', 'merged');
+          src.dom.classList.add('dying');
+          src.dom.style.setProperty('--r', dr);
+          src.dom.style.setProperty('--c', dc);
+          dyingDoms.push(src.dom);
+        }
+        const merged = { id: nextTileId++, r: dr, c: dc, exp: mExp, dom: null };
+        merged.dom = createTileEl(merged, 'merged');
+        nextTiles.push(merged);
+        k += 2;
+      } else {
+        newGrid[dr][dc] = a.exp;
+        a.r = dr; a.c = dc;
+        a.dom.classList.remove('new', 'merged');
+        a.dom.style.setProperty('--r', dr);
+        a.dom.style.setProperty('--c', dc);
+        nextTiles.push(a);
+        k += 1;
+      }
+      outIdx += 1;
+    }
+  }
+
+  if (dyingDoms.length) {
+    setTimeout(() => dyingDoms.forEach((d) => d.remove()), 160);
+  }
+
+  grid = newGrid;
+  tiles = nextTiles;
+  score += gained;
+  movesCount += 1;
+  if (score > bestScore) {
+    bestScore = score;
+    localStorage.setItem('pinwheel_2048_best', String(bestScore));
+  }
+
+  spawnRandomTile();
+  flashEdge(dir);
+  showScorePop(gained);
+
+  moveHistory.push({ move: dir, by });
+  if (moveHistory.length > 18) moveHistory.shift();
+
+  const mx = maxTile();
+  for (const m of [2048, 4096, 8192]) {
+    if (mx >= m && !reachedMilestones.has(m)) {
+      reachedMilestones.add(m);
+      showMilestone(m);
+    }
+  }
+
+  if (legalMoves(grid).length === 0) {
+    gameOver = true;
+    stopAuto();
+    $('game-over-summary').textContent = I18N[lang].over_summary(score, mx, movesCount);
+    $('game-over').classList.add('show');
+  }
+
+  updateStatsUI();
+  renderHistory();
+  updatePromptPreview();
+  return true;
+}
+
+function updateStatsUI() {
+  $('val-score').textContent = score.toLocaleString();
+  $('val-max').textContent = String(maxTile());
+  $('val-moves').textContent = movesCount.toLocaleString();
+  $('val-best').textContent = bestScore.toLocaleString();
+}
+
+function renderHistory() {
+  const box = $('history-ribbon');
+  const lbl = box.firstElementChild;
+  const chips = moveHistory.map((item, idx) => {
+    const span = document.createElement('span');
+    span.className = 'h-chip' + (idx === moveHistory.length - 1 ? ' latest' : '') + (item.by === 'human' ? ' human' : '');
+    span.textContent = ARROWS[item.move];
+    return span;
+  });
+  box.replaceChildren(lbl, ...chips);
+}
+
+function updatePromptPreview() {
+  $('prompt-preview').textContent = lookaheadText(grid) + '\n\nQuestion: Which way?';
+}
+
+function resetGame() {
+  stopAuto();
+  $('tiles-layer').replaceChildren();
+  grid = emptyGrid();
+  tiles = [];
+  score = 0;
+  movesCount = 0;
+  gameOver = false;
+  reachedMilestones = new Set();
+  moveHistory = [];
+  lastDecision = null;
+  $('game-over').classList.remove('show');
+  $('chosen-badge').textContent = '—';
+  document.querySelectorAll('.prob-row').forEach((row) => {
+    row.classList.remove('chosen', 'illegal');
+    row.querySelector('.prob-bar').style.width = '0%';
+    row.querySelector('.prob-pct').textContent = '—';
+  });
+  spawnRandomTile();
+  spawnRandomTile();
+  updateStatsUI();
+  renderHistory();
+  updatePromptPreview();
+}
+
+// ---------- Wllama Inference ----------
+let wllama = null;
+let loadedModel = null;
+let lastLoadInfo = null;
+let loadingPromise = null;
+let busy = false;
+let autoRunning = false;
+let autoToken = 0;
+let sleepTimer = null;
+let sleepResolve = null;
+
+function selectedModel() {
+  return document.querySelector('input[name="model"]:checked').value;
+}
+
+function setStatus(state, text) {
+  const dot = $('status-dot');
+  dot.className = 'status-dot' + (state ? ' ' + state : '');
+  $('status-text').textContent = text;
+}
+
+async function ensureModel(model) {
+  if (loadedModel === model && wllama) return;
+  if (loadingPromise) return loadingPromise;
+  loadingPromise = (async () => {
+    const dict = I18N[lang];
+    const track = $('progress-track');
+    const fill = $('progress-fill');
+    track.classList.add('show');
+    fill.style.width = '0%';
+    setStatus('busy', dict.loading_wasm(model));
+    try {
+      if (wllama) {
+        await wllama.exit();
+        wllama = null;
+      }
+      loadedModel = null;
+      wllama = new Wllama({ default: './wllama/wllama.wasm' }, { suppressNativeLog: true });
+      const t0 = performance.now();
+      await wllama.loadModelFromUrl(`./models/pinwheel-50m-2048-${model}.gguf`, {
+        n_ctx: N_CTX,
+        n_batch: N_CTX,
+        n_gpu_layers: 0,
+        warmup: true,
+        progressCallback: ({ loaded, total }) => {
+          if (total > 0) {
+            const pct = Math.min(100, Math.round(100 * loaded / total));
+            fill.style.width = `${pct}%`;
+            setStatus('busy', I18N[lang].downloading(model, pct));
+          }
+        },
+      });
+      loadedModel = model;
+      const sec = ((performance.now() - t0) / 1000).toFixed(1);
+      const th = wllama.getNumThreads();
+      lastLoadInfo = { model, sec, threads: th };
+      setStatus('ready', I18N[lang].loaded(model, sec, th));
+      $('runtime-badge').textContent = `WASM · ${I18N[lang].threads_fmt(th)}`;
+      $('threads-text').textContent = `${model} · ${I18N[lang].threads_fmt(th)}`;
+    } catch (e) {
+      loadedModel = null;
+      setStatus('err', String(e.message || e));
+      throw e;
+    } finally {
+      track.classList.remove('show');
+      loadingPromise = null;
+    }
+  })();
+  return loadingPromise;
+}
+
+async function predictMove(g) {
+  const legal = legalMoves(g);
+  if (!legal.length) return null;
+  const model = selectedModel();
+  await ensureModel(model);
+  const prompt = buildPrompt(g);
+  const t0 = performance.now();
+  const r = await wllama.createCompletion({
+    prompt,
+    max_tokens: 1,
+    temperature: 0,
+    top_k: 1,
+    logprobs: 4,
+    logit_bias: LOGIT_BIAS,
+    cache_prompt: false,
+  });
+  const ms = Math.round(performance.now() - t0);
+  const tops = r.choices?.[0]?.logprobs?.content?.[0]?.top_logprobs || [];
+
+  // Extract raw logprobs for all 4 moves; relative differences are exact because LOGIT_BIAS adds +50 equally to all 4.
+  const logp = {};
+  for (const m of MOVES) {
+    const hit = tops.find((x) => x.id === MOVE_IDS[m]);
+    logp[m] = hit ? hit.logprob : -100;
+  }
+
+  // Softmax across all 4 moves for visualization
+  const maxLp = Math.max(...MOVES.map((m) => logp[m]));
+  const exps = {};
+  let sumExp = 0;
+  for (const m of MOVES) {
+    exps[m] = Math.exp(logp[m] - maxLp);
+    sumExp += exps[m];
+  }
+  const probs = {};
+  for (const m of MOVES) probs[m] = exps[m] / sumExp;
+
+  // Pick highest-scoring legal move (exact match to pinwheel.play.pick)
+  let bestM = legal[0];
+  for (const m of legal) {
+    if (logp[m] > logp[bestM]) bestM = m;
+  }
+
+  const promptTokens = r.timings?.prompt_n ?? r.usage?.prompt_tokens ?? 108;
+  return { chosen: bestM, legal, probs, ms, promptTokens };
+}
+
+function renderProbs(dec) {
+  lastDecision = dec;
+  const dict = I18N[lang];
+  $('chosen-badge').textContent = `${ARROWS[dec.chosen]} ${dict.dir_name[dec.chosen]} · ${Math.round(dec.probs[dec.chosen] * 100)}%`;
+  $('timing-text').textContent = dict.step_timing(dec.ms, dec.promptTokens);
+
+  document.querySelectorAll('.prob-row').forEach((row) => {
+    const m = row.dataset.move;
+    const isLegal = dec.legal.includes(m);
+    const pct = dec.probs[m] * 100;
+    row.classList.toggle('chosen', m === dec.chosen);
+    row.classList.toggle('illegal', !isLegal);
+    row.querySelector('.prob-bar').style.width = `${Math.max(pct, 0.5).toFixed(1)}%`;
+    row.querySelector('.prob-pct').textContent = isLegal
+      ? (pct >= 99.95 ? '100%' : pct < 0.1 ? '<0.1%' : `${pct.toFixed(1)}%`)
+      : dict.illegal_tag;
+  });
+}
+
+// ---------- Controls: Auto Play (0.5s/step) & Manual Step ----------
+function updateAutoButton() {
+  const btn = $('btn-auto');
+  btn.classList.toggle('running', autoRunning);
+  $('auto-label').textContent = autoRunning ? I18N[lang].pause : I18N[lang].auto_play;
+  $('btn-step').disabled = autoRunning || busy || gameOver;
+}
+
+function interruptSleep() {
+  if (sleepTimer) {
+    clearTimeout(sleepTimer);
+    sleepTimer = null;
+  }
+  if (sleepResolve) {
+    const res = sleepResolve;
+    sleepResolve = null;
+    res();
+  }
+}
+
+function cancellableSleep(ms) {
+  return new Promise((resolve) => {
+    sleepResolve = resolve;
+    sleepTimer = setTimeout(() => {
+      sleepTimer = null;
+      sleepResolve = null;
+      resolve();
+    }, ms);
+  });
+}
+
+function stopAuto() {
+  autoRunning = false;
+  autoToken += 1;
+  interruptSleep();
+  updateAutoButton();
+}
+
+async function runSingleStep() {
+  if (busy || gameOver) return;
+  if (autoRunning) stopAuto();
+  busy = true;
+  updateAutoButton();
+  $('chosen-badge').textContent = I18N[lang].thinking;
+  try {
+    const dec = await predictMove(grid);
+    if (dec && !gameOver) {
+      renderProbs(dec);
+      applyMove(dec.chosen, 'ai');
+    }
+  } catch (e) {
+    console.error(e);
+  } finally {
+    busy = false;
+    updateAutoButton();
+  }
+}
+
+async function startAuto() {
+  if (gameOver) resetGame();
+  if (autoRunning) {
+    stopAuto();
+    return;
+  }
+  autoRunning = true;
+  const myToken = ++autoToken;
+  updateAutoButton();
+
+  try {
+    await ensureModel(selectedModel());
+  } catch {
+    if (myToken === autoToken) stopAuto();
+    return;
+  }
+
+  while (autoRunning && myToken === autoToken && !gameOver) {
+    const t0 = performance.now();
+    busy = true;
+    try {
+      const dec = await predictMove(grid);
+      if (!autoRunning || myToken !== autoToken) break;
+      if (!dec) break;
+      renderProbs(dec);
+      applyMove(dec.chosen, 'ai');
+    } catch (e) {
+      console.error(e);
+      stopAuto();
+      break;
+    } finally {
+      busy = false;
+    }
+    if (!autoRunning || myToken !== autoToken || gameOver) break;
+    const wait = Math.max(0, STEP_INTERVAL_MS - (performance.now() - t0));
+    if (wait > 0) await cancellableSleep(wait);
+  }
+  if (myToken === autoToken) {
+    autoRunning = false;
+    updateAutoButton();
+  }
+}
+
+$('btn-auto').onclick = () => startAuto();
+$('btn-step').onclick = () => runSingleStep();
+$('btn-new').onclick = () => resetGame();
+$('btn-retry').onclick = () => resetGame();
+
+// Model radio card selection
+document.querySelectorAll('input[name="model"]').forEach((radio) => {
+  radio.addEventListener('change', () => {
+    const val = radio.value;
+    document.querySelectorAll('.model-opt').forEach((c) => c.classList.toggle('selected', c.dataset.model === val));
+    if (loadedModel && loadedModel !== val && !autoRunning && !busy) {
+      setStatus('', I18N[lang].status_idle);
+    }
+  });
+});
+
+// Keyboard shortcuts
+window.addEventListener('keydown', (e) => {
+  if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA') return;
+  if (e.code === 'Space') {
+    e.preventDefault();
+    startAuto();
+  } else if (e.key === 'n' || e.key === 'N' || e.key === 'Enter') {
+    e.preventDefault();
+    runSingleStep();
+  } else if (!autoRunning && !busy) {
+    const map = {
+      ArrowUp: 'up', w: 'up', W: 'up',
+      ArrowDown: 'down', s: 'down', S: 'down',
+      ArrowLeft: 'left', a: 'left', A: 'left',
+      ArrowRight: 'right', d: 'right', D: 'right',
+    };
+    if (map[e.key]) {
+      e.preventDefault();
+      applyMove(map[e.key], 'human');
+    }
+  }
+});
+
+// Touch swipe on board for mobile human nudges
+let touchStart = null;
+$('board-frame').addEventListener('touchstart', (e) => {
+  if (e.touches.length === 1) touchStart = [e.touches[0].clientX, e.touches[0].clientY];
+}, { passive: true });
+$('board-frame').addEventListener('touchend', (e) => {
+  if (!touchStart || autoRunning || busy) return;
+  const dx = e.changedTouches[0].clientX - touchStart[0];
+  const dy = e.changedTouches[0].clientY - touchStart[1];
+  touchStart = null;
+  if (Math.hypot(dx, dy) < 28) return;
+  applyMove(Math.abs(dx) > Math.abs(dy) ? (dx > 0 ? 'right' : 'left') : (dy > 0 ? 'down' : 'up'), 'human');
+}, { passive: true });
+
+// Boot
+applyTheme(theme);
+applyLang(lang);
+resetGame();
+</script>
+</body>
+</html>

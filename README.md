@@ -12,6 +12,8 @@ It does not depend on the vocabulary, but it does depend on the data, so compare
 
 **In-browser demo: <https://pancerzh.github.io/pinwheel-llm/demo/>** answers a question about a passage with a reading-QA model (M2 fine-tuned on SQuAD 2.0, Natural Questions and HotpotQA), quantized to 4 or 8 bits and run on your CPU by llama.cpp compiled to WebAssembly. The model (31.5 or 54 MB) is downloaded when you first ask. The weights are CC BY-SA 4.0, as the QA data is. It is built by `scripts/demo_site.py` from `demo/index.html`.
 
+**In-browser 2048 demo: <https://pancerzh.github.io/pinwheel-llm/2048/>** lets the best 2048 lookahead model (`7d-after-fresh`, 50.7M parameters) play 2048 live in your browser on your CPU via WebAssembly (`wllama`), in either `q4_0` (31.5 MB) or `q8_0` (54.2 MB), with 0.5s/step auto-play, single-step inspection and live move probabilities. The weights are Apache-2.0. It is built by `scripts/tiles_site.py` from `demo/2048.html`.
+
 ## Quick start
 
 ```
@@ -282,6 +284,7 @@ Check published results before each experiment; where a reliable result exists, 
   - The prompt also shows the four boards each move would leave, computed by the program.
     - With the same 0.89M decisions, 14% becomes 75%.
     - With 4.7M fresh decisions it reaches 87% (4096: 52%, mean 54.2k, 81% of the teacher's score).
+    - Quantized to GGUF (`pinwheel.cpu export`, 400 games each): `q8_0` (54.2 MB) is lossless (mean 56.1k, 2048 90.5%, 4096 57.3%, 70 ms/move on 6 CPU threads); `q4_0` (31.5 MB) reaches 2048 in 91.3% of games with a modest endgame drop (mean 52.1k, 4096 47.8%, 8192 4.3% vs 7.5%, 36 ms/move on 6 CPU threads). Live in-browser demo at `/2048/`.
   - When the model writes those four boards itself, it gets them right 99.9% of the time, yet plays at only 56%.
     - The loss is averaged over the ~100 answer tokens, and the move is one of them.
     - Weighting the move's loss 20 times lifts it to 74% when the model writes the boards, and 80% when the program does.
@@ -341,6 +344,7 @@ scripts/qa_data.py           SQuAD / MRQA test sets in the QA format
 scripts/xsum_data.py         XSum one-sentence summaries in the QA format
 scripts/reader_data.py       broader reading-QA training data (SQuAD 2.0, Natural Questions, HotpotQA) and its test sets
 scripts/demo_site.py         assemble the in-browser demo (demo/index.html, wllama, the GGUF files) into runs/demo/
+scripts/tiles_site.py        assemble the in-browser 2048 demo (demo/2048.html, wllama, the GGUF files) into runs/2048/
 scripts/reason_data.py       the reasoning problems' training, dev and test sets (stage 6)
 scripts/tiles_play.py        play the baselines and the teacher, and save the teacher's decisions (stage 7)
 scripts/tiles_data.py        the teacher's decisions as training and dev sets (plain, weighted, with lookahead or worked answers)
