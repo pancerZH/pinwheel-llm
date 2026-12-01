@@ -455,6 +455,14 @@
   .board-overlay.show { opacity: 1; pointer-events: auto; }
   .board-overlay h2 { margin: 0; font-size: 26px; font-weight: 800; letter-spacing: -0.02em; }
   .board-overlay p { margin: 0; color: var(--ink-2); font-size: 14px; font-variant-numeric: tabular-nums; }
+  .overlay-actions {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+    margin-top: 4px;
+    flex-wrap: wrap;
+  }
 
   /* Primary Controls Bar */
   .controls-bar {
@@ -1019,7 +1027,10 @@
         <div class="board-overlay" id="game-over">
           <h2 data-i18n="game_over">本局结束</h2>
           <p id="game-over-summary"></p>
-          <button class="btn btn-primary" id="btn-retry" data-i18n="play_again">再来一局</button>
+          <div class="overlay-actions">
+            <button class="btn" id="btn-dismiss" data-i18n="dismiss_overlay">确定</button>
+            <button class="btn btn-primary" id="btn-retry" data-i18n="play_again">再来一局</button>
+          </div>
         </div>
       </div>
 
@@ -1212,7 +1223,7 @@ const I18N = {
     nav_flow: '数据流', nav_tree: '实验树', nav_qa: '阅读问答',
     light: '浅色', dark: '深色',
     score: '得分', max_tile: '最高格', moves: '步数', best: '最佳',
-    game_over: '本局结束', play_again: '再来一局',
+    game_over: '本局结束', dismiss_overlay: '确定', play_again: '再来一局',
     auto_play: '自动玩', pause: '暂停', step_once: '走一步', new_game: '新局',
     shortcuts: '<span class="kbd">Space</span> 自动/暂停 · <span class="kbd">N</span> 单步 · 方向键手操',
     show_letters: '显示字母编码',
@@ -1248,7 +1259,7 @@ const I18N = {
     nav_flow: 'Data Flow', nav_tree: 'Tree', nav_qa: 'Reader QA',
     light: 'Light', dark: 'Dark',
     score: 'Score', max_tile: 'Max Tile', moves: 'Moves', best: 'Best',
-    game_over: 'Game Over', play_again: 'Play Again',
+    game_over: 'Game Over', dismiss_overlay: 'OK', play_again: 'Play Again',
     auto_play: 'Auto Play', pause: 'Pause', step_once: 'Step', new_game: 'New',
     shortcuts: '<span class="kbd">Space</span> Auto/Pause · <span class="kbd">N</span> Step · Arrows to play',
     show_letters: 'Show letter tokens',
@@ -1862,6 +1873,7 @@ async function startAuto() {
 $('btn-auto').onclick = () => startAuto();
 $('btn-step').onclick = () => runSingleStep();
 $('btn-new').onclick = () => resetGame();
+$('btn-dismiss').onclick = () => $('game-over').classList.remove('show');
 $('btn-retry').onclick = () => resetGame();
 
 // Model radio card selection
@@ -1878,6 +1890,10 @@ document.querySelectorAll('input[name="model"]').forEach((radio) => {
 // Keyboard shortcuts
 window.addEventListener('keydown', (e) => {
   if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA') return;
+  if (e.key === 'Escape' && $('game-over').classList.contains('show')) {
+    $('game-over').classList.remove('show');
+    return;
+  }
   if (e.code === 'Space') {
     e.preventDefault();
     startAuto();
