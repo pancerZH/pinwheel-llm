@@ -55,8 +55,9 @@ class SFTConfig:
     decision_only: bool = False  # loss on that token and <|end|> only, not on a worked answer before them
     adapter: str = ""  # lora:<r> or side:<width>: freeze the model and train only that (pinwheel.adapters, stage 7l)
     replay_data: str = ""  # pretraining text to keep training on (a tokenized data dir), against forgetting
-    replay_seqs: int = 0  # windows of it per step, each adding its mean next-token loss to the step's loss
-    replay_len: int = 1024
+    replay_seqs: int = 0  # windows of it per step: their mean next-token loss, times replay_weight, joins the step's
+    replay_len: int = 1024  # loss (itself the mean over the answer tokens), so token counts do not set the balance
+    replay_weight: float = 1.0
 
 
 def parse_args():
@@ -262,7 +263,7 @@ def main():
             x, y = replay.random_batch(cfg.replay_seqs, cfg.replay_len, device)
             with autocast:
                 replay_loss = model(x, y)
-            replay_loss.backward()
+            (cfg.replay_weight * replay_loss).backward()
             n_tokens += x.numel()
         grad_norm = torch.nn.utils.clip_grad_norm_(params, cfg.grad_clip)
         for opt in optimizers:
