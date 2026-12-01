@@ -1,0 +1,29 @@
+import torch
+
+from pinwheel.model import GPT, GPTConfig
+from pinwheel.sft import init_weights
+
+TINY = GPTConfig(vocab_size=512, n_layer=2, n_head=4, n_kv_head=2, d_model=64, d_ff=128, max_seq_len=64)
+
+
+def pretrained():
+    torch.manual_seed(1)
+    state = GPT(TINY).state_dict()
+    return {k: torch.randn_like(w) for k, w in state.items()}  # nonzero everywhere, unlike a fresh init
+
+
+def test_init_weights_shuffle_permute_and_keep():
+    state = pretrained()
+    torch.manual_seed(0)
+    shuffled, permuted, kept = GPT(TINY), GPT(TINY), GPT(TINY)
+    fresh = {k: w.clone() for k, w in kept.state_dict().items()}
+    init_weights(shuffled, state, "shuffle", seed=0)
+    init_weights(permuted, state, "permute", seed=0)
+    init_weights(kept, state, "keep:attn,emb", seed=0)
+    for k, w in state.items():
+        s, p, c = shuffled.state_dict()[k], permuted.state_dict()[k], kept.state_dict()[k]
+        assert torch.equal(s.flatten().sort().values, w.flatten().sort().values) and not torch.equal(s, w)
+        if w.dim() == 2:
+            assert torch.allclose(torch.linalg.svdvals(p), torch.linalg.svdvals(w), atol=1e-4)
+        attn_or_emb = ".attn." in k or ".attn_norm." in k or k in ("tok_emb.weight", "norm.weight")
+        assert torch.equal(c, w if attn_or_emb else fresh[k]), k

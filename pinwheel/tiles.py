@@ -12,7 +12,8 @@ corner (the first legal move of down, left, right, up) and expectimax (search ov
 the heuristic of nneonneo's 2048-ai; info holds every legal move's value, for a student to learn from).
 
 board_text is the board as the model reads it: one token per cell, the exponent as a letter (" a" empty, " b" a 2,
-" l" a 2048), rows on lines of their own; with numbers=True the tile values instead ("2048 16 4 2").
+" l" a 2048), rows on lines of their own; with numbers=True the tile values instead ("2048 16 4 2"). Another alphabet
+(16 letters, the i-th for exponent i) breaks the match between alphabetical order and tile size.
 """
 
 import random
@@ -21,6 +22,8 @@ from collections import Counter
 
 MOVES = ("up", "down", "left", "right")
 QUESTION = "Which way?"
+ALPHABET = "abcdefghijklmnop"
+SHUFFLED = "".join(random.Random(0).sample(ALPHABET, 16))
 ROW = 0xFFFF
 REACHED = (256, 512, 1024, 2048, 4096, 8192, 16384)
 
@@ -126,10 +129,10 @@ def to_rows(b):
     return [[2**e if e else 0 for e in _line(b >> (16 * r))] for r in range(4)]
 
 
-def board_text(b, numbers=False):
+def board_text(b, numbers=False, alphabet=ALPHABET):
     if numbers:
         return "\n".join(" ".join(map(str, row)) for row in to_rows(b))
-    return "\n".join("".join(" " + chr(97 + e) for e in _line(b >> (16 * r))) for r in range(4))
+    return "\n".join("".join(" " + alphabet[e] for e in _line(b >> (16 * r))) for r in range(4))
 
 
 def evaluate(b):

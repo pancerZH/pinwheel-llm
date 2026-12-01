@@ -10,6 +10,8 @@ Sets, in the QA directory:
   tiles-train-gap    as many draws, each weighted by what a wrong move costs: the gap between the teacher's best two
                      moves, in empty cells, clipped to 0.1-10 (near ties count little)
   tiles-dev, tiles-dev-num  4000 decisions of the held-out games, with the board and every move's value
+  tiles-train-shuffled, tiles-dev-shuffled  the plain sets in tiles.SHUFFLED letters (alphabetical order no longer
+                     follows tile size)
 
 --add takes more decision files into training, such as the teacher's verdicts on boards a student reached
 (scripts/tiles_label.py, DAgger); --sets and --suffix write only some sets, under other names.
@@ -39,11 +41,12 @@ def load(*patterns):
     return {k: np.concatenate([p[k] for p in parts]) for k in KEYS}
 
 
-def items(d, rows, numbers=False, values=False):
+def items(d, rows, numbers=False, values=False, alphabet=tiles.ALPHABET):
     for i in rows:
         b = int(d["board"][i])
         it = {"id": f"g{d['game'][i]}-{d['step'][i]}", "subset": f"empty-{min(len(tiles.empty_cells(b)), 5)}",
-              "context": tiles.board_text(b, numbers), "question": tiles.QUESTION, "answers": [tiles.MOVES[d["move"][i]]]}
+              "context": tiles.board_text(b, numbers, alphabet), "question": tiles.QUESTION,
+              "answers": [tiles.MOVES[d["move"][i]]]}
         if values:
             it |= {"board": str(b), "values": [None if np.isnan(v) else float(v) for v in d["value"][i]]}
         yield it
@@ -61,7 +64,8 @@ def write(name, its):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--add", nargs="*", default=[], help="more decision files (globs) for training")
-    ap.add_argument("--sets", nargs="*", default=["plain", "num", "empty", "gap", "dev"])
+    ap.add_argument("--sets", nargs="*", default=["plain", "num", "empty", "gap", "dev"],
+                    help="any of plain num empty gap dev shuffled")
     ap.add_argument("--suffix", default="")
     args = ap.parse_args()
     d = load("data/tiles/x3-*.npz", *args.add)
@@ -85,14 +89,17 @@ def main():
     sets = {"plain": lambda: write(f"tiles-train{x}", items(d, train)),
             "num": lambda: write(f"tiles-train-num{x}", items(d, train, numbers=True)),
             "empty": lambda: write(f"tiles-train-empty{x}", items(d, by_empty)),
-            "gap": lambda: write(f"tiles-train-gap{x}", items(d, by_gap))}
+            "gap": lambda: write(f"tiles-train-gap{x}", items(d, by_gap)),
+            "shuffled": lambda: write(f"tiles-train-shuffled{x}", items(d, train, alphabet=tiles.SHUFFLED))}
     for name in args.sets:
         if name in sets:
             sets[name]()
+    dev = rng.choice(np.flatnonzero(held_out & choice), 4000, replace=False)
     if "dev" in args.sets:
-        dev = rng.choice(np.flatnonzero(held_out & choice), 4000, replace=False)
         write(f"tiles-dev{x}", items(d, dev, values=True))
         write(f"tiles-dev-num{x}", items(d, dev, numbers=True, values=True))
+    if "shuffled" in args.sets:
+        write(f"tiles-dev-shuffled{x}", items(d, dev, values=True, alphabet=tiles.SHUFFLED))
 
 
 if __name__ == "__main__":

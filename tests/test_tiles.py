@@ -87,3 +87,10 @@ def test_board_text_is_one_letter_per_cell_or_the_tile_values():
     b = from_rows([[2, 0, 0, 4], [0, 8, 2, 0], [2048, 16, 4, 2], [0, 0, 0, 2]])
     assert board_text(b) == " b a a c\n a d b a\n l e c b\n a a a b"
     assert board_text(b, numbers=True) == "2 0 0 4\n0 8 2 0\n2048 16 4 2\n0 0 0 2"
+
+
+def test_board_text_in_another_alphabet():
+    from pinwheel.tiles import ALPHABET, SHUFFLED
+    b = from_rows([[2, 0, 0, 4], [0] * 4, [0] * 4, [0] * 4])
+    assert sorted(SHUFFLED) == sorted(ALPHABET) and SHUFFLED != ALPHABET
+    assert board_text(b, alphabet=SHUFFLED).split("\n")[0] == "".join(" " + SHUFFLED[e] for e in (1, 0, 0, 2))

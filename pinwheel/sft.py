@@ -30,7 +30,8 @@ from pinwheel.train import git_sha, make_optimizers
 @dataclass
 class SFTConfig:
     base: str = ""  # pretrained checkpoint
-    init: str = "base"  # base: its weights; random: only its architecture and tokenizer (training from scratch)
+    init: str = "base"  # base: its weights; random: only its architecture and tokenizer (training from scratch);
+    # shuffle, permute, keep:<parts>: what part of pretraining helps (init_weights)
     run: str = ""
     note: str = ""
     seed: int = 0  # batch order
@@ -108,6 +109,41 @@ def answer_loss(model, examples, rows, micro_batch, pad, device):
     return total, n
 
 
+KEEP = {"attn": lambda k: ".attn." in k or ".attn_norm." in k, "mlp": lambda k: ".mlp." in k or ".mlp_norm." in k,
+        "emb": lambda k: k in ("tok_emb.weight", "norm.weight")}
+
+
+def init_weights(model, state, how, seed):
+    """The model's starting weights from a pretrained state dict (stage 7p):
+    base     the pretrained weights;
+    random   none of them (the model's own random init);
+    shuffle  each tensor's entries in a random order: only their distribution is kept;
+    permute  each matrix's rows and columns in random orders (vectors shuffled): each matrix keeps its singular
+             values, but no layer lines up with the next any more;
+    keep:<parts>  random init, then the pretrained weights of some parts, comma-separated: attn (the attention
+             layers and their norms), mlp (the MLPs and their norms), emb (the embedding and the final norm)."""
+    g = torch.Generator().manual_seed(seed)
+    perm = lambda n: torch.randperm(n, generator=g).to(next(iter(state.values())).device)
+    if how == "base":
+        model.load_state_dict(state)
+    elif how in ("shuffle", "permute"):
+        new = {}
+        for k, w in state.items():
+            if how == "shuffle" or w.dim() == 1:
+                new[k] = w.flatten()[perm(w.numel())].view_as(w)
+            else:
+                new[k] = w[perm(w.shape[0])][:, perm(w.shape[1])]
+        model.load_state_dict(new)
+    elif how.startswith("keep:"):
+        parts = how.removeprefix("keep:").split(",")
+        assert all(p in KEEP for p in parts), how
+        own = model.state_dict()
+        own.update({k: w for k, w in state.items() if any(KEEP[p](k) for p in parts)})
+        model.load_state_dict(own)
+    else:
+        assert how == "random", how
+
+
 def lr_frac(step, cfg, max_steps):
     if step < cfg.warmup_steps:
         return (step + 1) / cfg.warmup_steps
@@ -124,9 +160,7 @@ def main():
     base = torch.load(cfg.base, map_location=device, weights_only=True)
     mcfg = GPTConfig(**base["model_config"])
     model = GPT(mcfg).to(device)
-    assert cfg.init in ("base", "random"), cfg.init
-    if cfg.init == "base":
-        model.load_state_dict(base["model"])
+    init_weights(model, base["model"], cfg.init, cfg.seed)
     tok = load_tokenizer(Path(base["train_config"]["data_dir"]).parent / "tokenizer.json")
     pad = tok.token_to_id("<|pad|>")
     train = encode(tok, load_set(cfg.train_set))
