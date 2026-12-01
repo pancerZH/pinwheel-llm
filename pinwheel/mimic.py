@@ -6,10 +6,11 @@ pattern (uniform over the earlier copies; all on the previous token); rows with 
 
 --params qk trains only what feeds the queries and keys (embedding, attention norms, wq, wk, q/k norms): every
 other weight keeps its initialization, so the zero-initialized outputs of attention and MLP stay zero. --layers
-mimics in the lowest layers only; --until stops once the association heads put that much attention on their target.
+mimics in the lowest layers only; --until A,P stops once the association heads put A of their attention on their
+target and the previous-token heads P.
 
     uv run python -m pinwheel.mimic --base ckpt/4b-anneal-m2-10b.pt --out ckpt/7m-mimic-init.pt --params all
-    uv run python -m pinwheel.mimic --base ckpt/4b-anneal-m2-10b.pt --out ckpt/7m-gentle-init.pt --layers 5 --until 0.6
+    uv run python -m pinwheel.mimic --base ckpt/4b-anneal-m2-10b.pt --out ckpt/7m-gentle-init.pt --layers 5 --until 0.6,0.9
 """
 
 import argparse
@@ -94,7 +95,7 @@ def main():
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--params", default="qk", choices=("qk", "all"))
     ap.add_argument("--layers", type=int, default=None, help="mimic in this many of the lowest layers (default all)")
-    ap.add_argument("--until", type=float, default=0.0, help="stop once the association mass reaches this")
+    ap.add_argument("--until", default="", help="A,P: stop once the association mass reaches A and the previous-token mass P")
     args = ap.parse_args()
     torch.manual_seed(args.seed)
     base = torch.load(args.base, map_location="cpu", weights_only=True)
@@ -112,7 +113,8 @@ def main():
         x[:, 0] = bos
         with torch.autocast("cuda", dtype=torch.bfloat16):
             loss, mass = mimic_loss(model, x, args.layers)
-        done = step == args.steps or (args.until and mass[0].item() >= args.until)
+        until = [float(v) for v in args.until.split(",")] if args.until else None
+        done = step == args.steps or (until and mass[0].item() >= until[0] and mass[1].item() >= until[1])
         if step % 100 == 0 or done:
             print(f"step {step}  loss {loss.item():.4f}  association {mass[0].item():.3f}  previous token "
                   f"{mass[1].item():.3f}  ({time.time() - start:.0f} s)", flush=True)
