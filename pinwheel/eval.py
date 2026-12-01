@@ -39,7 +39,7 @@ def main():
     import argparse
 
     from pinwheel.data import TokenData
-    from pinwheel.model import GPT, GPTConfig
+    from pinwheel.sample import load_checkpoint
     from pinwheel.tokenizer import load_tokenizer, token_byte_lengths
 
     ap = argparse.ArgumentParser()
@@ -52,9 +52,7 @@ def main():
     data = TokenData(args.data_dir)
     token_bytes = token_byte_lengths(load_tokenizer(data.tokenizer_path)).to("cuda")
     for path in args.ckpts:
-        ckpt = torch.load(path, map_location="cuda", weights_only=True)
-        model = GPT(GPTConfig(**ckpt["model_config"])).cuda().eval()
-        model.load_state_dict(ckpt["model"])
+        model, _ = load_checkpoint(path)
         if args.quant:
             from pinwheel.quant import quantize
 

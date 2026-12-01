@@ -8,6 +8,9 @@ rest, as in pretraining), warms up, then decays linearly to 0 over `epochs` pass
 similar length share a batch, padded with <|pad|>; the same seed gives every base the same batches. At the end it
 answers the held-out dev set greedily, saves ckpt/<run>.pt (it loads like any checkpoint) and appends a row to
 runs/sft.tsv. The test sets are for pinwheel.qa, after the recipe is fixed on dev.
+
+With --adapter the model is frozen and only a LoRA or a side network is trained (pinwheel.adapters); a LoRA is merged
+into the saved weights. With --replay_seqs, every step also trains on that many windows of pretraining text.
 """
 
 import argparse
@@ -50,6 +53,10 @@ class SFTConfig:
     max_new_tokens: int = 32  # greedy answer budget of the final dev score (64 for summaries)
     final_weight: float = 1.0  # loss weight of the answer's last token before <|end|> (stage 7d: the move)
     decision_only: bool = False  # loss on that token and <|end|> only, not on a worked answer before them
+    adapter: str = ""  # lora:<r> or side:<width>: freeze the model and train only that (pinwheel.adapters, stage 7l)
+    replay_data: str = ""  # pretraining text to keep training on (a tokenized data dir), against forgetting
+    replay_seqs: int = 0  # windows of it per step, each adding its mean next-token loss to the step's loss
+    replay_len: int = 1024
 
 
 def parse_args():
@@ -186,6 +193,16 @@ def main():
     mcfg = GPTConfig(**base["model_config"])
     model = GPT(mcfg).to(device)
     init_weights(model, base["model"], cfg.init, cfg.seed)
+    if cfg.adapter:
+        from pinwheel.adapters import attach
+
+        attach(model, cfg.adapter)
+    replay = None
+    if cfg.replay_seqs:
+        from pinwheel.data import TokenData
+
+        replay = TokenData(cfg.replay_data)
+        np.random.seed(cfg.seed)  # its windows
     tok = load_tokenizer(Path(base["train_config"]["data_dir"]).parent / "tokenizer.json")
     pad = tok.token_to_id("<|pad|>")
     train = encode(tok, load_set(cfg.train_set))
@@ -195,7 +212,7 @@ def main():
     plan = []
     while len(plan) < max_steps:
         plan += epoch_batches(train, cfg.batch_size, rng)
-    params = list(model.parameters())
+    params = [p for p in model.parameters() if p.requires_grad]
     optimizers = make_optimizers(model, cfg)
 
     run = cfg.run or time.strftime("sft-%Y%m%d-%H%M%S")
@@ -205,7 +222,8 @@ def main():
         {"sft": asdict(cfg), "model": asdict(mcfg), "base_train": base["train_config"], "git": git_sha()}, indent=2))
     log = open(out / "log.jsonl", "a")
     autocast = torch.autocast("cuda", dtype=torch.bfloat16)
-    print(f"run {run}: {len(train)} examples, {max_steps} steps of {cfg.batch_size} ({cfg.epochs} epochs)")
+    print(f"run {run}: {len(train)} examples, {max_steps} steps of {cfg.batch_size} ({cfg.epochs} epochs), "
+          f"{sum(p.numel() for p in params):,} trainable parameters")
 
     def record(**r):
         log.write(json.dumps(r) + "\n")
@@ -239,12 +257,20 @@ def main():
             (loss / n_answer).backward()  # the mean over the whole batch's answer tokens
             loss_sum += loss.detach()
             n_tokens += x.numel()
+        replay_loss = None
+        if replay:
+            x, y = replay.random_batch(cfg.replay_seqs, cfg.replay_len, device)
+            with autocast:
+                replay_loss = model(x, y)
+            replay_loss.backward()
+            n_tokens += x.numel()
         grad_norm = torch.nn.utils.clip_grad_norm_(params, cfg.grad_clip)
         for opt in optimizers:
             opt.step()
             opt.zero_grad(set_to_none=True)
         if step % 10 == 0:
-            record(step=step, loss=loss_sum.item() / n_answer, lr_frac=frac, grad_norm=grad_norm.item(),
+            extra = {} if replay_loss is None else {"replay_loss": replay_loss.item()}
+            record(step=step, loss=loss_sum.item() / n_answer, **extra, lr_frac=frac, grad_norm=grad_norm.item(),
                    tok_per_s=round(n_tokens / (time.time() - t0)))
         if (step + 1) % cfg.eval_every == 0 or step + 1 == max_steps:
             last_dev_loss = dev_loss()
@@ -258,8 +284,15 @@ def main():
     with open(out / f"{cfg.dev_set}.jsonl", "w") as f:
         f.writelines(json.dumps(r) + "\n" for r in rows)
     Path("ckpt").mkdir(exist_ok=True)
+    extra = {}
+    if cfg.adapter.startswith("lora:"):
+        from pinwheel.adapters import merge_lora
+
+        merge_lora(model)
+    elif cfg.adapter:
+        extra["side"] = model.side.width
     torch.save({"model": model.state_dict(), "model_config": asdict(mcfg), "train_config": base["train_config"],
-                "sft_config": asdict(cfg), "step": max_steps}, Path("ckpt") / f"{run}.pt")
+                "sft_config": asdict(cfg), "step": max_steps, **extra}, Path("ckpt") / f"{run}.pt")
     table = Path("runs/sft.tsv")
     if not table.exists():
         table.write_text("run\tdate\tgit\tbase\tepochs\tlr\tmuon_lr\tsteps\thours\tdev_loss\tdev_em\tdev_f1\tnote\n")

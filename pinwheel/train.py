@@ -123,7 +123,7 @@ def lr_at(step, cfg, max_steps):
 
 
 def make_optimizers(model, cfg):
-    """AdamW for everything, or with optimizer="muon", Muon for the 2-D weights inside the blocks.
+    """AdamW for everything trainable, or with optimizer="muon", Muon for the 2-D weights inside the blocks.
 
     AdamW decays only matrices (the embedding, and the blocks' weights when they are on AdamW);
     norm gains are left alone. Every optimizer group remembers its peak lr as base_lr.
@@ -131,8 +131,8 @@ def make_optimizers(model, cfg):
     if cfg.optimizer not in ("adamw", "muon"):
         raise ValueError(f"unknown optimizer: {cfg.optimizer}")
     muon = [p for n, p in model.named_parameters()
-            if cfg.optimizer == "muon" and n.startswith(("blocks.", "mtp.")) and p.dim() == 2]
-    rest = [p for p in model.parameters() if all(p is not q for q in muon)]
+            if cfg.optimizer == "muon" and n.startswith(("blocks.", "mtp.")) and p.dim() == 2 and p.requires_grad]
+    rest = [p for p in model.parameters() if p.requires_grad and all(p is not q for q in muon)]
     optimizers = [torch.optim.AdamW(
         [{"params": [p for p in rest if p.dim() >= 2], "weight_decay": cfg.weight_decay},
          {"params": [p for p in rest if p.dim() < 2], "weight_decay": 0.0}],

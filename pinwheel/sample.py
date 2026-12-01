@@ -36,6 +36,11 @@ def load_checkpoint(path, device="cuda", quant=None):
     """Model and tokenizer of a checkpoint; quant names a pinwheel.quant scheme to round the weights to."""
     ckpt = torch.load(path, map_location=device)
     model = GPT(GPTConfig(**ckpt["model_config"])).to(device)
+    if "side" in ckpt:  # a frozen base with a side network (pinwheel.adapters)
+        from pinwheel.adapters import attach
+
+        attach(model, f"side:{ckpt['side']}")
+        model.requires_grad_(True)
     model.load_state_dict(ckpt["model"])
     model.eval()
     if quant:

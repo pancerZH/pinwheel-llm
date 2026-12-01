@@ -206,6 +206,7 @@ class GPT(nn.Module):
         self.blocks = nn.ModuleList(Block(cfg) for _ in range(cfg.n_layer))
         self.norm = make_norm(cfg)
         self.head = None  # pinwheel.quant puts a quantized copy of the tied output head here
+        self.side = None  # pinwheel.adapters: a side network reading every block's output (stage 7l)
         self.loop_emb = nn.Parameter(torch.zeros(cfg.n_loop, cfg.d_model)) if cfg.n_loop > 1 else None
         with torch.random.fork_rng(devices=[]):  # their default init would move the trunk's draws
             self.mtp = nn.ModuleList(MTP(cfg) for _ in range(cfg.mtp))
@@ -267,10 +268,14 @@ class GPT(nn.Module):
             cos = sin = None
             x = x + self.pos_emb(torch.arange(pos, pos + T, device=idx.device) if positions is None else positions)
         order = self.order if n_loop is None else self.loop_order(n_loop)
+        states = []
         for i, (b, loop) in enumerate(order):
             if loop is not None:
                 x = x + self.loop_emb[loop]
             x = self.blocks[b](x, cos, sin, caches[i] if caches else None)
+            states.append(x)
+        if self.side is not None:
+            x = x + self.side(states)
         return x, cos, sin
 
     def hidden(self, idx):
