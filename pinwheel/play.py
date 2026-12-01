@@ -30,11 +30,15 @@ from pinwheel.sample import load_checkpoint
 EMPTY_CELL = 540
 
 
-@torch.inference_mode()
 def move_scores(model, tok, boards, text=tiles.board_text):
     """(len(boards), 4) logits of the move tokens, in the order of tiles.MOVES, after each board's prompt; text writes
     a board as the model was trained to read it."""
-    prompts = [prompt_ids(tok, text(b), tiles.QUESTION) for b in boards]
+    return prompt_scores(model, tok, [prompt_ids(tok, text(b), tiles.QUESTION) for b in boards])
+
+
+@torch.inference_mode()
+def prompt_scores(model, tok, prompts):
+    """(len(prompts), 4) logits of the move tokens right after each prompt (lists of token ids)."""
     lens = torch.tensor([len(p) for p in prompts])
     x = torch.full((len(prompts), int(lens.max())), tok.token_to_id("<|pad|>"))
     for i, p in enumerate(prompts):
@@ -54,6 +58,16 @@ def pick(scores, legal):
 def by_scores(model, tok, text=tiles.board_text):
     """A chooser: (boards, their legal moves) -> moves, the legal move token rated highest."""
     return lambda boards, legals: [pick(s, l) for s, l in zip(move_scores(model, tok, boards, text), legals)]
+
+
+def by_forced_thinking(model, tok):
+    """A chooser for a model trained on worked answers: the program writes the worked part (what each move would
+    leave) into the model's turn, up to "Answer:", and the model only picks the move."""
+    def choose(boards, legals):
+        prompts = [prompt_ids(tok, tiles.board_text(b), tiles.QUESTION) + tok.encode(" " + tiles.afters_text(b) + "\nAnswer:").ids
+                   for b in boards]
+        return [pick(s, l) for s, l in zip(prompt_scores(model, tok, prompts), legals)]
+    return choose
 
 
 class Thinker:
@@ -141,6 +155,7 @@ def main():
     ap.add_argument("--shuffled", action="store_true", help="the board in tiles.SHUFFLED letters (a model trained that way)")
     ap.add_argument("--lookahead", action="store_true", help="the board and what each move makes of it (tiles.lookahead_text)")
     ap.add_argument("--think", action="store_true", help="the model writes a worked answer first (tiles.think_text)")
+    ap.add_argument("--forced", action="store_true", help="with --think, the program writes the worked part instead")
     ap.add_argument("--dev", default="", help="a set of teacher decisions to score the choices on")
     ap.add_argument("--record", default="", help="save every decision of the games here (.npz), for DAgger")
     ap.add_argument("--out", default="", help="report path; default runs/tiles/<checkpoint name>.json")
@@ -151,7 +166,10 @@ def main():
         text = tiles.lookahead_text
     else:
         text = partial(tiles.board_text, numbers=args.numbers, alphabet=tiles.SHUFFLED if args.shuffled else tiles.ALPHABET)
-    choose = Thinker(model, tok) if args.think else by_scores(model, tok, text)
+    if args.think and args.forced:
+        choose = by_forced_thinking(model, tok)
+    else:
+        choose = Thinker(model, tok) if args.think else by_scores(model, tok, text)
     report = {}
     if args.dev:
         r = report["dev"] = judge(choose, load_set(args.dev))
@@ -159,14 +177,14 @@ def main():
               f"costly (> 5) {100 * r['costly']:.1f}%; by empty cells "
               + "  ".join(f"{s[6:]}: {100 * v['agree']:.0f}% / {v['regret']:.2f}" for s, v in r["by_subset"].items()),
               flush=True)
-    if args.think and args.dev:
+    if args.think and not args.forced and args.dev:
         report["dev_think"], choose.moves, choose.fallbacks, choose.pads_right = choose.stats(), 0, 0, 0
         print(f"{name}: on dev, boards written right {100 * report['dev_think']['boards_right']:.1f}%, "
               f"fell back {100 * report['dev_think']['fallback']:.2f}%", flush=True)
     games = play_games(choose, range(args.first_seed, args.first_seed + args.games), bool(args.record))
     report["play"] = tiles.summary(games)
     print(tiles.summary_line(name, report["play"]), flush=True)
-    if args.think:
+    if args.think and not args.forced:
         report["play_think"] = choose.stats()
         print(f"{name}: in play, boards written right {100 * report['play_think']['boards_right']:.1f}%, "
               f"fell back {100 * report['play_think']['fallback']:.2f}%", flush=True)

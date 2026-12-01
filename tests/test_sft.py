@@ -39,3 +39,12 @@ def test_init_weights_ablate_heads():
     assert sd["blocks.1.attn.wo.weight"][:, rows].abs().sum() == 0
     assert torch.equal(sd["blocks.1.attn.wq.weight"][:rows.start], state["blocks.1.attn.wq.weight"][:rows.start])
     assert torch.equal(sd["blocks.0.attn.wq.weight"], state["blocks.0.attn.wq.weight"])
+
+
+def test_collate_weights_and_decision_only():
+    from pinwheel.sft import collate
+    examples = [([1, 2, 3, 10, 11, 12, 99], 3)]  # prompt 1 2 3; answer 10 11 12 (12 = the move), then <|end|> 99
+    x, y, w = collate(examples, [0], pad=0, device="cpu", final_weight=5.0)
+    assert y[0].tolist() == [-100, -100, 10, 11, 12, 99] and w[0].tolist() == [0, 0, 1, 1, 5, 1]
+    x, y, w = collate(examples, [0], pad=0, device="cpu", decision_only=True)
+    assert y[0].tolist() == [-100, -100, -100, -100, 12, 99] and w[0].tolist() == [0, 0, 0, 0, 1, 1]
