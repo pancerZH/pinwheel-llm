@@ -1,6 +1,8 @@
 """The model as a player of the tile game (stage 7): it reads the board (pinwheel.tiles.board_text) and its next
 token is the move. Each turn one batch holds the board of every game still going, and each game moves in the legal
-direction whose token the model rates highest.
+direction whose token the model rates highest. With --think the model instead writes a worked answer (what each move
+would leave, then "Answer: <move>", tiles.think_text) greedily; a missing or illegal answer falls back to the first
+legal move, and both that and whether the boards it wrote are right are counted.
 
 It also scores the model's choices on the teacher's held-out decisions (scripts/tiles_data.py): how often it picks
 the teacher's move, and its regret, what its move gives up against the best one by the teacher's values, in empty
@@ -22,7 +24,7 @@ import numpy as np
 import torch
 
 from pinwheel import tiles
-from pinwheel.qa import load_set, prompt_ids
+from pinwheel.qa import answer_text, answer_tokens, load_set, prompt_ids
 from pinwheel.sample import load_checkpoint
 
 EMPTY_CELL = 540
@@ -49,7 +51,40 @@ def pick(scores, legal):
     return tiles.MOVES[int(scores.masked_fill(~mask, float("-inf")).argmax())]
 
 
-def play_games(model, tok, seeds, text=tiles.board_text, record=False, batch=512):
+def by_scores(model, tok, text=tiles.board_text):
+    """A chooser: (boards, their legal moves) -> moves, the legal move token rated highest."""
+    return lambda boards, legals: [pick(s, l) for s, l in zip(move_scores(model, tok, boards, text), legals)]
+
+
+class Thinker:
+    """A chooser that has the model write a worked answer first (tiles.think_text), and counts how it goes."""
+
+    def __init__(self, model, tok, max_new_tokens=128):
+        self.model, self.tok, self.max_new_tokens = model, tok, max_new_tokens
+        self.moves = self.fallbacks = self.pads_right = 0
+
+    def __call__(self, boards, legals):
+        prompts = [prompt_ids(self.tok, tiles.board_text(b), tiles.QUESTION) for b in boards]
+        with torch.inference_mode():
+            texts = [answer_text(self.tok, ids) for ids in answer_tokens(self.model, self.tok, prompts, 256, self.max_new_tokens)]
+        out = []
+        for b, legal, t in zip(boards, legals, texts):
+            pad, _, answer = t.partition("\nAnswer: ")
+            m = answer.strip()
+            self.moves += 1
+            self.pads_right += pad.strip() == tiles.afters_text(b).strip()
+            if m not in legal:
+                self.fallbacks += 1
+                m = next(x for x in tiles.MOVES if x in legal)
+            out.append(m)
+        return out
+
+    def stats(self):
+        return {"moves": self.moves, "fallback": self.fallbacks / max(1, self.moves),
+                "boards_right": self.pads_right / max(1, self.moves)}
+
+
+def play_games(choose, seeds, record=False, batch=512):
     """One game per seed, all at once; with record, every (board, legal moves, move) on the way."""
     games = []
     for seed in seeds:
@@ -66,8 +101,7 @@ def play_games(model, tok, seeds, text=tiles.board_text, record=False, batch=512
                 live.append((g, legal))
         for k in range(0, len(live), batch):
             chunk = live[k : k + batch]
-            for (g, legal), s in zip(chunk, move_scores(model, tok, [g["board"] for g, _ in chunk], text)):
-                m = pick(s, legal)
+            for (g, legal), m in zip(chunk, choose([g["board"] for g, _ in chunk], [legal for _, legal in chunk])):
                 if record:
                     g["states"].append((g["board"], legal, m))
                 b, score = tiles.move(g["board"], m)
@@ -77,16 +111,15 @@ def play_games(model, tok, seeds, text=tiles.board_text, record=False, batch=512
              "states": g["states"], "seconds": seconds * g["moves"] / total} for g in games]
 
 
-def judge(model, tok, items, text=tiles.board_text, batch=1024):
+def judge(choose, items, batch=1024):
     """Agreement with the teacher and regret on its decisions, overall and by subset (empty cells)."""
     rows = []
     for k in range(0, len(items), batch):
         chunk = items[k : k + batch]
-        for it, s in zip(chunk, move_scores(model, tok, [int(it["board"]) for it in chunk], text)):
-            values = dict(zip(tiles.MOVES, it["values"]))
-            legal = [m for m, v in values.items() if v is not None]
-            m = pick(s, legal)
-            rows.append((it["subset"], m == it["answers"][0], (max(values[x] for x in legal) - values[m]) / EMPTY_CELL))
+        values = [dict(zip(tiles.MOVES, it["values"])) for it in chunk]
+        legals = [[m for m, v in vs.items() if v is not None] for vs in values]
+        for it, vs, legal, m in zip(chunk, values, legals, choose([int(it["board"]) for it in chunk], legals)):
+            rows.append((it["subset"], m == it["answers"][0], (max(vs[x] for x in legal) - vs[m]) / EMPTY_CELL))
     out = {"agree": statistics.mean(r[1] for r in rows), "regret": statistics.mean(r[2] for r in rows),
            "costly": statistics.mean(r[2] > 5 for r in rows), "by_subset": {}}
     groups = defaultdict(list)
@@ -107,6 +140,7 @@ def main():
     ap.add_argument("--numbers", action="store_true", help="the board as tile values (a model trained that way)")
     ap.add_argument("--shuffled", action="store_true", help="the board in tiles.SHUFFLED letters (a model trained that way)")
     ap.add_argument("--lookahead", action="store_true", help="the board and what each move makes of it (tiles.lookahead_text)")
+    ap.add_argument("--think", action="store_true", help="the model writes a worked answer first (tiles.think_text)")
     ap.add_argument("--dev", default="", help="a set of teacher decisions to score the choices on")
     ap.add_argument("--record", default="", help="save every decision of the games here (.npz), for DAgger")
     ap.add_argument("--out", default="", help="report path; default runs/tiles/<checkpoint name>.json")
@@ -117,16 +151,25 @@ def main():
         text = tiles.lookahead_text
     else:
         text = partial(tiles.board_text, numbers=args.numbers, alphabet=tiles.SHUFFLED if args.shuffled else tiles.ALPHABET)
+    choose = Thinker(model, tok) if args.think else by_scores(model, tok, text)
     report = {}
     if args.dev:
-        r = report["dev"] = judge(model, tok, load_set(args.dev), text)
+        r = report["dev"] = judge(choose, load_set(args.dev))
         print(f"{name}: agrees with the teacher {100 * r['agree']:.1f}%, regret {r['regret']:.2f} empty cells, "
               f"costly (> 5) {100 * r['costly']:.1f}%; by empty cells "
               + "  ".join(f"{s[6:]}: {100 * v['agree']:.0f}% / {v['regret']:.2f}" for s, v in r["by_subset"].items()),
               flush=True)
-    games = play_games(model, tok, range(args.first_seed, args.first_seed + args.games), text, bool(args.record))
+    if args.think and args.dev:
+        report["dev_think"], choose.moves, choose.fallbacks, choose.pads_right = choose.stats(), 0, 0, 0
+        print(f"{name}: on dev, boards written right {100 * report['dev_think']['boards_right']:.1f}%, "
+              f"fell back {100 * report['dev_think']['fallback']:.2f}%", flush=True)
+    games = play_games(choose, range(args.first_seed, args.first_seed + args.games), bool(args.record))
     report["play"] = tiles.summary(games)
     print(tiles.summary_line(name, report["play"]), flush=True)
+    if args.think:
+        report["play_think"] = choose.stats()
+        print(f"{name}: in play, boards written right {100 * report['play_think']['boards_right']:.1f}%, "
+              f"fell back {100 * report['play_think']['fallback']:.2f}%", flush=True)
     if args.record:
         states = [(g["seed"], n, s) for g in games for n, s in enumerate(g["states"])]
         Path(args.record).parent.mkdir(parents=True, exist_ok=True)

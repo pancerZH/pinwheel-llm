@@ -102,3 +102,10 @@ def test_lookahead_text_shows_each_move_or_a_dash():
     text = lookahead_text(b)
     assert text.startswith(board_text(b) + "\n\nup: -\ndown:\n")
     assert "left:\n" + board_text(from_rows([[4, 0, 0, 0], [0] * 4, [0] * 4, [0] * 4])) in text
+
+
+def test_think_text_writes_the_boards_then_the_answer():
+    from pinwheel.tiles import afters_text, lookahead_text, think_text
+    b = from_rows([[2, 2, 0, 0], [0] * 4, [0] * 4, [0] * 4])
+    assert lookahead_text(b) == board_text(b) + "\n\n" + afters_text(b)
+    assert think_text(b, "left") == afters_text(b) + "\nAnswer: left"

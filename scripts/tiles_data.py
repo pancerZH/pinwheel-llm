@@ -15,7 +15,8 @@ Sets, in the QA directory:
 
 --add takes more decision files into training, such as the teacher's verdicts on boards a student reached
 (scripts/tiles_label.py, DAgger); --sets and --suffix write only some sets, under other names; --lookahead writes
-each board with what every move makes of it (tiles.lookahead_text).
+each board with what every move makes of it (tiles.lookahead_text); --think keeps the board alone in the prompt and
+makes the answer a worked one that writes those boards out first (tiles.think_text).
 
     uv run python scripts/tiles_data.py
     uv run python scripts/tiles_data.py --add "data/tiles/dagger-r1-labeled.npz" --sets gap --suffix=-d1
@@ -43,13 +44,15 @@ def load(*patterns):
     return {k: np.concatenate([p[k] for p in parts]) for k in KEYS}
 
 
-def items(d, rows, numbers=False, values=False, alphabet=tiles.ALPHABET, lookahead=False):
+def items(d, rows, numbers=False, values=False, alphabet=tiles.ALPHABET, lookahead=False, think=False):
     for i in rows:
         b = int(d["board"][i])
         context = tiles.lookahead_text(b) if lookahead else tiles.board_text(b, numbers, alphabet)
         it = {"id": f"g{d['game'][i]}-{d['step'][i]}", "subset": f"empty-{min(len(tiles.empty_cells(b)), 5)}",
               "context": context, "question": tiles.QUESTION,
               "answers": [tiles.MOVES[d["move"][i]]]}
+        if think:
+            it["target"] = tiles.think_text(b, it["answers"][0])
         if values:
             it |= {"board": str(b), "values": [None if np.isnan(v) else float(v) for v in d["value"][i]]}
         yield it
@@ -72,6 +75,7 @@ def main():
                     help="any of plain num empty gap dev shuffled")
     ap.add_argument("--suffix", default="")
     ap.add_argument("--lookahead", action="store_true")
+    ap.add_argument("--think", action="store_true")
     args = ap.parse_args()
     d = load(args.data, *args.add)
     rng = np.random.default_rng(0)
@@ -91,8 +95,8 @@ def main():
     for name, rows in ((f"tiles-train{x}", train), (f"tiles-train-empty{x}", by_empty), (f"tiles-train-gap{x}", by_gap)):
         print(f"{name}: at most 2 empty cells {100 * (empty[rows] <= 2).mean():.1f}%, "
               f"gap under half an empty cell {100 * (gap[rows] < 0.5).mean():.1f}%")
-    la = args.lookahead
-    sets = {"plain": lambda: write(f"tiles-train{x}", items(d, train, lookahead=la)),
+    la, th = args.lookahead, args.think
+    sets = {"plain": lambda: write(f"tiles-train{x}", items(d, train, lookahead=la, think=th)),
             "num": lambda: write(f"tiles-train-num{x}", items(d, train, numbers=True)),
             "empty": lambda: write(f"tiles-train-empty{x}", items(d, by_empty)),
             "gap": lambda: write(f"tiles-train-gap{x}", items(d, by_gap, lookahead=la)),
@@ -102,7 +106,7 @@ def main():
             sets[name]()
     dev = rng.choice(np.flatnonzero(held_out & choice), 4000, replace=False)
     if "dev" in args.sets:
-        write(f"tiles-dev{x}", items(d, dev, values=True, lookahead=la))
+        write(f"tiles-dev{x}", items(d, dev, values=True, lookahead=la, think=th))
         write(f"tiles-dev-num{x}", items(d, dev, numbers=True, values=True))
     if "shuffled" in args.sets:
         write(f"tiles-dev-shuffled{x}", items(d, dev, values=True, alphabet=tiles.SHUFFLED))

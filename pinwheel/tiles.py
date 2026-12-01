@@ -136,14 +136,23 @@ def board_text(b, numbers=False, alphabet=ALPHABET):
     return "\n".join("".join(" " + alphabet[e] for e in _line(b >> (16 * r))) for r in range(4))
 
 
-def lookahead_text(b):
-    """The board, then what each move would leave (before the new tile), "-" for a move that changes nothing: what a
-    player that looks one move ahead sees (stage 7d)."""
-    lines = [board_text(b), ""]
+def afters_text(b):
+    """What each move would leave of the board (before the new tile), "-" for a move that changes nothing."""
+    lines = []
     for m in MOVES:
         after = move(b, m)[0]
         lines.append(f"{m}:\n{board_text(after)}" if after != b else f"{m}: -")
     return "\n".join(lines)
+
+
+def lookahead_text(b):
+    """The board, then what each move would leave: what a player that looks one move ahead sees (stage 7d)."""
+    return f"{board_text(b)}\n\n{afters_text(b)}"
+
+
+def think_text(b, m):
+    """A worked answer that looks one move ahead before choosing m (stage 7d-b)."""
+    return f"{afters_text(b)}\nAnswer: {m}"
 
 
 def evaluate(b):
