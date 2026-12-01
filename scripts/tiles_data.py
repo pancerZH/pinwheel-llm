@@ -76,12 +76,15 @@ def main():
     ap.add_argument("--suffix", default="")
     ap.add_argument("--lookahead", action="store_true")
     ap.add_argument("--think", action="store_true")
+    ap.add_argument("--limit", type=int, default=0, help="keep only this many training decisions (after shuffling)")
     args = ap.parse_args()
     d = load(args.data, *args.add)
     rng = np.random.default_rng(0)
     held_out = np.isin(d["game"], DEV_SEEDS)
     choice = d["legal"].sum(1) > 1
     train = rng.permutation(np.flatnonzero(~held_out & choice))
+    if args.limit:
+        train = train[: args.limit]
     empty = np.array([len(tiles.empty_cells(int(b))) for b in d["board"]])
     top2 = np.sort(np.nan_to_num(d["value"], nan=-np.inf), axis=1)[:, -2:]
     gap = (top2[:, 1] - top2[:, 0]) / EMPTY_CELL
