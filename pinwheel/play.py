@@ -183,6 +183,7 @@ def main():
               f"fell back {100 * report['dev_think']['fallback']:.2f}%", flush=True)
     games = play_games(choose, range(args.first_seed, args.first_seed + args.games), bool(args.record))
     report["play"] = tiles.summary(games)
+    report["games"] = [[g["seed"], g["score"], g["max_tile"], g["moves"]] for g in games]  # seed, score, max tile, moves
     print(tiles.summary_line(name, report["play"]), flush=True)
     if args.think and not args.forced:
         report["play_think"] = choose.stats()

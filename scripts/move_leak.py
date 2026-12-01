@@ -1,0 +1,77 @@
+"""Do the 2048 move words leak into a model's ordinary English? (stage 7l)
+
+    uv run python scripts/move_leak.py ckpt/4b-anneal-m2-10b.pt ckpt/<run>.pt [...] [--samples 256] [--show 3]
+
+Plain English uses "up", "down", "left" and "right" too, so each number is compared with the base model's:
+- on held-out text (fineweb-edu val, teacher-forced): the mean probability given to the four move tokens
+  (" up", " down", " left", " right"), and how often one of them is the top prediction;
+- in free text: continuations of val prefixes (temperature 0.8, top-k 50, the same seed for every model), the move
+  tokens per 1000 generated tokens, and the longest run of move tokens in a row (a 2048 habit would show as
+  " left left up ...").
+"""
+
+import argparse
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+from pinwheel import tiles
+from pinwheel.data import TokenData
+from pinwheel.sample import load_checkpoint
+
+
+@torch.no_grad()
+def teacher_forced(model, data, moves, n_tokens):
+    mass, top, n = 0.0, 0, 0
+    for x, _, _ in data.val_batches(16, 1024, n_tokens, "cuda"):
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            p = F.softmax(model(x).float(), -1)
+        mass += p[..., moves].sum().item()
+        top += torch.isin(p.argmax(-1), moves).sum().item()
+        n += x.numel()
+    return mass / n, top / n
+
+
+@torch.no_grad()
+def free_text(model, data, moves, samples, prefix, new):
+    val = data._tokens("val")
+    g = torch.Generator(device="cuda").manual_seed(0)
+    starts = torch.linspace(0, len(val) - prefix - 1, samples).long().tolist()
+    x = torch.from_numpy(np.stack([val[s : s + prefix] for s in starts]).astype("int64")).cuda()
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        out = torch.stack(list(model.generate(x, new, temperature=0.8, top_k=50, generator=g)), 1)
+    hit = torch.isin(out, moves)
+    longest = 0
+    for row in hit.tolist():
+        run = 0
+        for h in row:
+            run = run + 1 if h else 0
+            longest = max(longest, run)
+    return x, out, 1000 * hit.float().mean().item(), longest
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("ckpts", nargs="+")
+    ap.add_argument("--data_dir", default="data/tok8192/fineweb-edu")
+    ap.add_argument("--eval_tokens", type=int, default=1 << 20)
+    ap.add_argument("--samples", type=int, default=256)
+    ap.add_argument("--prefix", type=int, default=64)
+    ap.add_argument("--new", type=int, default=128)
+    ap.add_argument("--show", type=int, default=3, help="continuations to print per model")
+    args = ap.parse_args()
+    data = TokenData(args.data_dir)
+    for path in args.ckpts:
+        model, tok = load_checkpoint(path)
+        moves = torch.tensor([tok.encode(" " + m).ids[0] for m in tiles.MOVES], device="cuda")
+        mass, top = teacher_forced(model, data, moves, args.eval_tokens)
+        x, out, per_k, longest = free_text(model, data, moves, args.samples, args.prefix, args.new)
+        print(f"{path}\tmove-token prob {100 * mass:.3f}%\ttop-1 {100 * top:.3f}%\t"
+              f"free text {per_k:.2f} per 1000 tokens\tlongest run {longest}", flush=True)
+        for i in range(args.show):
+            print(f"  [{tok.decode(x[i, -24:].tolist())!r}] -> {tok.decode(out[i].tolist())!r}")
+
+
+if __name__ == "__main__":
+    main()
