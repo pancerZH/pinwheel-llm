@@ -1,0 +1,26 @@
+# Documentation
+
+Detailed experiment results, ablations, and codebase notes for `pinwheel-llm`.
+
+## Experiment Stages
+
+| Stage | Focus | Headline result | Notes |
+|---|---|---|---|
+| 0–1 | Setup & v0 baseline | 8k BPE, FineWeb-Edu 1B baseline `1e-v0-lr2e-3` (val BPB **1.1212**), mini scaling law (`val BPB ≈ 9.32 · C^-0.052`) | [stage-0-1-baseline.md](stage-0-1-baseline.md) |
+| 2 | v1 recipe & optimizer | Batch 128k, WSD, Muon + QK-Norm + zero-init + small emb init (`2e-stack-1b`, val BPB **1.0624**, −0.059 vs Stage 1); decontam check | [stage-2-recipe.md](stage-2-recipe.md) |
+| 3 | v2 architecture ablations | MTP and looped layers (+ upcycling) both gain slightly at equal tokens/params but lose at equal compute → not adopted (`v2 = v1`) | [stage-3-architecture.md](stage-3-architecture.md) |
+| 4 | v3 data scaling & distillation | 10B overtraining (`0.9836` val BPB) + quality cooldown (`M2`, HellaSwag **30.92** vs GPT-2 124M's 29.89); online logit KD tested | [stage-4-data.md](stage-4-data.md) |
+| 5 | v4 post-training & CPU/WASM | Reading-QA SFT, GRPO (+1.5 OOD F1 over SFT), LLM-judge GRPO on XSum, GGUF `q4_0`/`q8_0` CPU & browser WASM demos | [stage-5-post-training.md](stage-5-post-training.md) |
+| 6 | Verifiable-reward reasoning | Variable tracking, long multiplication, Countdown: SFT step-count wall, curriculum RL, demonstrations & digit-order ablations | [stage-6-reasoning.md](stage-6-reasoning.md) |
+| 7 | Playing 2048 | Expectimax imitation, one-move lookahead (**91%** reach 2048), replay to prevent forgetting (val BPB **1.117**), why pretraining transfers | [stage-7-2048.md](stage-7-2048.md) |
+
+## Codebase & Workflows
+
+- [codebase.md](codebase.md) — module-by-module guide (`pinwheel/`, `scripts/`, `demo/`, `tests/`), output layout (`data/`, `runs/`, `ckpt/`), and static site builders.
+
+## Interactive Pages
+
+- [Data-flow walkthrough](https://pancerzh.github.io/pinwheel-llm/) — tensors from real checkpoints across one training step
+- [Experiment tree](https://pancerzh.github.io/pinwheel-llm/tree/) — every run, its parent, val BPB delta, and verdict
+- [In-browser Reading-QA demo](https://pancerzh.github.io/pinwheel-llm/demo/) — quantized 50M QA model on CPU via WebAssembly
+- [In-browser 2048 demo](https://pancerzh.github.io/pinwheel-llm/2048/) — quantized 50M lookahead + replay model playing 2048 live

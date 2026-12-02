@@ -1,0 +1,67 @@
+# Codebase Guide
+
+## Core package (`pinwheel/`)
+
+| File | Role |
+|---|---|
+| `pinwheel/model.py` | Llama-style (and GPT-2) decoder, QK-Norm, looped layers, MTP, KV cache, `generate` / `generate_ragged` |
+| `pinwheel/muon.py` | Muon optimizer for the 2-D weight matrices inside Transformer blocks |
+| `pinwheel/train.py` | Pretraining loop (WSD / cosine, checkpoint resume, cooldown branching, distillation, tail averaging); every `TrainConfig` field is a CLI flag |
+| `pinwheel/eval.py` | `val_bpb` and `val_bpb_clean` evaluation; checkpoint loader (`load_checkpoint`) |
+| `pinwheel/bench.py` | Zero-shot benchmarks (HellaSwag, ARC-Easy, PIQA, BLiMP, SciQ, LAMBADA) and paired statistical tests |
+| `pinwheel/data.py` | Memmapped token shards (`train.bin`, `val.bin`) |
+| `pinwheel/tokenizer.py` | Byte-level BPE tokenizer and per-token byte counts |
+| `pinwheel/sample.py` | Interactive / CLI text sampling from a checkpoint |
+| `pinwheel/sft.py` | Supervised fine-tuning with answer-only loss (reading QA, reasoning, 2048); supports `--adapter`, `--replay_data`, `--move_choice`, `--final_weight` |
+| `pinwheel/adapters.py` | Frozen-trunk adapters for SFT: rank-stabilized LoRA (`lora:<r>`) and ladder side networks (`side:<width>`) |
+| `pinwheel/qa.py` | Reading-QA formatting and test-set evaluation: greedy EM / F1, `pass@k`, paired comparisons |
+| `pinwheel/grpo.py` | GRPO reinforcement learning: rule rewards (F1, EM), `--curriculum` for generated reasoning tasks, and `--reward judge` |
+| `pinwheel/judge.py` | LLM-as-judge wrapper (via `agy` CLI) and blind judging harness |
+| `pinwheel/quant.py` | Weight-only int8 / int4 rounding in PyTorch and CPU kernel checks against GPU |
+| `pinwheel/cpu.py` | GGUF export (`qwen3` layout) and `llama.cpp` CPU inference (`export`, `check`, `speed`, `ask`; requires `uv sync --group cpu`) |
+| `pinwheel/tasks.py` | Generated reasoning tasks (variable tracking, long multiplication, Countdown): worked solutions and verifier |
+| `pinwheel/tiles.py` | 64-bit bitboard 2048 engine, text encodings (plain, lookahead, worked), baseline and expectimax players |
+| `pinwheel/play.py` | Runs a checkpoint as a 2048 player (move-token logits or `--think` worked answers) and compares against teacher moves |
+| `pinwheel/mimic.py` | Mimicking initialization: plant association and previous-token attention heads in a randomly initialized model |
+
+## Scripts (`scripts/`)
+
+### Data preparation & analysis
+
+| File | Role |
+|---|---|
+| `scripts/prepare.py` | Train the 8k BPE tokenizer and tokenize TinyStories / FineWeb-Edu |
+| `scripts/anneal_data.py` | Tokenize high-quality sources and mix by token share for quality cooldowns |
+| `scripts/decontam.py` | Mark validation tokens appearing verbatim in a training file (for `val_bpb_clean`) |
+| `scripts/order_data.py` | Build early-vs-late document-order training streams (Stage 5c) |
+| `scripts/qa_data.py` | Build SQuAD / MRQA train, dev, and fixed test sets |
+| `scripts/reader_data.py` | Build broader reading-QA data (SQuAD 2.0 + Natural Questions + HotpotQA) |
+| `scripts/xsum_data.py` | Build XSum one-sentence summarization datasets |
+| `scripts/reason_data.py` | Generate Stage 6 reasoning train, dev, and test sets |
+| `scripts/tiles_play.py` | Run baselines and the expectimax teacher; record teacher decisions |
+| `scripts/tiles_data.py` | Convert teacher decisions into SFT datasets (plain, weighted, lookahead, worked) |
+| `scripts/tiles_label.py` | Label student-reached boards with the teacher (DAgger) |
+| `scripts/tiles_heads.py` | Measure attention heads attending to same tile, left cell, and cell above |
+| `scripts/move_leak.py` | Measure whether 2048 move tokens leak into ordinary English continuations |
+| `scripts/plot.py` | Plot and compare training / validation BPB curves across runs |
+| `scripts/scaling.py` | Fit and plot the Stage 1 mini scaling law (run via `scripts/scaling.sh`) |
+| `scripts/gpt2_ref.py` | Score OpenAI GPT-2 124M on the same evaluation harness |
+| `scripts/stage2_preflight.py` | Stage 2 batch-size sweep and WSD confirmation runner |
+| `scripts/muon.sh` | Stage 2e 300M-token AdamW reference and Muon LR sweep |
+
+### Static pages & browser demos
+
+| File | Role |
+|---|---|
+| `scripts/flow.py` + `scripts/flow_template.html` | Build the interactive training-step data-flow page (`runs/flow.html`) from checkpoints |
+| `scripts/tree.py` + `scripts/tree_template.html` | Build the interactive experiment tree (`runs/tree.html`) |
+| `scripts/demo_site.py` + `demo/index.html` | Assemble the in-browser Reading-QA WASM demo into `runs/demo/` |
+| `scripts/tiles_site.py` + `demo/2048.html` | Assemble the in-browser 2048 WASM demo into `runs/2048/` |
+
+## Local artifacts (gitignored)
+
+- `data/` — tokenizer and tokenized `.bin` shards / task JSONL datasets
+- `runs/<run>/` — per-run `config.json`, `log.jsonl`, `samples.md`, plus summary tables (`runs/results.tsv`, `runs/bench.tsv`, `runs/sft.tsv`, `runs/grpo.tsv`) and generated HTML/site outputs (`runs/flow.html`, `runs/tree.html`, `runs/demo/`, `runs/2048/`, `runs/gguf/`)
+- `ckpt/` — `.pt` checkpoints
+- `prompts.txt` — fixed prompts sampled periodically during pretraining
+- `tests/` — unit tests covering model, optimizers, data, eval, SFT, GRPO, quantization, tasks, tiles, and site builders (`uv run pytest`)
