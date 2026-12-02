@@ -344,6 +344,9 @@
   .tile.merged .tile-inner {
     animation: tileMerge 190ms cubic-bezier(0.22, 1, 0.36, 1) 70ms both;
   }
+  .full-speed .tile { transition-duration: 35ms; }
+  .full-speed .tile.new .tile-inner,
+  .full-speed .tile.merged .tile-inner { animation: none; }
 
   @keyframes tileSpawn {
     0% { opacity: 0; transform: scale(0.45); }
@@ -547,10 +550,17 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 10px;
+    flex-wrap: wrap;
+    gap: 8px 10px;
     font-size: 12px;
     color: var(--muted);
     padding: 0 2px;
+  }
+  .foot-toggles {
+    display: inline-flex;
+    align-items: center;
+    gap: 12px;
+    flex-wrap: wrap;
   }
   .kbd {
     display: inline-block;
@@ -571,6 +581,7 @@
     display: inline-flex;
     align-items: center;
     gap: 5px;
+    cursor: pointer;
   }
   .letter-toggle:hover { color: var(--teal); }
   .letter-toggle input { accent-color: var(--teal); margin: 0; }
@@ -1038,7 +1049,7 @@
         <button class="btn btn-primary" id="btn-auto">
           <span class="pulse-dot"></span>
           <span id="auto-label" data-i18n="auto_play">自动玩</span>
-          <span class="cadence-tag">0.5s</span>
+          <span class="cadence-tag" id="cadence-tag">0.5s</span>
         </button>
         <button class="btn" id="btn-step">
           <span>↦</span>
@@ -1052,10 +1063,16 @@
 
       <div class="board-foot">
         <span class="shortcuts-hint" data-i18n="shortcuts"><span class="kbd">Space</span> 自动/暂停 · <span class="kbd">N</span> 单步 · 方向键手操</span>
-        <label class="letter-toggle">
-          <input type="checkbox" id="chk-letters">
-          <span data-i18n="show_letters">显示字母编码</span>
-        </label>
+        <div class="foot-toggles">
+          <label class="letter-toggle">
+            <input type="checkbox" id="chk-fullspeed">
+            <span data-i18n="full_speed">全速运行</span>
+          </label>
+          <label class="letter-toggle">
+            <input type="checkbox" id="chk-letters">
+            <span data-i18n="show_letters">显示字母编码</span>
+          </label>
+        </div>
       </div>
     </section>
 
@@ -1226,6 +1243,8 @@ const I18N = {
     game_over: '本局结束', dismiss_overlay: '确定', play_again: '再来一局',
     auto_play: '自动玩', pause: '暂停', step_once: '走一步', new_game: '新局',
     shortcuts: '<span class="kbd">Space</span> 自动/暂停 · <span class="kbd">N</span> 单步 · 方向键手操',
+    full_speed: '全速运行',
+    cadence_max: '全速',
     show_letters: '显示字母编码',
     model_title: '模型权重（本地运行）',
     q4_desc: '更快更小，默认推荐',
@@ -1262,6 +1281,8 @@ const I18N = {
     game_over: 'Game Over', dismiss_overlay: 'OK', play_again: 'Play Again',
     auto_play: 'Auto Play', pause: 'Pause', step_once: 'Step', new_game: 'New',
     shortcuts: '<span class="kbd">Space</span> Auto/Pause · <span class="kbd">N</span> Step · Arrows to play',
+    full_speed: 'Full speed',
+    cadence_max: 'MAX',
     show_letters: 'Show letter tokens',
     model_title: 'Model Weights (On-Device)',
     q4_desc: 'Smaller & faster (recommended)',
@@ -1330,6 +1351,13 @@ $('lang-en').onclick = () => applyLang('en');
 $('theme-light').onclick = () => applyTheme('light');
 $('theme-dark').onclick = () => applyTheme('dark');
 $('chk-letters').onchange = (e) => $('board-frame').classList.toggle('show-letters', e.target.checked);
+let fullSpeed = false;
+$('chk-fullspeed').onchange = (e) => {
+  fullSpeed = e.target.checked;
+  $('board-frame').classList.toggle('full-speed', fullSpeed);
+  updateAutoButton();
+  if (fullSpeed) interruptSleep();
+};
 
 // ---------- 2048 Engine (exact bitboard semantics from pinwheel/tiles.py) ----------
 let grid = [];        // 4x4 of exponents (0..15)
@@ -1468,7 +1496,7 @@ function flashEdge(dir) {
 }
 
 function showScorePop(pts) {
-  if (pts <= 0) return;
+  if (pts <= 0 || fullSpeed) return;
   const pop = document.createElement('span');
   pop.className = 'score-pop';
   pop.textContent = `+${pts}`;
@@ -1544,7 +1572,8 @@ function applyMove(dir, by = 'ai') {
   }
 
   if (dyingDoms.length) {
-    setTimeout(() => dyingDoms.forEach((d) => d.remove()), 160);
+    if (fullSpeed) dyingDoms.forEach((d) => d.remove());
+    else setTimeout(() => dyingDoms.forEach((d) => d.remove()), 160);
   }
 
   grid = newGrid;
@@ -1770,12 +1799,13 @@ function renderProbs(dec) {
   });
 }
 
-// ---------- Controls: Auto Play (0.5s/step) & Manual Step ----------
+// ---------- Controls: Auto Play (0.5s/step or full speed) & Manual Step ----------
 function updateAutoButton() {
   const btn = $('btn-auto');
   btn.classList.toggle('running', autoRunning);
   btn.disabled = gameOver;
   $('auto-label').textContent = autoRunning ? I18N[lang].pause : I18N[lang].auto_play;
+  $('cadence-tag').textContent = fullSpeed ? I18N[lang].cadence_max : '0.5s';
   $('btn-step').disabled = autoRunning || busy || gameOver;
 }
 
@@ -1864,8 +1894,10 @@ async function startAuto() {
       updateAutoButton();
     }
     if (!autoRunning || myToken !== autoToken || gameOver) break;
-    const wait = Math.max(0, STEP_INTERVAL_MS - (performance.now() - t0));
-    if (wait > 0) await cancellableSleep(wait);
+    if (!fullSpeed) {
+      const wait = Math.max(0, STEP_INTERVAL_MS - (performance.now() - t0));
+      if (wait > 0) await cancellableSleep(wait);
+    }
   }
   if (myToken === autoToken) {
     autoRunning = false;
