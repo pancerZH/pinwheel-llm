@@ -286,13 +286,23 @@ def main():
     record(step=0, **init_rec)
 
     # Optional GradNorm over the SFT task streams (main + aux); replay stays anchored at replay_weight.
+    # Uses total L2 norm across all shared transformer block weights to avoid single-layer (e.g. L09) depth bias.
     use_gn = cfg.gradnorm > 0 and len(aux_streams) > 0
     gn_n = 1 + len(aux_streams)
     gn_sum = 1.0 + sum(s["w"] for s in aux_streams)
     gn_w = [gn_sum / gn_n] * gn_n if use_gn else [1.0] + [s["w"] for s in aux_streams]
     gn_ema = [None] * gn_n
     gn_l0 = [None] * gn_n
-    gn_ref = model.blocks[-1].mlp.w_down.weight
+    gn_params = [p for n, p in model.named_parameters() if n.startswith("blocks.") and p.requires_grad]
+
+    def _block_grad_norm(prev=None):
+        s2 = 0.0
+        for idx_p, p in enumerate(gn_params):
+            if p.grad is None:
+                continue
+            g = p.grad.detach() if prev is None else (p.grad.detach() - prev[idx_p])
+            s2 += float(g.float().pow(2).sum().item())
+        return math.sqrt(s2)
 
     for step in range(max_steps):
         frac = lr_frac(step, cfg, max_steps)
@@ -314,7 +324,7 @@ def main():
             loss_sum += loss.detach()
             n_tokens += x.numel()
         main_loss_val = loss_sum.item() / n_answer
-        gn_norms = [gn_ref.grad.detach().float().norm().item()] if use_gn else []
+        gn_norms = [_block_grad_norm()] if use_gn else []
         aux_loss_vals = {}
         task_losses = [main_loss_val]
         for ti, s in enumerate(aux_streams, start=1):
@@ -322,7 +332,7 @@ def main():
             aux_rows = s["plan"][step]
             n_aux = sum(len(atrain[i][0]) - atrain[i][1] for i in aux_rows)
             aux_sum = torch.zeros((), device=device)
-            prev_g = gn_ref.grad.detach().clone() if use_gn else None
+            prev_g = [p.grad.detach().clone() if p.grad is not None else torch.zeros_like(p) for p in gn_params] if use_gn else None
             for k in range(0, len(aux_rows), cfg.micro_batch):
                 chunk = aux_rows[k : k + cfg.micro_batch]
                 x, y = collate(atrain, chunk, pad, device)
@@ -332,7 +342,7 @@ def main():
                 aux_sum += aloss.detach()
                 n_tokens += x.numel()
             if use_gn:
-                gn_norms.append((gn_ref.grad.detach() - prev_g).float().norm().item())
+                gn_norms.append(_block_grad_norm(prev_g))
             al_val = aux_sum.item() / n_aux
             aux_loss_vals[f"{s['tag']}_loss"] = al_val
             task_losses.append(al_val)
