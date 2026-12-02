@@ -64,6 +64,9 @@ class SFTConfig:
     aux_weight: str = "1.0"  # comma-separated loss weight(s) per aux task
     gradnorm: float = 0.0  # > 0 enables dynamic GradNorm (Chen et al. 2018) over SFT tasks with asymmetry alpha
     gradnorm_lr: float = 0.02  # multiplicative step size for GradNorm task weights
+    gradnorm_min_ratio: float = 0.05  # floor on each task's L(t)/L(0): a task whose loss nears 0 (cube) would
+    # otherwise get a target gradient of ~0 and its weight driven to the floor
+    gradnorm_min_w: float = 0.1  # floor on each GradNorm task weight (0.05 on cube already collapsed it, stage 8b)
     move_choice: bool = False  # 2048 moves: the loss is a 4-way softmax over the move tokens' logits (what play compares),
     # with no pull on the rest of the vocabulary and none on <|end|>
 
@@ -286,23 +289,26 @@ def main():
     record(step=0, **init_rec)
 
     # Optional GradNorm over the SFT task streams (main + aux); replay stays anchored at replay_weight.
-    # Uses total L2 norm across all shared transformer block weights to avoid single-layer (e.g. L09) depth bias.
+    # G_i is each task's weighted gradient norm over all transformer block weights. L(0) is the mean raw loss of the
+    # gn_win steps right after warmup (not an EMA seeded at step 0, whose untrained losses would leak into it); the
+    # weights start moving after that window.
     use_gn = cfg.gradnorm > 0 and len(aux_streams) > 0
     gn_n = 1 + len(aux_streams)
     gn_sum = 1.0 + sum(s["w"] for s in aux_streams)
     gn_w = [gn_sum / gn_n] * gn_n if use_gn else [1.0] + [s["w"] for s in aux_streams]
-    gn_ema = [None] * gn_n
-    gn_l0 = [None] * gn_n
+    gn_win = 20
+    gn_start = cfg.warmup_steps + gn_win
+    gn_ema = [0.0] * gn_n
+    gn_l0 = [0.0] * gn_n
     gn_params = [p for n, p in model.named_parameters() if n.startswith("blocks.") and p.requires_grad]
 
     def _block_grad_norm(prev=None):
-        s2 = 0.0
-        for idx_p, p in enumerate(gn_params):
-            if p.grad is None:
-                continue
-            g = p.grad.detach() if prev is None else (p.grad.detach() - prev[idx_p])
-            s2 += float(g.float().pow(2).sum().item())
-        return math.sqrt(s2)
+        norms = []  # one GPU sync per call, not one per parameter
+        for i, p in enumerate(gn_params):
+            if p.grad is not None:
+                g = p.grad.detach() if prev is None else p.grad.detach() - prev[i]
+                norms.append(torch.linalg.vector_norm(g.float()))
+        return torch.linalg.vector_norm(torch.stack(norms)).item()
 
     for step in range(max_steps):
         frac = lr_frac(step, cfg, max_steps)
@@ -346,22 +352,21 @@ def main():
             al_val = aux_sum.item() / n_aux
             aux_loss_vals[f"{s['tag']}_loss"] = al_val
             task_losses.append(al_val)
-        if use_gn:
-            for i, lv in enumerate(task_losses):
-                gn_ema[i] = lv if gn_ema[i] is None else 0.9 * gn_ema[i] + 0.1 * lv
-            if step == 20:
-                gn_l0 = [max(v, 1e-6) for v in gn_ema]
-            elif step > 20:
-                ratios = [gn_ema[i] / gn_l0[i] for i in range(gn_n)]
+        if use_gn and step >= cfg.warmup_steps:
+            if step < gn_start:
+                gn_l0 = [l0 + lv / gn_win for l0, lv in zip(gn_l0, task_losses)]
+                gn_ema = list(gn_l0)
+            else:
+                gn_ema = [0.9 * e + 0.1 * lv for e, lv in zip(gn_ema, task_losses)]
+                ratios = [max(e / max(l0, 1e-6), cfg.gradnorm_min_ratio) for e, l0 in zip(gn_ema, gn_l0)]
                 mean_r = sum(ratios) / gn_n
-                rel_rates = [r / max(mean_r, 1e-8) for r in ratios]
                 mean_g = sum(gn_norms) / gn_n
                 for i in range(gn_n):
-                    target_g = mean_g * (rel_rates[i] ** cfg.gradnorm)
+                    target_g = mean_g * (ratios[i] / mean_r) ** cfg.gradnorm
                     sign = 1.0 if gn_norms[i] > target_g else -1.0
-                    gn_w[i] = max(0.01, gn_w[i] * math.exp(-cfg.gradnorm_lr * sign))
+                    gn_w[i] *= math.exp(-cfg.gradnorm_lr * sign)
                 cur_s = sum(gn_w)
-                gn_w = [wi * (gn_sum / cur_s) for wi in gn_w]
+                gn_w = [max(cfg.gradnorm_min_w, wi * gn_sum / cur_s) for wi in gn_w]
         replay_loss = None
         if replay:
             x, y = replay.random_batch(cfg.replay_seqs, cfg.replay_len, device)
@@ -376,8 +381,8 @@ def main():
         if step % 10 == 0:
             extra = dict(aux_loss_vals)
             if use_gn:
-                for i, wi in enumerate(gn_w):
-                    extra[f"w{i}"] = wi
+                for i, (wi, gi) in enumerate(zip(gn_w, gn_norms)):
+                    extra[f"w{i}"], extra[f"g{i}"] = wi, gi
             if replay_loss is not None:
                 extra["replay_loss"] = replay_loss.item()
             record(step=step, loss=main_loss_val, **extra, lr_frac=frac, grad_norm=grad_norm.item(),
