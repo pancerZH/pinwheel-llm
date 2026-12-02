@@ -13,6 +13,8 @@ Detailed experiment results, ablations, and codebase notes for `pinwheel-llm`.
 | 5 | v4 post-training & CPU/WASM | Reading-QA SFT, GRPO (+1.5 OOD F1 over SFT), LLM-judge GRPO on XSum, GGUF `q4_0`/`q8_0` CPU & browser WASM demos | [stage-5-post-training.md](stage-5-post-training.md) |
 | 6 | Verifiable-reward reasoning | Variable tracking, long multiplication, Countdown: SFT step-count wall, curriculum RL, demonstrations & digit-order ablations | [stage-6-reasoning.md](stage-6-reasoning.md) |
 | 7 | Playing 2048 | Expectimax imitation, one-move lookahead (**91%** reach 2048), replay to prevent forgetting (val BPB **1.117**), why pretraining transfers | [stage-7-2048.md](stage-7-2048.md) |
+| 8 | Rubik's Cube & 3-task coexistence | 8-stage 2+2 CFOP (**100.0%** strict), 3-task coexistence (English BPB **1.122** + 2048 **92.3%** + Cube **100.0%**), 31 MB `q4_0` retention | [stage-8-cube.md](stage-8-cube.md) |
+| 9 | Minesweeper, 4-task coexistence & GradNorm | 9×9 Minesweeper (**93.1%** vs 95.3% teacher), 4-task regression pass (Cube **100%** + 2048 **90.2%** + Mines **93.1%** + BPB **1.128**), random-controlled pruning, GradNorm validation | [stage-9-minesweeper.md](stage-9-minesweeper.md) |
 
 ## Codebase & Workflows
 

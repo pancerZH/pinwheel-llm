@@ -12,7 +12,7 @@
 | `pinwheel/data.py` | Memmapped token shards (`train.bin`, `val.bin`) |
 | `pinwheel/tokenizer.py` | Byte-level BPE tokenizer and per-token byte counts |
 | `pinwheel/sample.py` | Interactive / CLI text sampling from a checkpoint |
-| `pinwheel/sft.py` | Supervised fine-tuning with answer-only loss (reading QA, reasoning, 2048); supports `--adapter`, `--replay_data`, `--move_choice`, `--final_weight` |
+| `pinwheel/sft.py` | Supervised fine-tuning with answer-only loss (reading QA, reasoning, games); supports `--adapter`, `--replay_data`, multi-stream `--aux_set`/`--aux_weight`, `--gradnorm`, `--move_choice`, `--final_weight` |
 | `pinwheel/adapters.py` | Frozen-trunk adapters for SFT: rank-stabilized LoRA (`lora:<r>`) and ladder side networks (`side:<width>`) |
 | `pinwheel/qa.py` | Reading-QA formatting and test-set evaluation: greedy EM / F1, `pass@k`, paired comparisons |
 | `pinwheel/grpo.py` | GRPO reinforcement learning: rule rewards (F1, EM), `--curriculum` for generated reasoning tasks, and `--reward judge` |
@@ -23,6 +23,8 @@
 | `pinwheel/tiles.py` | 64-bit bitboard 2048 engine, text encodings (plain, lookahead, worked), baseline and expectimax players |
 | `pinwheel/play.py` | Runs a checkpoint as a 2048 player (move-token logits or `--think` worked answers) and compares against teacher moves |
 | `pinwheel/mimic.py` | Mimicking initialization: plant association and previous-token attention heads in a randomly initialized model |
+| `pinwheel/cube.py` | 3×3×3 Rubik's Cube simulator (3D-derived 18 outer-face moves) and exact lookup-table 8-stage CFOP teacher |
+| `pinwheel/mines.py` | 9×9 Beginner Minesweeper (10 mines) simulator and exact CSP + global mine-count probability teacher |
 
 ## Scripts (`scripts/`)
 
@@ -42,7 +44,15 @@
 | `scripts/tiles_data.py` | Convert teacher decisions into SFT datasets (plain, weighted, lookahead, worked) |
 | `scripts/tiles_label.py` | Label student-reached boards with the teacher (DAgger) |
 | `scripts/tiles_heads.py` | Measure attention heads attending to same tile, left cell, and cell above |
-| `scripts/move_leak.py` | Measure whether 2048 move tokens leak into ordinary English continuations |
+| `scripts/move_leak.py` | Measure whether 2048 move tokens (`--cube`, `--mines` for cube faces / `#`) leak into ordinary English continuations |
+| `scripts/cube_data.py` | Generate uniform-scramble 8-stage CFOP Rubik's Cube SFT datasets |
+| `scripts/cube_eval.py` | Closed-loop (strict & retry) and isolated per-stage Rubik's Cube evaluation + paired 95% CI comparator |
+| `scripts/mines_data.py` | Generate 9×9 Minesweeper SFT datasets from the exact CSP + probability teacher |
+| `scripts/mines_eval.py` | Closed-loop and per-tier (`single` / `coupled` / `guess`) Minesweeper evaluation + paired 95% CI comparator |
+| `scripts/regress.py` | Standard 5-way multi-task regression runner and paired B−A 95% CI comparator |
+| `scripts/capacity_map.py` | 3-task per-example Fisher sensitivity, random-mask-controlled surgical pruning, and scaling-law upper-bound cost |
+| `scripts/capacity_map4.py` | 4-task extension of `capacity_map.py` (language, 2048, cube, Minesweeper) |
+| `scripts/delta_svd.py` | Per-matrix SVD effective rank and Frobenius cosine of ΔW with same-task (`--ref_ckpt`) and random baselines |
 | `scripts/plot.py` | Plot and compare training / validation BPB curves across runs |
 | `scripts/scaling.py` | Fit and plot the Stage 1 mini scaling law (run via `scripts/scaling.sh`) |
 | `scripts/gpt2_ref.py` | Score OpenAI GPT-2 124M on the same evaluation harness |
