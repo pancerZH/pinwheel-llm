@@ -60,6 +60,7 @@ def main():
     ap.add_argument("--prefix", type=int, default=64)
     ap.add_argument("--new", type=int, default=128)
     ap.add_argument("--show", type=int, default=3, help="continuations to print per model")
+    ap.add_argument("--cube", action="store_true", help="also measure Rubik's cube face-token ( U/R/F/D/L/B) leakage")
     args = ap.parse_args()
     data = TokenData(args.data_dir)
     for path in args.ckpts:
@@ -69,6 +70,14 @@ def main():
         x, out, per_k, longest = free_text(model, data, moves, args.samples, args.prefix, args.new)
         print(f"{path}\tmove-token prob {100 * mass:.3f}%\ttop-1 {100 * top:.3f}%\t"
               f"free text {per_k:.2f} per 1000 tokens\tlongest run {longest}", flush=True)
+        if args.cube:
+            from pinwheel import cube
+
+            c_toks = torch.tensor([tok.encode(" " + f).ids[0] for f in cube.FACES], device="cuda")
+            cmass, ctop = teacher_forced(model, data, c_toks, args.eval_tokens)
+            _, _, c_per_k, c_long = free_text(model, data, c_toks, args.samples, args.prefix, args.new)
+            print(f"{path}\tcube-face  prob {100 * cmass:.3f}%\ttop-1 {100 * ctop:.3f}%\t"
+                  f"free text {c_per_k:.2f} per 1000 tokens\tlongest run {c_long}", flush=True)
         for i in range(args.show):
             print(f"  [{tok.decode(x[i, -24:].tolist())!r}] -> {tok.decode(out[i].tolist())!r}")
 
