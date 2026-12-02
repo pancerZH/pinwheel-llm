@@ -49,9 +49,9 @@ Using per-example first-order Taylor/Fisher sensitivity (`--fisher_batch 1`, 90%
 - **Module composition of the 90% masks** (vs natural block parameter baseline of **27.0% Attention / 73.0% FFN**): `shared_all4` (1.1%) is 91.5% Attention (+ 2.8% Norm); `lang_only` is 76.9% FFN; the three game-exclusive masks are enriched in Attention (`tiles_only` 62.3%, `mines_only` 42.3%, `cube_only` 38.4%). Within each exclusive mask's Attention parameters (natural Q+K : V+O = 50 : 50), Q+K share ranks `tiles_only` 64.0% > `cube_only` 53.4% > `mines_only` 42.8% > `lang_only` 19.5%.
 - **Scaling-law language cost (upper bound; compare task-count steps only):** 2→3 tasks adds `+1.4%–1.7%`, 3→4 tasks adds `+1.5%–1.8%`.
 
-## GradNorm Validation (In Progress)
+## GradNorm Validation (Paused)
 
-To avoid manual weight sweeps when adding future games, dynamic GradNorm was added to `pinwheel/sft.py` over the game streams (keeping language replay anchored at `0.1`).
+To test whether dynamic weighting could replace manual sweeps when adding future games, GradNorm was added to `pinwheel/sft.py` over the game streams (keeping language replay anchored at `0.1`).
 
 - **Failure mode found in initial probe (`9b-quad-small-gradnorm`):** because Cube cross-entropy drops toward `~1e-3`, its loss ratio `L(t)/L(0) → 0` drives target gradient to ~0 and collapses `w_cube` to the 0.01 floor (Cube Strict dropped 98.5% → 92.2%), regardless of which layers the gradient norm is measured over. Furthermore, initializing `L(0)` from a step-0 EMA contaminated early weights with untrained losses.
 - **Fix (`2a323ea`):** `--gradnorm_min_ratio 0.05`, `--gradnorm_min_w 0.1`, `L(0)` from the 20 raw post-warmup steps, and logging per-task gradient norms `g_i`.
@@ -60,5 +60,9 @@ To avoid manual weight sweeps when adding future games, dynamic GradNorm was add
   - 2048 (1,200 games): score `31,197 → 32,939` (**`+1,742 ± 1,423, p = 0.016`**), reach 2048 `+0.92 ± 3.70 pp`, reach 4096 `+2.67 ± 3.13 pp`.
   - Minesweeper (1,000 games): `85.40% → 83.10%` (**`-2.30 ± 1.95 pp, p = 0.021` — failed**).
   - Language: `val_bpb` `1.1094 → 1.1082`, HellaSwag `29.50% → 28.66%`, zero leakage.
-  - Trajectory: Minesweeper stayed pinned at `min_w = 0.1` from step 300 onward and Cube from step 1,500 onward (`w = [1.20, 0.10, 0.10]`), because 2048 finishes most of its loss drop during warmup (`15.5 → 0.50`) so its post-warmup ratio decays slowly while `α = 1.5` strongly downweights faster-dropping games.
-- **Next step:** re-validate across 2 seeds with milder asymmetry and higher floor (`--gradnorm 1.0 --gradnorm_min_w 0.2`).
+  - Trajectory: Minesweeper stayed pinned at `min_w = 0.1` from step 300 onward and Cube from step 1,500 onward (`w = [1.20, 0.10, 0.10]`).
+- **Offline root-cause analysis & decision:** replaying the logged `L(t)` and unweighted gradient norms `u_i = g_i / w_i` revealed a structural mismatch for heterogeneous-entropy games (all three datasets are `≤ 1` epoch, so this is not overfitting):
+  1. **Irreducible entropy mismatch + larger unweighted Minesweeper gradients:** 2048 retains `r ≈ 0.40` (Bayes floor `~0.21` at 890k) while deterministic Cube/Minesweeper drop to `r ≈ 0.001–0.03`, and Minesweeper's `u_i` is `1.5–1.7×` larger than 2048's. Its unconstrained equilibrium `w* ∝ r^α / u` sits at `0.106–0.117` even at `α = 1.0`, so `α = 1.0, min_w = 0.2` would still pin Minesweeper at the floor for ~90% of steps.
+  2. **Late-stage rebound of solved tasks:** once Cube converges (`u_cube → 0.064`), `min_ratio = 0.05` holds its numerator up so `r^α / u` surges, pulling weight back toward an already-solved task (`w_cube → 0.50` at `α = 1.0`, `0.90` at `α = 0.5`, `1.01` at `α = 0`).
+  3. **Implementation bugs fixed and kept for future use:** in `pinwheel/sft.py` (`gradnorm_step`), targets are now normalized so `sum(target_g) == sum(g)` (fixing Jensen bias for `α > 1` that gave both 2048 and Cube `sign = -1` simultaneously and trapped Cube at `min_w`), updates use smooth `tanh(log(target_g / g))` instead of `sign`, and floor projection preserves `sum(w) == gn_sum` exactly.
+  4. **Decision:** pause further GradNorm sweeps and continue using fixed `aux_weight = 0.2` (which passed both 3-task and 4-task full regression cleanly).

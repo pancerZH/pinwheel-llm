@@ -197,6 +197,44 @@ def lr_frac(step, cfg, max_steps):
     return (max_steps - step) / max(1, max_steps - cfg.warmup_steps)
 
 
+def gradnorm_step(weights: list[float], norms: list[float], ratios: list[float],
+                  gn_sum: float, alpha: float, lr: float, min_w: float) -> list[float]:
+    """One damped GradNorm weight update with normalized targets and sum-preserving floor projection."""
+    n = len(weights)
+    shares = [r ** alpha for r in ratios]
+    share_sum, g_sum = sum(shares), sum(norms)
+    if share_sum <= 0 or g_sum <= 0:
+        return list(weights)
+    updated = []
+    for wi, gi, sh in zip(weights, norms, shares):
+        target_g = g_sum * sh / share_sum
+        delta = math.log((target_g + 1e-12) / (gi + 1e-12))
+        updated.append(wi * math.exp(lr * math.tanh(delta)))
+    # Project onto {w_i >= floor, sum(w_i) == gn_sum} by iteratively pinning floored entries.
+    floor = min(min_w, gn_sum / n)
+    pinned = [False] * n
+    w = list(updated)
+    while True:
+        n_pin = sum(pinned)
+        rem_sum = gn_sum - n_pin * floor
+        free_sum = sum(wi for wi, p in zip(updated, pinned) if not p)
+        if free_sum <= 0:
+            return [floor if p else rem_sum / max(n - n_pin, 1) for p in pinned]
+        scale = rem_sum / free_sum
+        newly_pinned = False
+        for i in range(n):
+            if pinned[i]:
+                w[i] = floor
+            else:
+                wi = updated[i] * scale
+                if wi < floor:
+                    pinned[i], w[i], newly_pinned = True, floor, True
+                else:
+                    w[i] = wi
+        if not newly_pinned:
+            return w
+
+
 def main():
     cfg = parse_args()
     torch.manual_seed(cfg.seed)
@@ -308,7 +346,7 @@ def main():
             if p.grad is not None:
                 g = p.grad.detach() if prev is None else p.grad.detach() - prev[i]
                 norms.append(torch.linalg.vector_norm(g.float()))
-        return torch.linalg.vector_norm(torch.stack(norms)).item()
+        return torch.linalg.vector_norm(torch.stack(norms)).item() if norms else 0.0
 
     for step in range(max_steps):
         frac = lr_frac(step, cfg, max_steps)
@@ -359,14 +397,7 @@ def main():
             else:
                 gn_ema = [0.9 * e + 0.1 * lv for e, lv in zip(gn_ema, task_losses)]
                 ratios = [max(e / max(l0, 1e-6), cfg.gradnorm_min_ratio) for e, l0 in zip(gn_ema, gn_l0)]
-                mean_r = sum(ratios) / gn_n
-                mean_g = sum(gn_norms) / gn_n
-                for i in range(gn_n):
-                    target_g = mean_g * (ratios[i] / mean_r) ** cfg.gradnorm
-                    sign = 1.0 if gn_norms[i] > target_g else -1.0
-                    gn_w[i] *= math.exp(-cfg.gradnorm_lr * sign)
-                cur_s = sum(gn_w)
-                gn_w = [max(cfg.gradnorm_min_w, wi * gn_sum / cur_s) for wi in gn_w]
+                gn_w = gradnorm_step(gn_w, gn_norms, ratios, gn_sum, cfg.gradnorm, cfg.gradnorm_lr, cfg.gradnorm_min_w)
         replay_loss = None
         if replay:
             x, y = replay.random_batch(cfg.replay_seqs, cfg.replay_len, device)

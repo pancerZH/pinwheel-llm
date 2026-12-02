@@ -67,3 +67,29 @@ def test_move_choice_loss_is_a_softmax_over_the_choices_only():
     assert torch.allclose(answer_nll(model, x, y, choices=choices), want, atol=1e-5)
     total, n = answer_loss(model, examples, [0, 1], 2, 0, "cpu", choices=choices)
     assert n == 2 and torch.allclose(total, want, atol=1e-5)
+
+
+def test_gradnorm_step_sum_preserving_and_no_jensen_lockin():
+    from pinwheel.sft import gradnorm_step
+
+    # Reproduces the 9d-gn-b-s0 late-stage state where mines is pinned at 0.1 while cube's equilibrium is ~0.265.
+    # Previously, unnormalized targets (sum > sum(G) by Jensen for alpha > 1) + sign updates gave both tiles and cube
+    # sign=-1, permanently trapping cube at min_w=0.1.
+    w = [1.20, 0.10, 0.10]
+    u = [0.375, 0.064, 0.327]
+    r = [0.403, 0.05, 0.05]
+    for _ in range(600):
+        g = [wi * ui for wi, ui in zip(w, u)]
+        w = gradnorm_step(w, g, r, gn_sum=1.4, alpha=1.5, lr=0.02, min_w=0.1)
+        assert abs(sum(w) - 1.4) < 1e-9
+        assert all(wi >= 0.1 - 1e-12 for wi in w)
+    # Free tasks (0 and 1) must converge to G_0 / G_1 == (r_0 / r_1)^1.5 with task 2 pinned at 0.1.
+    assert abs(w[2] - 0.1) < 1e-9
+    ratio_g = (w[0] * u[0]) / (w[1] * u[1])
+    want_ratio = (r[0] / r[1]) ** 1.5
+    assert abs(ratio_g - want_ratio) / want_ratio < 1e-4
+
+    # Edge cases: min_w > gn_sum / n clamps cleanly; zero norms are a no-op.
+    w_clamped = gradnorm_step([0.5, 0.5], [1.0, 0.1], [1.0, 0.1], gn_sum=1.0, alpha=1.0, lr=0.05, min_w=0.8)
+    assert all(abs(wi - 0.5) < 1e-9 for wi in w_clamped)
+    assert gradnorm_step([0.7, 0.3], [0.0, 0.0], [1.0, 1.0], gn_sum=1.0, alpha=1.0, lr=0.05, min_w=0.1) == [0.7, 0.3]
