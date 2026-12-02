@@ -7,14 +7,15 @@ rotations or slice moves — so centers never move and every stage output is pla
 The state is a 54-char string in Kociemba face order (U, R, F, D, L, B, 9 stickers per face in row-major order when
 looking straight at that face). Move permutations are derived directly from 3D coordinates so they cannot drift.
 
-CFOP solver has 7 deterministic stages:
-  Cross -> F2L-1 (FR) -> F2L-2 (FL) -> F2L-3 (BL) -> F2L-4 (BR) -> OLL -> PLL
+CFOP solver has 8 deterministic stages (Cross split 2+2 so every stage has <= 528 states):
+  Cross-1 (DF+DR) -> Cross-2 (DB+DL) -> F2L-1 (FR) -> F2L-2 (FL) -> F2L-3 (BL) -> F2L-4 (BR) -> OLL -> PLL
 Every stage is backed by an exact lookup table verified at build time to cover 100% of reachable states without
 disturbing previously solved pieces:
-  - Cross: exact BFS table over all 190,080 states of the 4 white edges (<= 8 moves).
+  - Cross-1: exact BFS table over all 528 states of (DF, DR).
+  - Cross-2: exact shortest-HTM Dijkstra table over all 360 states of (DB, DL) preserving DF and DR.
   - F2L-1..4: exact shortest-HTM Dijkstra tables over all (corner_pose, edge_pose) states per slot using CFOP triggers
     and empty-slot extractions that strictly preserve Cross and already solved slots.
-  - OLL: exact table over all 216 top-layer orientation states (<= 11-16 moves, pure <U,D,F,B,L,R>).
+  - OLL: exact table over all 216 top-layer orientation states (pure <U,D,F,B,L,R>).
   - PLL: exact table over all 288 top-layer permutation + AUF states (pure <U,D,F,B,L,R>).
 """
 
@@ -32,7 +33,7 @@ SOLVED = "".join(c * 9 for c in FACE_COLORS)
 MOVES = tuple(f"{f}{s}" for f in FACES for s in ("", "'", "2"))
 MOVE_INDEX = {m: i for i, m in enumerate(MOVES)}
 
-STAGES = ("Cross", "F2L-1", "F2L-2", "F2L-3", "F2L-4", "OLL", "PLL")
+STAGES = ("Cross-1", "Cross-2", "F2L-1", "F2L-2", "F2L-3", "F2L-4", "OLL", "PLL")
 QUESTION = "Next stage?"
 
 
@@ -397,6 +398,14 @@ _INV_MOVE_IDX = tuple(MOVE_INDEX[invert_move(m)] for m in MOVES)
 # Stage predicates (exact check for what is solved so far)
 # ---------------------------------------------------------------------------
 
+def is_cross1_solved(state: str) -> bool:
+    for i in range(2):
+        a, b = EDGE_SLOTS[i]
+        if state[a] != SOLVED[a] or state[b] != SOLVED[b]:
+            return False
+    return True
+
+
 def is_cross_solved(state: str) -> bool:
     for i in range(4):
         a, b = EDGE_SLOTS[i]
@@ -433,8 +442,10 @@ def is_solved(state: str) -> bool:
 
 def current_stage(state: str) -> str | None:
     """Return the first unsolved CFOP stage, or None if the cube is already solved."""
+    if not is_cross1_solved(state):
+        return "Cross-1"
     if not is_cross_solved(state):
-        return "Cross"
+        return "Cross-2"
     for s in range(4):
         if not is_f2l_slot_solved(state, s):
             return f"F2L-{s + 1}"
@@ -504,6 +515,116 @@ def solve_cross(state: str) -> list[str]:
         out.append(MOVES[mi])
         row = et[mi]
         p0, p1, p2, p3 = row[p0], row[p1], row[p2], row[p3]
+
+
+# ---------------------------------------------------------------------------
+# Stage 1a & 1b: 2+2 Cross exact tables (Cross-1: DF+DR 528 states; Cross-2: DB+DL 360 states)
+# ---------------------------------------------------------------------------
+
+_CROSS1_TABLE: dict[tuple[int, int], list[str]] | None = None
+_CROSS2_TABLE: dict[tuple[int, int], list[str]] | None = None
+
+
+def _compose_edge_macro(moves: list[str]) -> list[int]:
+    emap = list(range(24))
+    for m in moves:
+        et = _EDGE_TRANS[MOVE_INDEX[m]]
+        emap = [et[x] for x in emap]
+    return emap
+
+
+def _get_cross1_table() -> dict[tuple[int, int], list[str]]:
+    global _CROSS1_TABLE
+    if _CROSS1_TABLE is not None:
+        return _CROSS1_TABLE
+
+    goal = (0, 2)  # DF at 0 orient 0, DR at 1 orient 0
+    best: dict[tuple[int, int], tuple[int, list[str]]] = {goal: (0, [])}
+    pq: list[tuple[int, str, tuple[int, int]]] = [(0, "", goal)]
+    et = _EDGE_TRANS
+    inv_m = _INV_MOVE_IDX
+
+    while pq:
+        cost, lex, st = heapq.heappop(pq)
+        cur = best[st]
+        if cost > cur[0] or (cost == cur[0] and lex > " ".join(cur[1])):
+            continue
+        p0, p1 = st
+        suffix = cur[1]
+        for mi in range(18):
+            row = et[mi]
+            prev_st = (row[p0], row[p1])
+            cand_seq = simplify_moves([MOVES[inv_m[mi]]] + suffix)
+            cand_cost = len(cand_seq)
+            cand_lex = " ".join(cand_seq)
+            old = best.get(prev_st)
+            if old is None or cand_cost < old[0] or (cand_cost == old[0] and cand_lex < " ".join(old[1])):
+                best[prev_st] = (cand_cost, cand_seq)
+                heapq.heappush(pq, (cand_cost, cand_lex, prev_st))
+
+    assert len(best) == 528, f"Cross-1 covered {len(best)}/528 states"
+    _CROSS1_TABLE = {st: seq for st, (_, seq) in best.items()}
+    return _CROSS1_TABLE
+
+
+def _get_cross2_table() -> dict[tuple[int, int], list[str]]:
+    global _CROSS2_TABLE
+    if _CROSS2_TABLE is not None:
+        return _CROSS2_TABLE
+
+    # Single moves that never touch DF (edge 0) or DR (edge 1), plus 3-move triggers that extract FR while restoring DF & DR
+    raw_macros: list[list[str]] = [
+        [f"{f}{s}"] for f in ("U", "L", "B") for s in ("", "'", "2")
+    ] + [
+        alg.split()
+        for alg in (
+            "R U R'", "R U' R'", "R U2 R'",
+            "R' U R", "R' U' R", "R' U2 R",
+            "F' U' F", "F' U F", "F' U2 F",
+            "F U F'", "F U' F'", "F U2 F'",
+        )
+    ]
+    macros: list[tuple[list[str], list[int]]] = []
+    for seq in raw_macros:
+        fwd_e = _compose_edge_macro(seq)
+        assert fwd_e[0] == 0 and fwd_e[2] == 2, f"Cross-2 macro {seq} disturbs DF/DR"
+        inv_e = _compose_edge_macro(invert_moves(seq))
+        macros.append((seq, inv_e))
+
+    goal = (4, 6)  # DB at 2 orient 0, DL at 3 orient 0
+    best: dict[tuple[int, int], tuple[int, list[str]]] = {goal: (0, [])}
+    pq: list[tuple[int, str, tuple[int, int]]] = [(0, "", goal)]
+
+    while pq:
+        cost, lex, st = heapq.heappop(pq)
+        cur = best[st]
+        if cost > cur[0] or (cost == cur[0] and lex > " ".join(cur[1])):
+            continue
+        p2, p3 = st
+        suffix = cur[1]
+        for seq, inv_e in macros:
+            prev_st = (inv_e[p2], inv_e[p3])
+            cand_seq = simplify_moves(seq + suffix)
+            cand_cost = len(cand_seq)
+            cand_lex = " ".join(cand_seq)
+            old = best.get(prev_st)
+            if old is None or cand_cost < old[0] or (cand_cost == old[0] and cand_lex < " ".join(old[1])):
+                best[prev_st] = (cand_cost, cand_seq)
+                heapq.heappush(pq, (cand_cost, cand_lex, prev_st))
+
+    assert len(best) == 360, f"Cross-2 covered {len(best)}/360 states"
+    _CROSS2_TABLE = {st: seq for st, (_, seq) in best.items()}
+    return _CROSS2_TABLE
+
+
+def solve_cross1(state: str) -> list[str]:
+    poses = find_edge_poses(state)
+    return list(_get_cross1_table()[(poses[0], poses[1])])
+
+
+def solve_cross2(state: str) -> list[str]:
+    poses = find_edge_poses(state)
+    return list(_get_cross2_table()[(poses[2], poses[3])])
 
 
 # ---------------------------------------------------------------------------
@@ -909,8 +1030,10 @@ def solve_stage(state: str) -> tuple[str, list[str]] | None:
     st = current_stage(state)
     if st is None:
         return None
-    if st == "Cross":
-        return "Cross", solve_cross(state)
+    if st == "Cross-1":
+        return "Cross-1", solve_cross1(state)
+    if st == "Cross-2":
+        return "Cross-2", solve_cross2(state)
     if st.startswith("F2L-"):
         slot = int(st.split("-")[1]) - 1
         return st, solve_f2l_slot(state, slot)

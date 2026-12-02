@@ -26,7 +26,8 @@ def _gen_chunk(args: tuple[int, int, int]) -> list[str]:
     start, count, shuffle_seed = args
     lines: list[str] = []
     # Warm tables once per worker
-    cube._get_cross_table()
+    cube._get_cross1_table()
+    cube._get_cross2_table()
     cube._get_f2l_tables()
     cube._get_oll_table()
     cube._get_pll_table()
@@ -88,14 +89,15 @@ def main():
     ap.add_argument("--cubes", type=int, default=200_000, help="number of training cubes")
     ap.add_argument("--seed_start", type=int, default=0, help="first training cube seed")
     ap.add_argument("--dev_cubes", type=int, default=500, help="number of held-out dev cubes")
-    ap.add_argument("--suffix", default="", help="suffix for cube-train<suffix>.jsonl")
+    ap.add_argument("--prefix", default="cube8", help="dataset name prefix")
+    ap.add_argument("--suffix", default="", help="suffix for <prefix>-train<suffix>.jsonl")
     ap.add_argument("--no_dev", action="store_true")
     ap.add_argument("--workers", type=int, default=8)
     args = ap.parse_args()
 
-    write_dataset(f"cube-train{args.suffix}", args.seed_start, args.cubes, args.workers, shuffle=True)
+    write_dataset(f"{args.prefix}-train{args.suffix}", args.seed_start, args.cubes, args.workers, shuffle=True)
     if not args.no_dev:
-        write_dataset("cube-dev", DEV_SEED_START, args.dev_cubes, min(args.workers, 4), shuffle=False)
+        write_dataset(f"{args.prefix}-dev", DEV_SEED_START, args.dev_cubes, min(args.workers, 4), shuffle=False)
 
 
 if __name__ == "__main__":
