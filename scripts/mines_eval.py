@@ -184,10 +184,10 @@ def compare_files(path_a: str, path_b: str):
     assert [r["seed"] for r in ga] == [r["seed"] for r in gb], "seed mismatch"
     va = [float(r["won"]) for r in ga]
     vb = [float(r["won"]) for r in gb]
-    diff, ci, p = paired_diff_test(va, vb)  # paired_diff_test(a, b) = mean(b - a)
+    diff, se, p = paired_diff_test(va, vb)  # mean(b - a)
     print(
         f"win_rate: A={100*sum(va)/len(va):5.1f}% -> B={100*sum(vb)/len(vb):5.1f}% | "
-        f"diff {100*diff:+.2f}pp +/- {100*ci:.2f}pp (p={p:.4g})"
+        f"B-A {100*diff:+.2f}pp +/- {196*se:.2f}pp (95% CI, p={p:.4g})"
     )
 
 

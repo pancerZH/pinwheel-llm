@@ -6,7 +6,7 @@ disjoint from both train and dev):
      stage tag and legal moves that complete that stage without disturbing any earlier solved stage.
   2. Retry-allowed solve rate (analysis metric): continues feeding the updated cube state up to --max_calls total calls
      (default 15) to measure whether the model can recover from stage errors and still solve the cube.
-  3. Isolated per-stage accuracy: tests each of the 7 CFOP stages directly on teacher-reached states so later stages
+  3. Isolated per-stage accuracy: tests each of the 8 CFOP stages directly on teacher-reached states so later stages
      (F2L / OLL / PLL) are measured without conditioning on earlier stages succeeding.
 
     uv run python scripts/cube_eval.py ckpt/8a-cube-200k.pt
@@ -267,10 +267,10 @@ def compare_files(path_a: str, path_b: str):
     for metric in ("strict_solved", "retry_solved"):
         va = [float(r[metric]) for r in ca]
         vb = [float(r[metric]) for r in cb]
-        diff, ci, p = paired_diff_test(vb, va)
+        diff, se, p = paired_diff_test(va, vb)  # mean(b - a)
         print(
             f"{metric:14s}: A={100*sum(va)/len(va):5.1f}% -> B={100*sum(vb)/len(vb):5.1f}% | "
-            f"diff {100*diff:+.2f}pp +/- {100*ci:.2f}pp (p={p:.4g})"
+            f"B-A {100*diff:+.2f}pp +/- {196*se:.2f}pp (95% CI, p={p:.4g})"
         )
 
 
