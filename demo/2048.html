@@ -1081,7 +1081,7 @@
       <div class="card">
         <div class="card-head">
           <h2 data-i18n="model_title">模型权重（本地运行）</h2>
-          <span class="meta" id="runtime-badge">WebAssembly</span>
+          <span class="meta" id="runtime-badge">WebGPU / WASM</span>
         </div>
 
         <div class="model-grid" id="model-grid">
@@ -1169,7 +1169,7 @@
     <div>
       <h3 data-i18n="about_title">关于这个 50M 模型</h3>
       <p data-i18n="about_p1">
-        底座是 <a href="https://github.com/pancerZH/pinwheel-llm">pinwheel-llm</a> 从零预训练的 50.7M 参数 Llama 式英文语言模型（10 层、宽 640、QK-Norm、tied embeddings），再在 468 万条深度 3 Expectimax 老师的一步前瞻决策上监督微调 1 遍；微调时每步同时复习 8×1024 个预训练文本 token（损失权重 0.1），所以下棋不受影响，它也仍能写通顺的英文（val BPB 1.117；不复习时为 9.65，只会输出方向词）。推理完全在你浏览器的 CPU 上通过 WebAssembly（<a href="https://github.com/ngxson/wllama">wllama</a> / llama.cpp）完成，不上传任何数据。
+        底座是 <a href="https://github.com/pancerZH/pinwheel-llm">pinwheel-llm</a> 从零预训练的 50.7M 参数 Llama 式英文语言模型（10 层、宽 640、QK-Norm、tied embeddings），再在 468 万条深度 3 Expectimax 老师的一步前瞻决策上监督微调 1 遍；微调时每步同时复习 8×1024 个预训练文本 token（损失权重 0.1），所以下棋不受影响，它也仍能写通顺的英文（val BPB 1.117；不复习时为 9.65，只会输出方向词）。推理完全在你的浏览器本地通过 WebGPU / WebAssembly（<a href="https://github.com/ngxson/wllama">wllama</a> / llama.cpp）完成，不上传任何数据。
       </p>
       <p data-i18n="about_p2">
         权重下载：<a href="models/pinwheel-50m-2048-q4_0.gguf">q4_0 (31.5 MB)</a> ·
@@ -1257,13 +1257,16 @@ const I18N = {
     inspector_title: '模型实际读到的文本（一步前瞻）',
     inspector_note: '这个模型本质上是个 50M 参数的纯文本语言模型：每格用 1 个字母表示指数（<code>a</code>=空, <code>b</code>=2, …, <code>l</code>=2048），并把四个方向走一步后的局面拼进提示，让模型输出下一个 token（<code>up</code> / <code>down</code> / <code>left</code> / <code>right</code>），非法方向会被屏蔽。',
     about_title: '关于这个 50M 模型',
-    about_p1: '底座是 <a href="https://github.com/pancerZH/pinwheel-llm">pinwheel-llm</a> 从零预训练的 50.7M 参数 Llama 式英文语言模型（10 层、宽 640、QK-Norm、tied embeddings），再在 468 万条深度 3 Expectimax 老师的一步前瞻决策上监督微调 1 遍；微调时每步同时复习 8×1024 个预训练文本 token（损失权重 0.1），所以下棋不受影响，它也仍能写通顺的英文（val BPB 1.117；不复习时为 9.65，只会输出方向词）。推理完全在你浏览器的 CPU 上通过 WebAssembly（<a href="https://github.com/ngxson/wllama">wllama</a> / llama.cpp）完成，不上传任何数据。',
+    about_p1: '底座是 <a href="https://github.com/pancerZH/pinwheel-llm">pinwheel-llm</a> 从零预训练的 50.7M 参数 Llama 式英文语言模型（10 层、宽 640、QK-Norm、tied embeddings），再在 468 万条深度 3 Expectimax 老师的一步前瞻决策上监督微调 1 遍；微调时每步同时复习 8×1024 个预训练文本 token（损失权重 0.1），所以下棋不受影响，它也仍能写通顺的英文（val BPB 1.117；不复习时为 9.65，只会输出方向词）。推理完全在你的浏览器本地通过 WebGPU / WebAssembly（<a href="https://github.com/ngxson/wllama">wllama</a> / llama.cpp）完成，不上传任何数据。',
     about_p2: '权重下载：<a href="models/pinwheel-50m-2048-q4_0.gguf">q4_0 (31.5 MB)</a> · <a href="models/pinwheel-50m-2048-q8_0.gguf">q8_0 (54.2 MB)</a>（Apache-2.0）。预训练数据：FineWeb-Edu、Cosmopedia v2、FineMath（ODC-By 1.0）；对局数据由本仓库位棋盘模拟器与 Expectimax 老师合成。wllama 与 coi-serviceworker 协议见 <a href="LICENSES.txt">LICENSES.txt</a>。',
     bench_title: '量化前后实测（400 局）',
     th_model: '版本', th_size: '体积', th_mean: '均分',
     downloading: (m, pct) => `正在下载 ${m}：${pct}%`,
     loading_wasm: (m) => `正在初始化 ${m}…`,
-    loaded: (m, sec, th) => `${m} 已就绪（加载 ${sec}s · ${th} 线程）`,
+    fallback_cpu: (m) => `WebGPU 初始化失败，正在回退 WASM CPU 加载 ${m}…`,
+    loaded_gpu: (m, sec) => `${m} 已就绪（WebGPU · 加载 ${sec}s）`,
+    loaded_cpu: (m, sec, th) => `${m} 已就绪（WASM CPU · 加载 ${sec}s · ${th} 线程）`,
+    loaded_cpu_fallback: (m, sec, th) => `${m} 已就绪（已回退 WASM CPU · 加载 ${sec}s · ${th} 线程）`,
     thinking: '推理中…',
     step_timing: (ms, toks) => `本步 ${ms} ms · 读入 ${toks} tokens`,
     threads_fmt: (n) => `${n} 线程`,
@@ -1295,13 +1298,16 @@ const I18N = {
     inspector_title: 'Exact Text Prompt Seen by the Model (1-Step Lookahead)',
     inspector_note: 'This is a plain 50M-parameter text language model: each cell is one letter token (<code>a</code>=empty, <code>b</code>=2, …, <code>l</code>=2048), followed by the four one-move lookahead boards. It predicts one direction token (<code>up</code> / <code>down</code> / <code>left</code> / <code>right</code>), with illegal moves masked.',
     about_title: 'About This 50M Model',
-    about_p1: 'Built on a 50.7M Llama-style English LM trained from scratch in <a href="https://github.com/pancerZH/pinwheel-llm">pinwheel-llm</a> (10 layers, width 640, QK-Norm, tied embeddings), then fine-tuned for 1 pass on 4.68M one-move lookahead decisions from a depth-3 expectimax teacher. Each step also replays 8×1024 tokens of pretraining text (loss weight 0.1), so it plays just as well and still writes fluent English (val BPB 1.117, against 9.65 without replay, when it only outputs move words). Runs 100% locally on your CPU via WebAssembly (<a href="https://github.com/ngxson/wllama">wllama</a> / llama.cpp).',
+    about_p1: 'Built on a 50.7M Llama-style English LM trained from scratch in <a href="https://github.com/pancerZH/pinwheel-llm">pinwheel-llm</a> (10 layers, width 640, QK-Norm, tied embeddings), then fine-tuned for 1 pass on 4.68M one-move lookahead decisions from a depth-3 expectimax teacher. Each step also replays 8×1024 tokens of pretraining text (loss weight 0.1), so it plays just as well and still writes fluent English (val BPB 1.117, against 9.65 without replay, when it only outputs move words). Runs 100% locally in your browser via WebGPU / WebAssembly (<a href="https://github.com/ngxson/wllama">wllama</a> / llama.cpp).',
     about_p2: 'Weights: <a href="models/pinwheel-50m-2048-q4_0.gguf">q4_0 (31.5 MB)</a> · <a href="models/pinwheel-50m-2048-q8_0.gguf">q8_0 (54.2 MB)</a> (Apache-2.0). Pretrained on FineWeb-Edu, Cosmopedia v2, FineMath (ODC-By 1.0); game data generated by our bitboard simulator and expectimax teacher. Third-party licenses in <a href="LICENSES.txt">LICENSES.txt</a>.',
     bench_title: 'Quantization Eval (400 Games)',
     th_model: 'Quant', th_size: 'Size', th_mean: 'Mean',
     downloading: (m, pct) => `Downloading ${m}: ${pct}%`,
     loading_wasm: (m) => `Initializing ${m}…`,
-    loaded: (m, sec, th) => `${m} ready (${sec}s · ${th} thread${th === 1 ? '' : 's'})`,
+    fallback_cpu: (m) => `WebGPU failed, falling back to WASM CPU for ${m}…`,
+    loaded_gpu: (m, sec) => `${m} ready (WebGPU · ${sec}s)`,
+    loaded_cpu: (m, sec, th) => `${m} ready (WASM CPU · ${sec}s · ${th} thread${th === 1 ? '' : 's'})`,
+    loaded_cpu_fallback: (m, sec, th) => `${m} ready (WASM CPU fallback · ${sec}s · ${th} thread${th === 1 ? '' : 's'})`,
     thinking: 'Thinking…',
     step_timing: (ms, toks) => `${ms} ms · ${toks} prompt tokens`,
     threads_fmt: (n) => `${n} thread${n === 1 ? '' : 's'}`,
@@ -1337,9 +1343,7 @@ function applyLang(l) {
     if (typeof dict[k] === 'string') el.innerHTML = dict[k];
   });
   if (lastLoadInfo && loadedModel === selectedModel()) {
-    setStatus('ready', dict.loaded(lastLoadInfo.model, lastLoadInfo.sec, lastLoadInfo.threads));
-    $('runtime-badge').textContent = `WASM · ${dict.threads_fmt(lastLoadInfo.threads)}`;
-    $('threads-text').textContent = `${lastLoadInfo.model} · ${dict.threads_fmt(lastLoadInfo.threads)}`;
+    renderRuntimeStatus(lastLoadInfo);
   }
   updateAutoButton();
   if (lastDecision) renderProbs(lastDecision);
@@ -1683,6 +1687,59 @@ function setStatus(state, text) {
   $('status-text').textContent = text;
 }
 
+function renderRuntimeStatus(info) {
+  const dict = I18N[lang];
+  if (info.backend === 'webgpu') {
+    setStatus('ready', dict.loaded_gpu(info.model, info.sec));
+    $('runtime-badge').textContent = 'WebGPU';
+    $('threads-text').textContent = `${info.model} · WebGPU`;
+  } else {
+    setStatus('ready', info.fallback
+      ? dict.loaded_cpu_fallback(info.model, info.sec, info.threads)
+      : dict.loaded_cpu(info.model, info.sec, info.threads));
+    $('runtime-badge').textContent = `WASM CPU · ${dict.threads_fmt(info.threads)}`;
+    $('threads-text').textContent = `${info.model} · WASM CPU · ${dict.threads_fmt(info.threads)}`;
+  }
+}
+
+async function canTryWebGPU() {
+  if (!navigator.gpu || !WebAssembly.Suspending) return false;
+  try {
+    const adapter = await navigator.gpu.requestAdapter();
+    return !!adapter;
+  } catch {
+    return false;
+  }
+}
+
+async function loadWithBackend(model, useGPU, onProgress) {
+  if (wllama) {
+    try { await wllama.exit(); } catch {}
+    wllama = null;
+  }
+  let usedWebGPU = false;
+  const opts = useGPU
+    ? {
+        suppressNativeLog: false,
+        logger: {
+          debug: (...a) => { if (/WebGPU model buffer size|using device WebGPU/i.test(a.join(' '))) usedWebGPU = true; },
+          log: () => {},
+          warn: () => {},
+          error: (...a) => console.error(...a),
+        },
+      }
+    : { suppressNativeLog: true };
+  wllama = new Wllama({ default: './wllama/wllama.wasm' }, opts);
+  await wllama.loadModelFromUrl(`./models/pinwheel-50m-2048-${model}.gguf`, {
+    n_ctx: N_CTX,
+    n_batch: N_CTX,
+    n_gpu_layers: useGPU ? 99 : 0,
+    warmup: true,
+    progressCallback: onProgress,
+  });
+  return usedWebGPU;
+}
+
 async function ensureModel(model) {
   if (loadedModel === model && wllama) return;
   if (loadingPromise) return loadingPromise;
@@ -1694,33 +1751,36 @@ async function ensureModel(model) {
     fill.style.width = '0%';
     setStatus('busy', dict.loading_wasm(model));
     try {
-      if (wllama) {
-        await wllama.exit();
-        wllama = null;
-      }
       loadedModel = null;
-      wllama = new Wllama({ default: './wllama/wllama.wasm' }, { suppressNativeLog: true });
       const t0 = performance.now();
-      await wllama.loadModelFromUrl(`./models/pinwheel-50m-2048-${model}.gguf`, {
-        n_ctx: N_CTX,
-        n_batch: N_CTX,
-        n_gpu_layers: 0,
-        warmup: true,
-        progressCallback: ({ loaded, total }) => {
-          if (total > 0) {
-            const pct = Math.min(100, Math.round(100 * loaded / total));
-            fill.style.width = `${pct}%`;
-            setStatus('busy', I18N[lang].downloading(model, pct));
-          }
-        },
-      });
+      const onProgress = ({ loaded, total }) => {
+        if (total > 0) {
+          const pct = Math.min(100, Math.round(100 * loaded / total));
+          fill.style.width = `${pct}%`;
+          setStatus('busy', pct < 100 ? I18N[lang].downloading(model, pct) : I18N[lang].loading_wasm(model));
+        }
+      };
+      let backend = 'cpu';
+      let fallback = false;
+      if (await canTryWebGPU()) {
+        try {
+          const usedWebGPU = await loadWithBackend(model, true, onProgress);
+          backend = usedWebGPU ? 'webgpu' : 'cpu';
+          if (!usedWebGPU) fallback = true;
+        } catch (gpuErr) {
+          console.warn('WebGPU init failed, falling back to WASM CPU:', gpuErr);
+          fallback = true;
+          setStatus('busy', I18N[lang].fallback_cpu(model));
+          await loadWithBackend(model, false, onProgress);
+        }
+      } else {
+        await loadWithBackend(model, false, onProgress);
+      }
       loadedModel = model;
       const sec = ((performance.now() - t0) / 1000).toFixed(1);
       const th = wllama.getNumThreads();
-      lastLoadInfo = { model, sec, threads: th };
-      setStatus('ready', I18N[lang].loaded(model, sec, th));
-      $('runtime-badge').textContent = `WASM · ${I18N[lang].threads_fmt(th)}`;
-      $('threads-text').textContent = `${model} · ${I18N[lang].threads_fmt(th)}`;
+      lastLoadInfo = { model, sec, threads: th, backend, fallback };
+      renderRuntimeStatus(lastLoadInfo);
     } catch (e) {
       loadedModel = null;
       setStatus('err', String(e.message || e));
