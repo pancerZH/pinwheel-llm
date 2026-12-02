@@ -58,10 +58,10 @@ class SFTConfig:
     replay_seqs: int = 0  # windows of it per step: their mean next-token loss, times replay_weight, joins the step's
     replay_len: int = 1024  # loss (itself the mean over the answer tokens), so token counts do not set the balance
     replay_weight: float = 1.0
-    aux_set: str = ""  # optional second SFT task trained jointly with its own mean-answer-token loss stream
-    aux_dev_set: str = ""  # optional held-out dev set for the auxiliary SFT task
-    aux_batch_size: int = 0  # examples per step from aux_set (defaults to batch_size when aux_set is set)
-    aux_weight: float = 1.0  # loss weight of aux_set's mean answer loss
+    aux_set: str = ""  # optional comma-separated auxiliary SFT task(s), each with its own mean-answer-token loss
+    aux_dev_set: str = ""  # optional comma-separated held-out dev set(s) for auxiliary tasks
+    aux_batch_size: str = ""  # comma-separated batch size(s) per aux task (defaults to batch_size)
+    aux_weight: str = "1.0"  # comma-separated loss weight(s) per aux task
     move_choice: bool = False  # 2048 moves: the loss is a 4-way softmax over the move tokens' logits (what play compares),
     # with no pull on the rest of the vocabulary and none on <|end|>
 
@@ -228,15 +228,28 @@ def main():
     while len(plan) < max_steps:
         plan += epoch_batches(train, cfg.batch_size, rng)
 
-    aux_train, aux_dev, aux_plan = None, None, []
+    aux_streams = []
     if cfg.aux_set:
-        aux_bs = cfg.aux_batch_size or cfg.batch_size
-        aux_train = encode(tok, load_set(cfg.aux_set))
-        aux_rng = np.random.default_rng(cfg.seed + 1000)
-        while len(aux_plan) < max_steps:
-            aux_plan += epoch_batches(aux_train, aux_bs, aux_rng)
-        if cfg.aux_dev_set:
-            aux_dev = encode(tok, load_set(cfg.aux_dev_set))
+        names = [s.strip() for s in cfg.aux_set.split(",") if s.strip()]
+        dev_names = [s.strip() for s in cfg.aux_dev_set.split(",")] if cfg.aux_dev_set else [""] * len(names)
+        if len(dev_names) == 1 and len(names) > 1:
+            dev_names = dev_names * len(names)
+        bs_vals = [int(s) for s in str(cfg.aux_batch_size).split(",") if s.strip()] if str(cfg.aux_batch_size).strip() else [cfg.batch_size] * len(names)
+        if len(bs_vals) == 1 and len(names) > 1:
+            bs_vals = bs_vals * len(names)
+        w_vals = [float(s) for s in str(cfg.aux_weight).split(",") if s.strip()] if str(cfg.aux_weight).strip() else [1.0] * len(names)
+        if len(w_vals) == 1 and len(names) > 1:
+            w_vals = w_vals * len(names)
+        assert len(dev_names) == len(names) and len(bs_vals) == len(names) and len(w_vals) == len(names)
+        for idx, (aname, dname, abs_, aw) in enumerate(zip(names, dev_names, bs_vals, w_vals)):
+            atrain = encode(tok, load_set(aname))
+            arng = np.random.default_rng(cfg.seed + 1000 + idx)
+            aplan = []
+            while len(aplan) < max_steps:
+                aplan += epoch_batches(atrain, abs_, arng)
+            adev = encode(tok, load_set(dname)) if dname else None
+            tag = "aux" if len(names) == 1 else f"aux{idx}"
+            aux_streams.append({"name": aname, "tag": tag, "train": atrain, "dev": adev, "plan": aplan, "bs": abs_, "w": aw})
     params = [p for p in model.parameters() if p.requires_grad]
     optimizers = make_optimizers(model, cfg)
 
@@ -247,7 +260,7 @@ def main():
         {"sft": asdict(cfg), "model": asdict(mcfg), "base_train": base["train_config"], "git": git_sha()}, indent=2))
     log = open(out / "log.jsonl", "a")
     autocast = torch.autocast("cuda", dtype=torch.bfloat16)
-    aux_info = f" + aux {cfg.aux_set} ({len(aux_train)} ex, bs {cfg.aux_batch_size or cfg.batch_size}, w {cfg.aux_weight})" if aux_train else ""
+    aux_info = "".join(f" + {s['tag']} {s['name']} ({len(s['train'])} ex, bs {s['bs']}, w {s['w']})" for s in aux_streams)
     print(f"run {run}: {len(train)} examples, {max_steps} steps of {cfg.batch_size} ({cfg.epochs} epochs){aux_info}, "
           f"{sum(p.numel() for p in params):,} trainable parameters")
 
@@ -265,8 +278,9 @@ def main():
     t_start = time.time()
     last_dev_loss = dev_loss()
     init_rec = {"dev_loss": last_dev_loss}
-    if aux_dev is not None:
-        init_rec["aux_dev_loss"] = dev_loss(aux_dev, is_aux=True)
+    for s in aux_streams:
+        if s["dev"] is not None:
+            init_rec[f"{s['tag']}_dev_loss"] = dev_loss(s["dev"], is_aux=True)
     record(step=0, **init_rec)
     for step in range(max_steps):
         frac = lr_frac(step, cfg, max_steps)
@@ -287,20 +301,21 @@ def main():
             (loss / n_answer).backward()  # the mean over the whole batch's answer tokens
             loss_sum += loss.detach()
             n_tokens += x.numel()
-        aux_loss_val = None
-        if aux_train is not None:
-            aux_rows = aux_plan[step]
-            n_aux = sum(len(aux_train[i][0]) - aux_train[i][1] for i in aux_rows)
+        aux_loss_vals = {}
+        for s in aux_streams:
+            atrain = s["train"]
+            aux_rows = s["plan"][step]
+            n_aux = sum(len(atrain[i][0]) - atrain[i][1] for i in aux_rows)
             aux_sum = torch.zeros((), device=device)
             for k in range(0, len(aux_rows), cfg.micro_batch):
                 chunk = aux_rows[k : k + cfg.micro_batch]
-                x, y = collate(aux_train, chunk, pad, device)
+                x, y = collate(atrain, chunk, pad, device)
                 with autocast:
                     aloss = answer_nll(model, x, y)
-                (cfg.aux_weight * aloss / n_aux).backward()
+                (s["w"] * aloss / n_aux).backward()
                 aux_sum += aloss.detach()
                 n_tokens += x.numel()
-            aux_loss_val = aux_sum.item() / n_aux
+            aux_loss_vals[f"{s['tag']}_loss"] = aux_sum.item() / n_aux
         replay_loss = None
         if replay:
             x, y = replay.random_batch(cfg.replay_seqs, cfg.replay_len, device)
@@ -313,9 +328,7 @@ def main():
             opt.step()
             opt.zero_grad(set_to_none=True)
         if step % 10 == 0:
-            extra = {}
-            if aux_loss_val is not None:
-                extra["aux_loss"] = aux_loss_val
+            extra = dict(aux_loss_vals)
             if replay_loss is not None:
                 extra["replay_loss"] = replay_loss.item()
             record(step=step, loss=loss_sum.item() / n_answer, **extra, lr_frac=frac, grad_norm=grad_norm.item(),
@@ -323,8 +336,9 @@ def main():
         if (step + 1) % cfg.eval_every == 0 or step + 1 == max_steps:
             last_dev_loss = dev_loss()
             eval_rec = {"dev_loss": last_dev_loss}
-            if aux_dev is not None:
-                eval_rec["aux_dev_loss"] = dev_loss(aux_dev, is_aux=True)
+            for s in aux_streams:
+                if s["dev"] is not None:
+                    eval_rec[f"{s['tag']}_dev_loss"] = dev_loss(s["dev"], is_aux=True)
             record(step=step + 1, **eval_rec)
 
     with autocast:
