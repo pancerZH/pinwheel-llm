@@ -4,8 +4,10 @@ Generalizes capacity_map.py to 4 tasks:
   1. First-order Taylor / Fisher sensitivity I = E[(g * w)^2] across block params (45.5M), 100 attention heads,
      17,280 SwiGLU MLP neurons, and 10 layers (exclusive %, shared %, unused %, 4x4 cosine matrix).
   2. Live surgical pruning verification: zeroes unused / each task's exclusive block parameters and re-measures
-     all 4 dev losses simultaneously.
-  3. Scaling-law language opportunity cost across 1 -> 2 -> 3 -> 4 tasks.
+     all 4 dev losses and the SFT tasks' teacher-forced exact match, next to a same-size random mask (control).
+  3. Scaling-law language opportunity cost across 1 -> 2 -> 3 -> 4 tasks: an UPPER BOUND (it counts the one-off SFT
+     optimisation tax as lost capacity too); only the differences between task counts are meaningful.
+See capacity_map.py for the caveats (per-example Fisher with --fisher_batch 1; near-zero-loss tasks).
 
     uv run python scripts/capacity_map4.py ckpt/9c-quad-fresh.pt --val_bpb 1.13
 """
@@ -21,13 +23,15 @@ import torch
 
 from pinwheel.data import TokenData
 from pinwheel.qa import load_set
-from pinwheel.sft import answer_nll, collate, encode
+from pinwheel.sft import encode
 from capacity_map import (
     _lang_sensitivity,
     _sft_sensitivity,
     cosine_sim,
     extract_unit_scores,
     load_ckpt,
+    random_mask_like,
+    sft_eval,
     top_energy_mask,
 )
 
@@ -79,13 +83,7 @@ def eval_four_losses(model, lang_batches, sft_map: dict[str, list], pad: int, mi
             ll += model(x, y).item()
     out = {"lang": ll / len(lang_batches)}
     for name, ex in sft_map.items():
-        tot, n = 0.0, 0
-        for k in range(0, len(ex), micro_batch):
-            x, y = collate(ex, list(range(k, min(k + micro_batch, len(ex)))), pad, device)
-            with autocast:
-                tot += answer_nll(model, x, y).item()
-            n += int((y != -100).sum().item())
-        out[name] = tot / n
+        out[name], out[f"{name}_em"] = sft_eval(model, ex, pad, micro_batch, device)
     return out
 
 
@@ -100,6 +98,7 @@ def main():
     ap.add_argument("--n_lang_seqs", type=int, default=64)
     ap.add_argument("--seq_len", type=int, default=512)
     ap.add_argument("--micro_batch", type=int, default=32)
+    ap.add_argument("--fisher_batch", type=int, default=1, help="examples per gradient in the sensitivity pass")
     ap.add_argument("--energy", type=float, default=0.90)
     ap.add_argument("--val_bpb", type=float, default=0.0)
     ap.add_argument("--base_bpb", type=float, default=1.014)
@@ -118,10 +117,10 @@ def main():
     print(f"Computing 4-task Taylor/Fisher importance on {args.ckpt} ...")
     s_map = {}
     l_map = {}
-    s_map["lang"], l_map["lang"] = _lang_sensitivity(model, args.lang_dir, args.n_lang_seqs, args.seq_len, min(8, args.micro_batch), args.device)
-    s_map["tiles"], l_map["tiles"] = _sft_sensitivity(model, tiles_ex, args.n_sft, args.micro_batch, pad, args.device)
-    s_map["cube"], l_map["cube"] = _sft_sensitivity(model, cube_ex, args.n_sft, args.micro_batch, pad, args.device)
-    s_map["mines"], l_map["mines"] = _sft_sensitivity(model, mines_ex, args.n_sft, args.micro_batch, pad, args.device)
+    fb = args.fisher_batch
+    s_map["lang"], l_map["lang"] = _lang_sensitivity(model, args.lang_dir, args.n_lang_seqs, args.seq_len, fb, args.device)
+    for t, ex in (("tiles", tiles_ex), ("cube", cube_ex), ("mines", mines_ex)):
+        s_map[t], l_map[t] = _sft_sensitivity(model, ex, args.n_sft, fb, pad, args.device)
     print(f"Baseline dev losses: lang={l_map['lang']:.4f} | tiles={l_map['tiles']:.4f} | cube={l_map['cube']:.5f} | mines={l_map['mines']:.5f}")
 
     block_names = [n for n, _ in model.named_parameters() if n.startswith("blocks.")]
@@ -161,7 +160,7 @@ def main():
     orig_state = copy.deepcopy({n: model.state_dict()[n] for n in block_names})
     base_eval = eval_four_losses(model, lang_batches, sft_eval_map, pad, args.micro_batch, args.device)
 
-    def test_prune(label: str, zero_mask: torch.Tensor):
+    def zero_and_eval(zero_mask: torch.Tensor):
         offset = 0
         with torch.no_grad():
             for n in block_names:
@@ -170,18 +169,22 @@ def main():
                 p.copy_(orig_state[n])
                 p[zero_mask[offset : offset + sz].view_as(p)] = 0.0
                 offset += sz
-        res = eval_four_losses(model, lang_batches, sft_eval_map, pad, args.micro_batch, args.device)
-        frac = 100.0 * zero_mask.sum().item() / zero_mask.numel()
-        print(
-            f"  Zero {label:11s} ({frac:5.1f}%): "
-            f"lang {res['lang']-base_eval['lang']:+.3f} | "
-            f"2048 {res['tiles']-base_eval['tiles']:+.3f} | "
-            f"cube {res['cube']-base_eval['cube']:+.4f} | "
-            f"mines {res['mines']-base_eval['mines']:+.4f}"
-        )
-        return res
+        return eval_four_losses(model, lang_batches, sft_eval_map, pad, args.micro_batch, args.device)
 
-    print("\n--- Live surgical pruning verification (delta dev loss) ---")
+    def test_prune(label: str, zero_mask: torch.Tensor):
+        res, ctl = zero_and_eval(zero_mask), zero_and_eval(random_mask_like(zero_mask))
+        frac = 100.0 * zero_mask.sum().item() / zero_mask.numel()
+        for tag, r in ((label, res), ("  random ctl", ctl)):
+            d = {t: r[t] - base_eval[t] for t in TASKS}
+            print(
+                f"  Zero {tag:12s} ({frac:5.1f}%): dloss lang {d['lang']:+.3f} | 2048 {d['tiles']:+.3f} | "
+                f"cube {d['cube']:+.4f} | mines {d['mines']:+.4f} || EM 2048 {100*r['tiles_em']:5.1f}% | "
+                f"cube {100*r['cube_em']:5.1f}% | mines {100*r['mines_em']:5.1f}%"
+            )
+        return {"masked": res, "random_control": ctl}
+
+    print("\n--- Live surgical pruning verification (delta dev loss, teacher-forced EM; base EM "
+          + " | ".join(f"{t} {100*base_eval[t + '_em']:.1f}%" for t in TASKS[1:]) + ") ---")
     prune_results = {"base": base_eval}
     any_active = p_masks["lang"] | p_masks["tiles"] | p_masks["cube"] | p_masks["mines"]
     prune_results["unused"] = test_prune("unused", ~any_active)
@@ -195,8 +198,9 @@ def main():
     sc_out = None
     if args.val_bpb > 0:
         sc_out = {}
-        print(f"\n--- Scaling-law language opportunity cost ({args.base_bpb} -> {args.two_bpb} -> {args.tri_bpb} -> {args.val_bpb}) ---")
-        for label, alpha in (("joint_ND_0.1024", 0.1024), ("pure_N_0.061", 0.061)):
+        print(f"\n--- Scaling-law language opportunity cost, UPPER BOUND ({args.base_bpb} -> {args.two_bpb} -> "
+              f"{args.tri_bpb} -> {args.val_bpb}; compare steps only) ---")
+        for label, alpha in (("upper_joint_0.1024", 0.1024), ("upper_pure_N_0.061", 0.061)):
             c2 = 100.0 * (1.0 - (args.two_bpb / args.base_bpb) ** (-1.0 / alpha))
             c3 = 100.0 * (1.0 - (args.tri_bpb / args.base_bpb) ** (-1.0 / alpha))
             c4 = 100.0 * (1.0 - (args.val_bpb / args.base_bpb) ** (-1.0 / alpha))

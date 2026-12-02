@@ -6,7 +6,7 @@ Standard Windows beginner rules:
     game begins with an open zero-region and an active deduction frontier.
   - Each step opens one unrevealed cell (coordinate like "d4", 2 tokens in tok8192); no flagging is required.
   - Board text uses '#' for unrevealed cells and '0'..'8' for revealed counts, with NO spaces between cells: in
-    tok8192 every cell is strictly 1 token (90 tokens for 9 lines + "Mines: 10\\n" ~ 105 tokens total), completely
+    tok8192 every cell is strictly 1 token (11 per row incl. "a:", 126 tokens for the whole board text), completely
     disjoint from 2048 (' a'..' p') and Rubik's cube (' W'/' Y'/...).
 
 Exact teacher (solve_step):

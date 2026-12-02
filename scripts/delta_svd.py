@@ -6,8 +6,14 @@ Zero-retraining geometric companion to capacity_map.py:
   - Computes Frobenius cosine similarity between dW_tiles and dW_cube, and subspace overlap between their top-k
     left/right singular subspaces.
   - Compares dW_tri against dW_tiles and dW_cube to see how the joint model combines the two task updates.
+  - With --ref_ckpt (another run of the 2048 task), cos(dW_tiles, dW_ref) is the same-task baseline: the updates here
+    are about as large as the weights themselves, so two runs of ONE task can already be far from parallel, and a
+    cosine near 0 between two tasks says little unless it is well below that baseline.
+Use single-task checkpoints trained the same way (both with or both without replay), or the deltas differ by more
+than their task. Subspace overlaps are printed next to their random baselines k/rows and k/cols per matrix.
 
-    uv run python scripts/delta_svd.py ckpt/4b-anneal-m2-10b.pt ckpt/7l-fresh-replay.pt ckpt/8b-cube8-200k.pt ckpt/8b-tri-fresh.pt
+    uv run python scripts/delta_svd.py ckpt/4b-anneal-m2-10b.pt ckpt/7d-after-fresh.pt ckpt/8b-cube8-200k.pt \
+        ckpt/8b-tri-fresh-w0.2.pt --ref_ckpt ckpt/7l-fresh-replay.pt
 """
 
 from __future__ import annotations
@@ -50,6 +56,7 @@ def main():
     ap.add_argument("tiles_ckpt")
     ap.add_argument("cube_ckpt")
     ap.add_argument("tri_ckpt", nargs="?", default="")
+    ap.add_argument("--ref_ckpt", default="", help="another 2048 run: the same-task cosine baseline")
     ap.add_argument("--top_k", type=int, default=32)
     ap.add_argument("--out", default="")
     args = ap.parse_args()
@@ -58,6 +65,7 @@ def main():
     wt = load_weights(args.tiles_ckpt)
     wc = load_weights(args.cube_ckpt)
     w3 = load_weights(args.tri_ckpt) if args.tri_ckpt else None
+    wr = load_weights(args.ref_ckpt) if args.ref_ckpt else None
 
     mats = [k for k, v in w0.items() if k.startswith("blocks.") and v.ndim == 2]
     per_mat = []
@@ -84,7 +92,12 @@ def main():
             "frob_cos_tc": float((dt * dc).sum().item() / (dt.norm().item() * dc.norm().item() + 1e-12)),
             "left_overlap_tc": subspace_overlap(ut, uc, args.top_k),
             "right_overlap_tc": subspace_overlap(vht.T, vhc.T, args.top_k),
+            "left_random": min(args.top_k, min_dim) / dt.shape[0],
+            "right_random": min(args.top_k, min_dim) / dt.shape[1],
         }
+        if wr is not None:
+            dr = wr[k] - w0[k]
+            rec["frob_cos_tr"] = float((dt * dr).sum().item() / (dt.norm().item() * dr.norm().item() + 1e-12))
         if w3 is not None:
             d3 = w3[k] - w0[k]
             _, s3, _ = torch.linalg.svd(d3, full_matrices=False)
@@ -99,15 +112,17 @@ def main():
     def mean(key):
         return sum(r[key] for r in per_mat) / len(per_mat)
 
-    print("\n=== Summary across 70 2D block matrices (d_model=640) ===")
+    d_model = w0["tok_emb.weight"].shape[1]
+    print(f"\n=== Summary across {len(per_mat)} 2D block matrices (d_model={d_model}) ===")
     print(
         f"  Relative ||dW||/||W0|| : 2048 {100*mean('rel_norm_tiles'):5.1f}% | Cube {100*mean('rel_norm_cube'):5.1f}%"
         + (f" | Tri {100*mean('rel_norm_tri'):5.1f}%" if w3 else "")
     )
     print(
-        f"  Effective rank (mean)  : 2048 {mean('erank_tiles'):5.1f} ({100*mean('erank_tiles')/640:4.1f}%) | "
-        f"Cube {mean('erank_cube'):5.1f} ({100*mean('erank_cube')/640:4.1f}%)"
-        + (f" | Tri {mean('erank_tri'):5.1f} ({100*mean('erank_tri')/640:4.1f}%)" if w3 else "")
+        f"  Effective rank (mean)  : 2048 {mean('erank_tiles'):5.1f} ({100*mean('erank_tiles')/mean('min_dim'):4.1f}%) | "
+        f"Cube {mean('erank_cube'):5.1f} ({100*mean('erank_cube')/mean('min_dim'):4.1f}%)"
+        + (f" | Tri {mean('erank_tri'):5.1f} ({100*mean('erank_tri')/mean('min_dim'):4.1f}%)" if w3 else "")
+        + f"  [% of mean min dim {mean('min_dim'):.0f}]"
     )
     print(
         f"  90%-energy rank (mean) : 2048 {mean('r90_tiles'):5.1f} | Cube {mean('r90_cube'):5.1f}"
@@ -116,14 +131,17 @@ def main():
     print(
         f"  2048 vs Cube geometry  : Frob cos {mean('frob_cos_tc'):+.4f} | "
         f"top-{args.top_k} subspace overlap L={mean('left_overlap_tc'):.3f} R={mean('right_overlap_tc'):.3f} "
-        f"(random baseline ~ {args.top_k/640:.3f})"
+        f"(random baselines L={mean('left_random'):.3f} R={mean('right_random'):.3f})"
     )
+    if wr is not None:
+        print(f"  Same-task baseline     : cos(dW_tiles, dW_ref)={mean('frob_cos_tr'):+.4f}  (two runs of the 2048 task)")
     if w3:
         print(f"  Tri alignment          : cos(dW_tri, dW_tiles)={mean('frob_cos_3t'):+.4f} | cos(dW_tri, dW_cube)={mean('frob_cos_3c'):+.4f}")
 
     # Per-layer summary
     print("\n--- Per-layer mean relative ||dW||/||W0|| (%) and Frob cos(T, C) ---")
-    for l in range(10):
+    n_layer = 1 + max(int(r["name"].split(".")[1]) for r in per_mat)
+    for l in range(n_layer):
         sub = [r for r in per_mat if r["name"].startswith(f"blocks.{l}.")]
         m = lambda key: sum(r[key] for r in sub) / len(sub)
         extra = f" | Tri {100*m('rel_norm_tri'):5.1f}% (cosT {m('frob_cos_3t'):+.2f}, cosC {m('frob_cos_3c'):+.2f})" if w3 else ""

@@ -5,9 +5,14 @@ Implements two complementary, zero-retraining measurements:
      - All transformer block parameters (45.5M) and full model (50.7M)
      - Structural units: 100 attention heads + 17,280 SwiGLU MLP neurons (plus per-layer breakdown)
      - Live pruning verification: actually zeroes the "unused" region (and task-exclusive regions) and re-measures
-       all three dev losses to confirm the map reflects real functional circuits.
-  2. Scaling-law equivalent capacity cost (opportunity cost on language): maps language val_bpb delta against M2
-     (1.014) using pinwheel-llm's own 5M-50M FineWeb-Edu scaling law (stage 1: BPB ~ N^-0.1024 joint, ~ N^-0.061
+       all three dev losses and the SFT tasks' teacher-forced exact match, each next to a random mask of the same
+       size (control): a region is only task-specific if zeroing it hurts that task more than the random control does.
+     With the default --fisher_batch 1 the squares are of per-example gradients (empirical Fisher). Caveat: a task at
+     near-zero loss (cube ~3e-5) has near-zero first-order gradients, so its map is the least reliable; the pruning
+     control and exact match are what check it.
+  2. Scaling-law equivalent capacity cost (opportunity cost on language): an UPPER BOUND that counts every bit of
+     language val_bpb rise against M2 (1.014) as lost parameters, though most of the 2-task rise is a one-off SFT
+     optimisation tax (8b 2x2 factorial); only differences between rows are meaningful. Uses pinwheel-llm's own 5M-50M FineWeb-Edu scaling law (stage 1: BPB ~ N^-0.1024 joint, ~ N^-0.061
      pure-param after subtracting stage 2's data slope).
 
     uv run python scripts/capacity_map.py ckpt/8b-tri-small-w1.pt --val_bpb 1.12
@@ -23,6 +28,7 @@ from pathlib import Path
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 
 from pinwheel.data import TokenData
 from pinwheel.model import GPT, GPTConfig
@@ -112,16 +118,37 @@ def eval_three_losses(model, lang_batches, tiles_ex, cube_ex, pad: int, micro_ba
             ll += model(x, y).item()
     ll /= len(lang_batches)
 
-    def _sft_eval(ex):
-        tot, n = 0.0, 0
-        for k in range(0, len(ex), micro_batch):
-            x, y = collate(ex, list(range(k, min(k + micro_batch, len(ex)))), pad, device)
-            with autocast:
-                tot += answer_nll(model, x, y).item()
-            n += int((y != -100).sum().item())
-        return tot / n
+    out = {"lang": ll}
+    for name, ex in (("tiles", tiles_ex), ("cube", cube_ex)):
+        out[name], out[f"{name}_em"] = sft_eval(model, ex, pad, micro_batch, device)
+    return out
 
-    return {"lang": ll, "tiles": _sft_eval(tiles_ex), "cube": _sft_eval(cube_ex)}
+
+@torch.no_grad()
+def sft_eval(model, ex, pad: int, micro_batch: int, device: str) -> tuple[float, float]:
+    """Mean answer-token loss, and teacher-forced exact match (the share of items whose every answer token is the
+    argmax): a loss near 0 (cube) moves a lot under any perturbation, so exact match is the comparable number."""
+    autocast = torch.autocast("cuda", dtype=torch.bfloat16) if device == "cuda" else torch.autocast("cpu", enabled=False)
+    tot, n, hit = 0.0, 0, 0
+    for k in range(0, len(ex), micro_batch):
+        x, y = collate(ex, list(range(k, min(k + micro_batch, len(ex)))), pad, device)
+        keep = y != -100
+        with autocast:
+            logits = F.linear(model.hidden(x)[keep], model.tok_emb.weight).float()
+        tot += F.cross_entropy(logits, y[keep], reduction="sum").item()
+        n += int(keep.sum())
+        bad = torch.zeros(len(x), dtype=torch.bool, device=x.device)
+        bad[keep.nonzero()[:, 0][logits.argmax(-1) != y[keep]]] = True
+        hit += int((~bad).sum())
+    return tot / n, hit / len(ex)
+
+
+def random_mask_like(mask: torch.Tensor, seed: int = 0) -> torch.Tensor:
+    """A uniformly random mask with as many True entries as `mask` (the pruning control)."""
+    g = torch.Generator().manual_seed(seed)
+    out = torch.zeros_like(mask)
+    out[torch.randperm(mask.numel(), generator=g)[: int(mask.sum())].to(mask.device)] = True
+    return out
 
 
 def top_energy_mask(vec: torch.Tensor, frac: float) -> torch.Tensor:
@@ -195,7 +222,7 @@ def scaling_law_cost(bpb_base: float, bpb_two: float | None, bpb_tri: float):
     """Translate language BPB increase into equivalent parameter fraction via stage 1-2 scaling slopes."""
     # Stage 1 (5M-50M, D ~ N): BPB ~ N^-0.1024; Stage 2 data slope (1B-4B): alpha_D ~ 0.041 -> pure-param alpha_N ~ 0.061
     out = {}
-    for label, alpha in (("joint_ND_alpha_0.1024", 0.1024), ("pure_N_alpha_0.061", 0.061)):
+    for label, alpha in (("upper_bound_joint_ND_alpha_0.1024", 0.1024), ("upper_bound_pure_N_alpha_0.061", 0.061)):
         rec = {}
         if bpb_two is not None:
             keep2 = (bpb_two / bpb_base) ** (-1.0 / alpha)
@@ -236,6 +263,7 @@ def main():
     ap.add_argument("--n_lang_seqs", type=int, default=64)
     ap.add_argument("--seq_len", type=int, default=512)
     ap.add_argument("--micro_batch", type=int, default=32)
+    ap.add_argument("--fisher_batch", type=int, default=1, help="examples per gradient in the sensitivity pass")
     ap.add_argument("--energy", type=float, default=0.90, help="cumulative Fisher energy threshold for core mask")
     ap.add_argument("--val_bpb", type=float, default=0.0, help="measured language val_bpb of this ckpt")
     ap.add_argument("--base_bpb", type=float, default=1.014, help="M2 base language val_bpb")
@@ -250,9 +278,9 @@ def main():
     cube_ex = encode(tok, load_set(args.cube_dev))[: args.n_sft]
 
     print(f"Computing Taylor/Fisher importance on {args.ckpt} ...")
-    s_lang, l_lang = _lang_sensitivity(model, args.lang_dir, args.n_lang_seqs, args.seq_len, min(8, args.micro_batch), args.device)
-    s_tiles, l_tiles = _sft_sensitivity(model, tiles_ex, args.n_sft, args.micro_batch, pad, args.device)
-    s_cube, l_cube = _sft_sensitivity(model, cube_ex, args.n_sft, args.micro_batch, pad, args.device)
+    s_lang, l_lang = _lang_sensitivity(model, args.lang_dir, args.n_lang_seqs, args.seq_len, args.fisher_batch, args.device)
+    s_tiles, l_tiles = _sft_sensitivity(model, tiles_ex, args.n_sft, args.fisher_batch, pad, args.device)
+    s_cube, l_cube = _sft_sensitivity(model, cube_ex, args.n_sft, args.fisher_batch, pad, args.device)
     print(f"Baseline dev losses: lang={l_lang:.4f} | tiles={l_tiles:.4f} | cube={l_cube:.5f}")
 
     # 1. Block-parameter level Venn (all blocks.* weights)
@@ -290,27 +318,30 @@ def main():
     orig_state = copy.deepcopy({n: model.state_dict()[n] for n in block_names})
     base_eval = eval_three_losses(model, lang_batches, tiles_ex[:256], cube_ex[:256], pad, args.micro_batch, args.device)
 
-    def test_prune(label: str, zero_mask: torch.Tensor):
+    def zero_and_eval(zero_mask: torch.Tensor):
         offset = 0
         with torch.no_grad():
             for n in block_names:
                 p = model.get_parameter(n)
                 sz = p.numel()
-                zm = zero_mask[offset : offset + sz].view_as(p)
                 p.copy_(orig_state[n])
-                p[zm] = 0.0
+                p[zero_mask[offset : offset + sz].view_as(p)] = 0.0
                 offset += sz
-        res = eval_three_losses(model, lang_batches, tiles_ex[:256], cube_ex[:256], pad, args.micro_batch, args.device)
-        frac = 100.0 * zero_mask.sum().item() / zero_mask.numel()
-        print(
-            f"  Zero {label:12s} ({frac:5.1f}% block params): "
-            f"lang {base_eval['lang']:.3f}->{res['lang']:.3f} ({res['lang']-base_eval['lang']:+.3f}) | "
-            f"2048 {base_eval['tiles']:.3f}->{res['tiles']:.3f} ({res['tiles']-base_eval['tiles']:+.3f}) | "
-            f"cube {base_eval['cube']:.4f}->{res['cube']:.4f} ({res['cube']-base_eval['cube']:+.4f})"
-        )
-        return res
+        return eval_three_losses(model, lang_batches, tiles_ex[:256], cube_ex[:256], pad, args.micro_batch, args.device)
 
-    print("\n--- Live pruning verification ---")
+    def test_prune(label: str, zero_mask: torch.Tensor):
+        res, ctl = zero_and_eval(zero_mask), zero_and_eval(random_mask_like(zero_mask))
+        frac = 100.0 * zero_mask.sum().item() / zero_mask.numel()
+        d = lambda r, k: r[k] - base_eval[k]
+        for tag, r in ((label, res), ("  random ctl", ctl)):
+            print(
+                f"  Zero {tag:12s} ({frac:5.1f}%): dloss lang {d(r, 'lang'):+.3f} | 2048 {d(r, 'tiles'):+.3f} | "
+                f"cube {d(r, 'cube'):+.4f} || EM 2048 {100*r['tiles_em']:5.1f}% | cube {100*r['cube_em']:5.1f}%"
+            )
+        return {"masked": res, "random_control": ctl}
+
+    print(f"\n--- Live pruning verification (base EM 2048 {100*base_eval['tiles_em']:.1f}% | "
+          f"cube {100*base_eval['cube_em']:.1f}%) ---")
     prune_results = {
         "base": base_eval,
         "unused": test_prune("unused", ~ml_p & ~mt_p & ~mc_p),
@@ -323,7 +354,8 @@ def main():
     sc_out = None
     if args.val_bpb > 0:
         sc_out = scaling_law_cost(args.base_bpb, args.two_bpb if args.two_bpb > 0 else None, args.val_bpb)
-        print(f"\n--- Scaling-law language opportunity cost (base {args.base_bpb} -> two {args.two_bpb} -> tri {args.val_bpb}) ---")
+        print(f"\n--- Scaling-law language opportunity cost, UPPER BOUND (base {args.base_bpb} -> two {args.two_bpb} -> "
+              f"tri {args.val_bpb}; the 2-task rise is mostly a one-off SFT tax, compare rows only) ---")
         for k, v in sc_out.items():
             print(
                 f"  {k}: 2-task cost {v.get('two_task_cost_pct', 0):.1f}% | "

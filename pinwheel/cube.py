@@ -11,12 +11,14 @@ CFOP solver has 8 deterministic stages (Cross split 2+2 so every stage has <= 52
   Cross-1 (DF+DR) -> Cross-2 (DB+DL) -> F2L-1 (FR) -> F2L-2 (FL) -> F2L-3 (BL) -> F2L-4 (BR) -> OLL -> PLL
 Every stage is backed by an exact lookup table verified at build time to cover 100% of reachable states without
 disturbing previously solved pieces:
-  - Cross-1: exact BFS table over all 528 states of (DF, DR).
-  - Cross-2: exact shortest-HTM Dijkstra table over all 360 states of (DB, DL) preserving DF and DR.
-  - F2L-1..4: exact shortest-HTM Dijkstra tables over all (corner_pose, edge_pose) states per slot using CFOP triggers
-    and empty-slot extractions that strictly preserve Cross and already solved slots.
-  - OLL: exact table over all 216 top-layer orientation states (pure <U,D,F,B,L,R>).
-  - PLL: exact table over all 288 top-layer permutation + AUF states (pure <U,D,F,B,L,R>).
+  - Cross-1: exact BFS table over all 528 states of (DF, DR) (truly shortest in HTM).
+  - Cross-2: Dijkstra table over all 360 states of (DB, DL), shortest among sequences built from the allowed macros
+    (U/L/B turns and R/F triggers that restore DF and DR), not the true HTM optimum.
+  - F2L-1..4: Dijkstra tables over all (corner_pose, edge_pose) states per slot, shortest among compositions of CFOP
+    triggers and empty-slot extractions that strictly preserve Cross and already solved slots.
+  - OLL: table over all 216 top-layer orientation states, shortest among compositions of the listed algorithms.
+  - PLL: table over all 288 top-layer permutation + AUF states (one algorithm with pre/post AUF each).
+Ties are broken lexicographically, so the teacher is a deterministic function of the state.
 """
 
 from __future__ import annotations
@@ -292,7 +294,8 @@ EDGE_SLOTS = (
     (_idx("U", 1, 0), _idx("L", 0, 1)),  # 11: UL (Y, O)
 )
 
-# 8 corner positions: each is (sticker_0, sticker_1, sticker_2) in clockwise order around the corner
+# 8 corner positions: each is (sticker_0, sticker_1, sticker_2), counter-clockwise around the corner seen from outside
+# (the reverse of Kociemba's order; only consistency across all corners matters for the twist invariant)
 # First 4 are D-layer F2L corners (FR, FL, BL, BR), primary sticker is D
 # Last 4 are U-layer corners (UFR, UFL, UBL, UBR), primary sticker is U
 CORNER_SLOTS = (
@@ -628,7 +631,7 @@ def solve_cross2(state: str) -> list[str]:
 
 
 # ---------------------------------------------------------------------------
-# Stage 2: F2L-1..4 exact shortest-HTM Dijkstra tables per slot
+# Stage 2: F2L-1..4 Dijkstra tables per slot (shortest over the trigger macros)
 # ---------------------------------------------------------------------------
 
 # Rotate a move string clockwise around U-D axis (y rotation: R->F, F->L, L->B, B->R)
@@ -789,7 +792,7 @@ def solve_f2l_slot(state: str, slot: int) -> list[str]:
 
 # Pure <U, D, F, B, L, R> OLL building blocks (strictly preserve F2L + Cross).
 # Includes classic 1-look pure-outer OLLs (Sune, Antisune, T, U, L, Pi, H, Headlights, FRUR'U'F', etc.).
-# Dijkstra over these generators (+ U/U'/U2) builds exact minimum-HTM pure-6-face solutions for all 216 OLL states.
+# Dijkstra over these generators (+ U/U'/U2) builds, for all 216 OLL states, the shortest (HTM) composition of them.
 _OLL_GENERATORS = (
     # OCLL (all 7 edges-oriented cases)
     "R U R' U R U2 R'",                                # OLL 27 (Sune)
