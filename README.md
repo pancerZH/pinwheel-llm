@@ -12,7 +12,7 @@ It does not depend on the vocabulary, but it does depend on the data, so compare
 
 **In-browser demo: <https://pancerzh.github.io/pinwheel-llm/demo/>** answers a question about a passage with a reading-QA model (M2 fine-tuned on SQuAD 2.0, Natural Questions and HotpotQA), quantized to 4 or 8 bits and run on your CPU by llama.cpp compiled to WebAssembly. The model (31.5 or 54 MB) is downloaded when you first ask. The weights are CC BY-SA 4.0, as the QA data is. It is built by `scripts/demo_site.py` from `demo/index.html`.
 
-**In-browser 2048 demo: <https://pancerzh.github.io/pinwheel-llm/2048/>** lets the best 2048 lookahead model (`7d-after-fresh`, 50.7M parameters) play 2048 live in your browser on your CPU via WebAssembly (`wllama`), in either `q4_0` (31.5 MB) or `q8_0` (54.2 MB), with 0.5s/step auto-play, single-step inspection and live move probabilities. The weights are Apache-2.0. It is built by `scripts/tiles_site.py` from `demo/2048.html`.
+**In-browser 2048 demo: <https://pancerzh.github.io/pinwheel-llm/2048/>** lets the best 2048 lookahead model (`7l-fresh-replay`, 50.7M parameters, which still writes normal English) play 2048 live in your browser on your CPU via WebAssembly (`wllama`), in either `q4_0` (31.5 MB) or `q8_0` (54.2 MB), with 0.5s/step auto-play, single-step inspection and live move probabilities. The weights are Apache-2.0. It is built by `scripts/tiles_site.py` from `demo/2048.html`.
 
 ## Quick start
 
@@ -284,10 +284,23 @@ Check published results before each experiment; where a reliable result exists, 
   - The prompt also shows the four boards each move would leave, computed by the program.
     - With the same 0.89M decisions, 14% becomes 75%.
     - With 4.7M fresh decisions it reaches 87% (4096: 52%, mean 54.2k, 81% of the teacher's score).
-    - Quantized to GGUF (`pinwheel.cpu export`, 400 games each): `q8_0` (54.2 MB) is lossless (mean 56.1k, 2048 90.5%, 4096 57.3%, 70 ms/move on 6 CPU threads); `q4_0` (31.5 MB) reaches 2048 in 91.3% of games with a modest endgame drop (mean 52.1k, 4096 47.8%, 8192 4.3% vs 7.5%, 36 ms/move on 6 CPU threads). Live in-browser demo at `/2048/`.
+    - Quantized to GGUF (`pinwheel.cpu export`, 400 games each): `q8_0` (54.2 MB) is lossless (mean 56.1k, 2048 90.5%, 4096 57.3%, 70 ms/move on 6 CPU threads); `q4_0` (31.5 MB) reaches 2048 in 91.3% of games with a modest endgame drop (mean 52.1k, 4096 47.8%, 8192 4.3% vs 7.5%, 36 ms/move on 6 CPU threads).
+    - The in-browser demo at `/2048/` runs the replay model below, quantized the same way. `q8_0` and `q4_0` reach 2048 in 92% and 90% of 400 games, with val BPB 1.117 and 1.133.
   - When the model writes those four boards itself, it gets them right 99.9% of the time, yet plays at only 56%.
     - The loss is averaged over the ~100 answer tokens, and the move is one of them.
     - Weighting the move's loss 20 times lifts it to 74% when the model writes the boards, and 80% when the program does.
+- ✅ **Keeping the language.** Fine-tuning on moves alone wrecks the language model. Val BPB goes from 1.014 to 9.65, and after any English prefix the model writes only move words. Measured with the 4.7M lookahead decisions, 1200 games paired by seed:
+
+  | | reach 2048 | reach 4096 | mean | val BPB | HellaSwag | move words per 1000 generated tokens |
+  |---|---|---|---|---|---|---|
+  | M2 (no 2048 training) | | | | 1.014 | 30.9 | 1.4 |
+  | full fine-tuning | 90% | 52% | 54.0k | 9.65 | 25.6 | 986 |
+  | **full fine-tuning + replay** | **91%** | **54%** | **53.6k** | **1.117** | **28.7** | **1.2** |
+  | LoRA r64, frozen M2 | 82% | 36% | 43.1k | 6.14 | 25.7 | 526 |
+
+  - **Replay.** Every step also trains on 8 × 1024 tokens of pretraining text. Its mean loss is weighted 0.1 against the moves' mean loss (`sft --replay_data --replay_weight`). Play is unchanged, and the text it writes is fluent again. With 0.89M decisions, weight 1 costs play (58% against 75%), while 0.1 and 0.01 do not and keep BPB at 1.10 and 1.15. The two gradients are nearly orthogonal (cosine about 0), so a light pull on the language keeps it in place.
+  - **Adapters** (`pinwheel/adapters.py`) forget too. With 0.89M decisions, LoRA reaches 2048 in 12/27/39% of games at r 4/16/64, against 75% for full fine-tuning. A side network beside the frozen trunk learns nothing. With 4.7M decisions, r64 gets to 82%. Its one advantage is the switch: with the adapter off, the model is M2 again.
+  - Training on the four move tokens only (a 4-way softmax, `--move_choice`) more than halves the forgetting but does not stop it: BPB 3.38, and the free text is word salad.
 - ✅ **Why language pretraining helps a board game.** M2 against the same model from random init:
   - **The gap is real and lasting.** With 0.89M decisions and 1 pass: mean 12.6k against 8.8k, 2048 in 14% against 2%. Training 3 times longer does not close it. With 9.4M fresh decisions it shrinks to 41.9k against 36.1k but stays.
   - **1B tokens of pretraining give all of it.** Checkpoints at 1, 2, 4, 8 and 10B tokens play alike (val BPB 1.061 → 0.984).

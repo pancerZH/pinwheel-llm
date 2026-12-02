@@ -1,7 +1,7 @@
 """Assemble the in-browser 2048 demo (demo/2048.html) into runs/2048/, ready to publish as a static site.
 
-    uv run python scripts/tiles_site.py --run 7d-after-fresh        # needs runs/gguf/<run>-{q4_0,q8_0}.gguf
-    uv run python scripts/tiles_site.py --run 7d-after-fresh --serve 8000
+    uv run python scripts/tiles_site.py --run 7l-fresh-replay        # needs runs/gguf/<run>-{q4_0,q8_0}.gguf
+    uv run python scripts/tiles_site.py --run 7l-fresh-replay --serve 8000
 
 Copies the page, the two GGUF files, wllama (llama.cpp in WebAssembly) and coi-serviceworker (adds the cross-origin
 isolation headers a static host cannot send, so wllama can use threads), both fetched with npm pack at pinned versions,
