@@ -1075,7 +1075,7 @@
               <span class="m-size">31.5 MB</span>
             </div>
             <div class="m-desc" data-i18n="q4_desc">更快更小，默认推荐</div>
-            <div class="m-stat">2048: 91% · 52.1k</div>
+            <div class="m-stat">2048: 90.0% · 54.4k</div>
           </label>
 
           <label class="model-opt" data-model="q8_0">
@@ -1085,7 +1085,7 @@
               <span class="m-size">54.2 MB</span>
             </div>
             <div class="m-desc" data-i18n="q8_desc">8 位量化，几乎无损</div>
-            <div class="m-stat">2048: 91% · 56.1k</div>
+            <div class="m-stat">2048: 92.5% · 54.7k</div>
           </label>
         </div>
 
@@ -1152,7 +1152,7 @@
     <div>
       <h3 data-i18n="about_title">关于这个 50M 模型</h3>
       <p data-i18n="about_p1">
-        底座是 <a href="https://github.com/pancerZH/pinwheel-llm">pinwheel-llm</a> 从零预训练的 50.7M 参数 Llama 式英文语言模型（10 层、宽 640、QK-Norm、tied embeddings），再在 468 万条深度 3 Expectimax 老师的一步前瞻决策上监督微调 1 遍。推理完全在你浏览器的 CPU 上通过 WebAssembly（<a href="https://github.com/ngxson/wllama">wllama</a> / llama.cpp）完成，不上传任何数据。
+        底座是 <a href="https://github.com/pancerZH/pinwheel-llm">pinwheel-llm</a> 从零预训练的 50.7M 参数 Llama 式英文语言模型（10 层、宽 640、QK-Norm、tied embeddings），再在 468 万条深度 3 Expectimax 老师的一步前瞻决策上监督微调 1 遍；微调时每步同时复习 8×1024 个预训练文本 token（损失权重 0.1），所以下棋不受影响，它也仍能写通顺的英文（val BPB 1.117；不复习时为 9.65，只会输出方向词）。推理完全在你浏览器的 CPU 上通过 WebAssembly（<a href="https://github.com/ngxson/wllama">wllama</a> / llama.cpp）完成，不上传任何数据。
       </p>
       <p data-i18n="about_p2">
         权重下载：<a href="models/pinwheel-50m-2048-q4_0.gguf">q4_0 (31.5 MB)</a> ·
@@ -1178,26 +1178,26 @@
           <tr>
             <td>bf16</td>
             <td>194 MB</td>
-            <td>54,233</td>
-            <td>87.3%</td>
-            <td>52.5%</td>
-            <td>7.5%</td>
+            <td>54,022</td>
+            <td>91.5%</td>
+            <td>54.3%</td>
+            <td>5.8%</td>
           </tr>
           <tr>
             <td>q8_0</td>
             <td>54.2 MB</td>
-            <td>56,130</td>
-            <td>90.5%</td>
-            <td>57.3%</td>
-            <td>6.0%</td>
+            <td>54,665</td>
+            <td>92.5%</td>
+            <td>54.5%</td>
+            <td>5.5%</td>
           </tr>
           <tr>
             <td>q4_0</td>
             <td>31.5 MB</td>
-            <td>52,078</td>
-            <td>91.3%</td>
-            <td>47.8%</td>
-            <td>4.3%</td>
+            <td>54,370</td>
+            <td>90.0%</td>
+            <td>52.0%</td>
+            <td>6.5%</td>
           </tr>
         </tbody>
       </table>
@@ -1238,7 +1238,7 @@ const I18N = {
     inspector_title: '模型实际读到的文本（一步前瞻）',
     inspector_note: '这个模型本质上是个 50M 参数的纯文本语言模型：每格用 1 个字母表示指数（<code>a</code>=空, <code>b</code>=2, …, <code>l</code>=2048），并把四个方向走一步后的局面拼进提示，让模型输出下一个 token（<code>up</code> / <code>down</code> / <code>left</code> / <code>right</code>），非法方向会被屏蔽。',
     about_title: '关于这个 50M 模型',
-    about_p1: '底座是 <a href="https://github.com/pancerZH/pinwheel-llm">pinwheel-llm</a> 从零预训练的 50.7M 参数 Llama 式英文语言模型（10 层、宽 640、QK-Norm、tied embeddings），再在 468 万条深度 3 Expectimax 老师的一步前瞻决策上监督微调 1 遍。推理完全在你浏览器的 CPU 上通过 WebAssembly（<a href="https://github.com/ngxson/wllama">wllama</a> / llama.cpp）完成，不上传任何数据。',
+    about_p1: '底座是 <a href="https://github.com/pancerZH/pinwheel-llm">pinwheel-llm</a> 从零预训练的 50.7M 参数 Llama 式英文语言模型（10 层、宽 640、QK-Norm、tied embeddings），再在 468 万条深度 3 Expectimax 老师的一步前瞻决策上监督微调 1 遍；微调时每步同时复习 8×1024 个预训练文本 token（损失权重 0.1），所以下棋不受影响，它也仍能写通顺的英文（val BPB 1.117；不复习时为 9.65，只会输出方向词）。推理完全在你浏览器的 CPU 上通过 WebAssembly（<a href="https://github.com/ngxson/wllama">wllama</a> / llama.cpp）完成，不上传任何数据。',
     about_p2: '权重下载：<a href="models/pinwheel-50m-2048-q4_0.gguf">q4_0 (31.5 MB)</a> · <a href="models/pinwheel-50m-2048-q8_0.gguf">q8_0 (54.2 MB)</a>（Apache-2.0）。预训练数据：FineWeb-Edu、Cosmopedia v2、FineMath（ODC-By 1.0）；对局数据由本仓库位棋盘模拟器与 Expectimax 老师合成。wllama 与 coi-serviceworker 协议见 <a href="LICENSES.txt">LICENSES.txt</a>。',
     bench_title: '量化前后实测（400 局）',
     th_model: '版本', th_size: '体积', th_mean: '均分',
@@ -1274,7 +1274,7 @@ const I18N = {
     inspector_title: 'Exact Text Prompt Seen by the Model (1-Step Lookahead)',
     inspector_note: 'This is a plain 50M-parameter text language model: each cell is one letter token (<code>a</code>=empty, <code>b</code>=2, …, <code>l</code>=2048), followed by the four one-move lookahead boards. It predicts one direction token (<code>up</code> / <code>down</code> / <code>left</code> / <code>right</code>), with illegal moves masked.',
     about_title: 'About This 50M Model',
-    about_p1: 'Built on a 50.7M Llama-style English LM trained from scratch in <a href="https://github.com/pancerZH/pinwheel-llm">pinwheel-llm</a> (10 layers, width 640, QK-Norm, tied embeddings), then fine-tuned for 1 pass on 4.68M one-move lookahead decisions from a depth-3 expectimax teacher. Runs 100% locally on your CPU via WebAssembly (<a href="https://github.com/ngxson/wllama">wllama</a> / llama.cpp).',
+    about_p1: 'Built on a 50.7M Llama-style English LM trained from scratch in <a href="https://github.com/pancerZH/pinwheel-llm">pinwheel-llm</a> (10 layers, width 640, QK-Norm, tied embeddings), then fine-tuned for 1 pass on 4.68M one-move lookahead decisions from a depth-3 expectimax teacher. Each step also replays 8×1024 tokens of pretraining text (loss weight 0.1), so it plays just as well and still writes fluent English (val BPB 1.117, against 9.65 without replay, when it only outputs move words). Runs 100% locally on your CPU via WebAssembly (<a href="https://github.com/ngxson/wllama">wllama</a> / llama.cpp).',
     about_p2: 'Weights: <a href="models/pinwheel-50m-2048-q4_0.gguf">q4_0 (31.5 MB)</a> · <a href="models/pinwheel-50m-2048-q8_0.gguf">q8_0 (54.2 MB)</a> (Apache-2.0). Pretrained on FineWeb-Edu, Cosmopedia v2, FineMath (ODC-By 1.0); game data generated by our bitboard simulator and expectimax teacher. Third-party licenses in <a href="LICENSES.txt">LICENSES.txt</a>.',
     bench_title: 'Quantization Eval (400 Games)',
     th_model: 'Quant', th_size: 'Size', th_mean: 'Mean',
