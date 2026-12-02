@@ -62,6 +62,8 @@ class SFTConfig:
     aux_dev_set: str = ""  # optional comma-separated held-out dev set(s) for auxiliary tasks
     aux_batch_size: str = ""  # comma-separated batch size(s) per aux task (defaults to batch_size)
     aux_weight: str = "1.0"  # comma-separated loss weight(s) per aux task
+    gradnorm: float = 0.0  # > 0 enables dynamic GradNorm (Chen et al. 2018) over SFT tasks with asymmetry alpha
+    gradnorm_lr: float = 0.02  # multiplicative step size for GradNorm task weights
     move_choice: bool = False  # 2048 moves: the loss is a 4-way softmax over the move tokens' logits (what play compares),
     # with no pull on the rest of the vocabulary and none on <|end|>
 
@@ -282,6 +284,16 @@ def main():
         if s["dev"] is not None:
             init_rec[f"{s['tag']}_dev_loss"] = dev_loss(s["dev"], is_aux=True)
     record(step=0, **init_rec)
+
+    # Optional GradNorm over the SFT task streams (main + aux); replay stays anchored at replay_weight.
+    use_gn = cfg.gradnorm > 0 and len(aux_streams) > 0
+    gn_n = 1 + len(aux_streams)
+    gn_sum = 1.0 + sum(s["w"] for s in aux_streams)
+    gn_w = [gn_sum / gn_n] * gn_n if use_gn else [1.0] + [s["w"] for s in aux_streams]
+    gn_ema = [None] * gn_n
+    gn_l0 = [None] * gn_n
+    gn_ref = model.blocks[-1].mlp.w_down.weight
+
     for step in range(max_steps):
         frac = lr_frac(step, cfg, max_steps)
         for opt in optimizers:
@@ -298,24 +310,48 @@ def main():
             w = None if choices is not None else target_weights(train, chunk, y, cfg.final_weight)
             with autocast:
                 loss = answer_nll(model, x, y, w, choices)
-            (loss / n_answer).backward()  # the mean over the whole batch's answer tokens
+            (gn_w[0] * loss / n_answer).backward()  # the weighted mean over the whole batch's answer tokens
             loss_sum += loss.detach()
             n_tokens += x.numel()
+        main_loss_val = loss_sum.item() / n_answer
+        gn_norms = [gn_ref.grad.detach().float().norm().item()] if use_gn else []
         aux_loss_vals = {}
-        for s in aux_streams:
+        task_losses = [main_loss_val]
+        for ti, s in enumerate(aux_streams, start=1):
             atrain = s["train"]
             aux_rows = s["plan"][step]
             n_aux = sum(len(atrain[i][0]) - atrain[i][1] for i in aux_rows)
             aux_sum = torch.zeros((), device=device)
+            prev_g = gn_ref.grad.detach().clone() if use_gn else None
             for k in range(0, len(aux_rows), cfg.micro_batch):
                 chunk = aux_rows[k : k + cfg.micro_batch]
                 x, y = collate(atrain, chunk, pad, device)
                 with autocast:
                     aloss = answer_nll(model, x, y)
-                (s["w"] * aloss / n_aux).backward()
+                (gn_w[ti] * aloss / n_aux).backward()
                 aux_sum += aloss.detach()
                 n_tokens += x.numel()
-            aux_loss_vals[f"{s['tag']}_loss"] = aux_sum.item() / n_aux
+            if use_gn:
+                gn_norms.append((gn_ref.grad.detach() - prev_g).float().norm().item())
+            al_val = aux_sum.item() / n_aux
+            aux_loss_vals[f"{s['tag']}_loss"] = al_val
+            task_losses.append(al_val)
+        if use_gn:
+            for i, lv in enumerate(task_losses):
+                gn_ema[i] = lv if gn_ema[i] is None else 0.9 * gn_ema[i] + 0.1 * lv
+            if step == 20:
+                gn_l0 = [max(v, 1e-6) for v in gn_ema]
+            elif step > 20:
+                ratios = [gn_ema[i] / gn_l0[i] for i in range(gn_n)]
+                mean_r = sum(ratios) / gn_n
+                rel_rates = [r / max(mean_r, 1e-8) for r in ratios]
+                mean_g = sum(gn_norms) / gn_n
+                for i in range(gn_n):
+                    target_g = mean_g * (rel_rates[i] ** cfg.gradnorm)
+                    sign = 1.0 if gn_norms[i] > target_g else -1.0
+                    gn_w[i] = max(0.01, gn_w[i] * math.exp(-cfg.gradnorm_lr * sign))
+                cur_s = sum(gn_w)
+                gn_w = [wi * (gn_sum / cur_s) for wi in gn_w]
         replay_loss = None
         if replay:
             x, y = replay.random_batch(cfg.replay_seqs, cfg.replay_len, device)
@@ -329,9 +365,12 @@ def main():
             opt.zero_grad(set_to_none=True)
         if step % 10 == 0:
             extra = dict(aux_loss_vals)
+            if use_gn:
+                for i, wi in enumerate(gn_w):
+                    extra[f"w{i}"] = wi
             if replay_loss is not None:
                 extra["replay_loss"] = replay_loss.item()
-            record(step=step, loss=loss_sum.item() / n_answer, **extra, lr_frac=frac, grad_norm=grad_norm.item(),
+            record(step=step, loss=main_loss_val, **extra, lr_frac=frac, grad_norm=grad_norm.item(),
                    tok_per_s=round(n_tokens / (time.time() - t0)))
         if (step + 1) % cfg.eval_every == 0 or step + 1 == max_steps:
             last_dev_loss = dev_loss()
