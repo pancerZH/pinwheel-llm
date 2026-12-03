@@ -70,8 +70,13 @@ const I18N = {
     auto_play: '自动扫雷', pause: '暂停', step_once: '走一步', new_game: '新局',
     shortcuts: '<span class="kbd">Space</span> 自动/暂停 · <span class="kbd">N</span> 单步 · 点击格子手玩（右键插旗）',
     full_speed: '全速运行', cadence_max: '全速', show_coords: '显示坐标',
-    decision_title: '模型这一步怎么想',
-    row_head: '行预测 (a–i)', col_head: '列预测 (1–9)',
+    decision_title: '模型这一步选哪格',
+    pick_idle: '点击「自动扫雷」或「走一步」，观察 50M 模型推算安全坐标…',
+    pick_idle_sub: '固定 e5 开局 · 不插旗直接翻格',
+    pick_safe: (clue, opened) => opened > 1 ? `安全 · 连锁展开 ${opened} 格` : `安全 · 周围 ${clue} 颗雷`,
+    pick_boom: '踩到地雷',
+    pick_human: '手动翻开',
+    pick_ai: (ms) => `模型输出 · ${ms} ms`,
     timing_idle: '等待模型选格…', recent_moves: '翻格轨迹',
     inspector_title: '模型实际读到的文本（9×9 网格）',
     inspector_note: '开局固定翻开中心 <code>e5</code>（周围 3×3 无雷）。棋盘以对齐表头和 <code>#</code>/<code>0-8</code> 紧挨编码（严格 1 格 = 1 token），模型自回归输出 2 个 token 的安全坐标（行 <code>a..i</code> + 列 <code>1..9</code>），不插旗直接翻格。',
@@ -88,8 +93,13 @@ const I18N = {
     auto_play: 'Auto Sweep', pause: 'Pause', step_once: 'Step', new_game: 'New',
     shortcuts: '<span class="kbd">Space</span> Auto/Pause · <span class="kbd">N</span> Step · Click to play (right-click flag)',
     full_speed: 'Full speed', cadence_max: 'MAX', show_coords: 'Show coords',
-    decision_title: 'Model Coordinate Prediction',
-    row_head: 'Row token (a–i)', col_head: 'Col token (1–9)',
+    decision_title: 'Model Next Safe Cell',
+    pick_idle: 'Click Auto Sweep or Step to watch the 50M model pick a safe coordinate…',
+    pick_idle_sub: 'Center e5 opening · opens directly without flagging',
+    pick_safe: (clue, opened) => opened > 1 ? `Safe · flood-opened ${opened} cells` : `Safe · clue ${clue}`,
+    pick_boom: 'Hit a mine',
+    pick_human: 'Manual click',
+    pick_ai: (ms) => `Model pick · ${ms} ms`,
     timing_idle: 'Waiting for first step…', recent_moves: 'Opened',
     inspector_title: 'Exact Text Prompt Seen by the Model (9×9 Grid)',
     inspector_note: 'Every game starts with center <code>e5</code> opened (3×3 neighborhood mine-free). Cells are encoded tightly as <code>#</code> or <code>0-8</code> (1 cell = 1 token); the model outputs a 2-token safe coordinate (row <code>a..i</code> + col <code>1..9</code>) without flagging.',
@@ -127,8 +137,8 @@ export function createMinesGame(host) {
   const qs = (root, sel) => root.querySelector(sel);
   const dict = () => I18N[host.getLang()];
 
-  function openCell(idx, by = 'ai') {
-    if (done || visible[idx] !== -1) return 'noop';
+  function openCell(idx, by = 'ai', ms = 0) {
+    if (done || visible[idx] !== -1) return { res: 'noop', opened: 0 };
     flagged.delete(idx);
     if (by === 'ai') lastAiIdx = idx;
     movesCount += 1;
@@ -136,18 +146,22 @@ export function createMinesGame(host) {
       done = true;
       won = false;
       boomIdx = idx;
-      history.push({ coord: CELL_NAMES[idx], by, boom: true });
-      if (history.length > 20) history.shift();
+      const item = { coord: CELL_NAMES[idx], by, boom: true, opened: 1, clue: -1, ms };
+      history.push(item);
+      if (history.length > 24) history.shift();
+      lastDec = item;
       stopAuto();
       renderBoard();
+      renderLatestPick();
       renderHistory();
       updateStatsUI();
       qs(stageRoot, '.over-title').textContent = dict().boom_title;
       qs(stageRoot, '.over-summary').textContent = dict().over_boom(revealed, movesCount, CELL_NAMES[idx]);
       qs(stageRoot, '.board-overlay').classList.add('show');
-      return 'boom';
+      return { res: 'boom', opened: 1 };
     }
 
+    const prevRev = revealed;
     const q = [idx];
     visible[idx] = counts[idx];
     revealed += 1;
@@ -164,9 +178,11 @@ export function createMinesGame(host) {
         }
       }
     }
-
-    history.push({ coord: CELL_NAMES[idx], by, boom: false });
-    if (history.length > 20) history.shift();
+    const opened = revealed - prevRev;
+    const item = { coord: CELL_NAMES[idx], by, boom: false, opened, clue: counts[idx], ms };
+    history.push(item);
+    if (history.length > 24) history.shift();
+    lastDec = item;
 
     if (revealed === SAFE_TARGET) {
       done = true;
@@ -175,18 +191,20 @@ export function createMinesGame(host) {
       localStorage.setItem('pinwheel_mines_wins', String(winsCount));
       stopAuto();
       renderBoard();
+      renderLatestPick();
       renderHistory();
       updateStatsUI();
       qs(stageRoot, '.over-title').textContent = dict().win_title;
       qs(stageRoot, '.over-summary').textContent = dict().over_win(movesCount, totalThinkMs);
       qs(stageRoot, '.board-overlay').classList.add('show');
-      return 'win';
+      return { res: 'win', opened };
     }
 
     renderBoard();
+    renderLatestPick();
     renderHistory();
     updateStatsUI();
-    return 'ok';
+    return { res: 'ok', opened };
   }
 
   function newGame() {
@@ -233,7 +251,7 @@ export function createMinesGame(host) {
     qs(stageRoot, '.board-overlay').classList.remove('show');
     qs(teleRoot, '.chosen-badge').textContent = '—';
     qs(teleRoot, '.timing-text').textContent = dict().timing_idle;
-    renderConfBars(null);
+    renderLatestPick();
     renderBoard();
     renderHistory();
     updateStatsUI();
@@ -286,33 +304,22 @@ export function createMinesGame(host) {
     box.replaceChildren(lbl, ...chips);
   }
 
-  function renderConfList(el, items) {
-    if (!items || !items.length) {
-      el.innerHTML = '<div class="mc-row"><span class="mc-tok">—</span><div class="prob-track"><div class="prob-bar" style="width:0%"></div></div><span class="prob-pct">—</span></div>';
+  function renderLatestPick() {
+    const d = dict();
+    const coordEl = qs(teleRoot, '.mines-pick-coord');
+    const detailEl = qs(teleRoot, '.mines-pick-detail');
+    const subEl = qs(teleRoot, '.mines-pick-sub');
+    if (!lastDec) {
+      coordEl.className = 'mines-pick-coord idle';
+      coordEl.textContent = 'e5';
+      detailEl.textContent = d.pick_idle;
+      subEl.textContent = d.pick_idle_sub;
       return;
     }
-    const rows = items.slice(0, 4).map((it, idx) => {
-      const pct = it.prob * 100;
-      const pctStr = pct >= 99.95 ? '100%' : pct < 0.1 ? '<0.1%' : `${pct.toFixed(1)}%`;
-      return `<div class="mc-row${idx === 0 ? ' top' : ''}">
-        <span class="mc-tok">${it.tok}</span>
-        <div class="prob-track"><div class="prob-bar" style="width:${Math.max(pct, 1).toFixed(1)}%"></div></div>
-        <span class="prob-pct">${pctStr}</span>
-      </div>`;
-    });
-    el.innerHTML = rows.join('');
-  }
-
-  function renderConfBars(dec) {
-    const rowBox = qs(teleRoot, '.conf-rows');
-    const colBox = qs(teleRoot, '.conf-cols');
-    if (!dec) {
-      renderConfList(rowBox, null);
-      renderConfList(colBox, null);
-      return;
-    }
-    renderConfList(rowBox, dec.rowTops);
-    renderConfList(colBox, dec.colTops);
+    coordEl.className = 'mines-pick-coord' + (lastDec.boom ? ' boom' : '');
+    coordEl.textContent = lastDec.coord;
+    detailEl.textContent = lastDec.boom ? d.pick_boom : d.pick_safe(lastDec.clue, lastDec.opened);
+    subEl.textContent = lastDec.by === 'human' ? d.pick_human : d.pick_ai(lastDec.ms);
   }
 
   function interruptSleep() {
@@ -344,51 +351,23 @@ export function createMinesGame(host) {
     updateControls();
   }
 
-  function extractTops(lpItem, allowedRe) {
-    if (!lpItem || !lpItem.top_logprobs) return [];
-    const byTok = new Map();
-    for (const x of lpItem.top_logprobs) {
-      const tok = String(x.token ?? '').replace(/^Ġ/, '').trim();
-      if (!allowedRe.test(tok)) continue;
-      const p = Math.exp(x.logprob);
-      byTok.set(tok, (byTok.get(tok) || 0) + p);
-    }
-    return Array.from(byTok.entries())
-      .map(([tok, prob]) => ({ tok, prob }))
-      .sort((a, b) => b.prob - a.prob);
-  }
-
   async function predictStep() {
     const prompt = `<|bos|><|user|>${boardText(visible)}\n\nQuestion: ${QUESTION}<|end|><|assistant|>`;
     const t0 = performance.now();
+    // Deliberately omit `logprobs`: tok8192 is byte-level BPE, and wllama's nlohmann::json
+    // throws invalid UTF-8 errors whenever low-probability tail tokens in top_logprobs are raw bytes.
     const r = await host.complete({
       prompt,
       max_tokens: MAX_NEW_TOKENS,
       temperature: 0,
       top_k: 1,
-      logprobs: 6,
       cache_prompt: false,
     });
     const ms = Math.round(performance.now() - t0);
-    const raw = r.choices?.[0]?.text || '';
+    const raw = (r.choices?.[0]?.text || '').trim();
     const idx = parseMove(raw);
-    const lp = r.choices?.[0]?.logprobs?.content || [];
-    const rowTops = extractTops(lp[0], /^[a-i]$/);
-    const colTops = extractTops(lp[1], /^[1-9]$/);
-    const joint = (rowTops[0]?.prob ?? 1) * (colTops[0]?.prob ?? 1);
     const promptTokens = r.timings?.prompt_n ?? r.usage?.prompt_tokens ?? 139;
-    return { idx, raw: raw.trim(), rowTops, colTops, joint, ms, promptTokens };
-  }
-
-  function renderDecision(dec) {
-    lastDec = dec;
-    qs(teleRoot, '.timing-text').textContent = dict().step_timing(dec.ms, dec.promptTokens);
-    renderConfBars(dec);
-    if (dec.idx === null || dec.invalid) {
-      qs(teleRoot, '.chosen-badge').textContent = 'ERR';
-    } else {
-      qs(teleRoot, '.chosen-badge').textContent = `${CELL_NAMES[dec.idx]} · ${Math.round(dec.joint * 100)}%`;
-    }
+    return { idx, raw, ms, promptTokens };
   }
 
   async function runSingleStep() {
@@ -401,16 +380,18 @@ export function createMinesGame(host) {
     try {
       const dec = await predictStep();
       totalThinkMs += dec.ms;
+      qs(teleRoot, '.timing-text').textContent = dict().step_timing(dec.ms, dec.promptTokens);
       if (dec.idx === null || visible[dec.idx] !== -1) {
-        dec.invalid = true;
-        renderDecision(dec);
+        qs(teleRoot, '.chosen-badge').textContent = 'ERR';
         qs(teleRoot, '.timing-text').textContent = dict().bad_move(dec.raw);
       } else {
-        renderDecision(dec);
-        openCell(dec.idx, 'ai');
+        qs(teleRoot, '.chosen-badge').textContent = `${CELL_NAMES[dec.idx]} · ${dec.ms} ms`;
+        openCell(dec.idx, 'ai', dec.ms);
       }
     } catch (e) {
       console.error(e);
+      qs(teleRoot, '.chosen-badge').textContent = 'ERR';
+      qs(teleRoot, '.timing-text').textContent = String(e.message || e);
     } finally {
       busy = false;
       host.setBusy(false);
@@ -438,17 +419,19 @@ export function createMinesGame(host) {
         const dec = await predictStep();
         if (!autoRunning || myToken !== autoToken) break;
         totalThinkMs += dec.ms;
+        qs(teleRoot, '.timing-text').textContent = dict().step_timing(dec.ms, dec.promptTokens);
         if (dec.idx === null || visible[dec.idx] !== -1) {
-          dec.invalid = true;
-          renderDecision(dec);
+          qs(teleRoot, '.chosen-badge').textContent = 'ERR';
           qs(teleRoot, '.timing-text').textContent = dict().bad_move(dec.raw);
           stopAuto();
           break;
         }
-        renderDecision(dec);
-        openCell(dec.idx, 'ai');
+        qs(teleRoot, '.chosen-badge').textContent = `${CELL_NAMES[dec.idx]} · ${dec.ms} ms`;
+        openCell(dec.idx, 'ai', dec.ms);
       } catch (e) {
         console.error(e);
+        qs(teleRoot, '.chosen-badge').textContent = 'ERR';
+        qs(teleRoot, '.timing-text').textContent = String(e.message || e);
         stopAuto();
         break;
       } finally {
@@ -477,8 +460,8 @@ export function createMinesGame(host) {
       });
     }
     updateControls();
-    if (lastDec) renderDecision(lastDec);
-    else qs(teleRoot, '.timing-text').textContent = d.timing_idle;
+    renderLatestPick();
+    if (!lastDec) qs(teleRoot, '.timing-text').textContent = d.timing_idle;
     if (done) {
       qs(stageRoot, '.over-title').textContent = won ? d.win_title : d.boom_title;
       qs(stageRoot, '.over-summary').textContent = won
@@ -571,17 +554,16 @@ export function createMinesGame(host) {
       tPane.innerHTML = `
         <div class="card">
           <div class="card-head">
-            <h2 data-t="decision_title">模型这一步怎么想</h2>
+            <h2 data-t="decision_title">模型这一步选哪格</h2>
             <span class="meta chosen-badge">—</span>
           </div>
-          <div class="mines-conf-grid">
-            <div class="mines-conf-col">
-              <h3 data-t="row_head">行预测 (a–i)</h3>
-              <div class="conf-rows"></div>
-            </div>
-            <div class="mines-conf-col">
-              <h3 data-t="col_head">列预测 (1–9)</h3>
-              <div class="conf-cols"></div>
+          <div class="mines-latest-box">
+            <div class="mines-pick">
+              <span class="mines-pick-coord idle">e5</span>
+              <div>
+                <div class="mines-pick-detail"></div>
+                <div class="mines-pick-sub"></div>
+              </div>
             </div>
           </div>
           <div class="timing-row">

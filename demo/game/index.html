@@ -793,14 +793,23 @@
   :root[data-theme="dark"] .mn-6 { color: #4ec8d2; }
   :root[data-theme="dark"] .mn-7 { color: #e2d8d0; }
 
-  .mines-conf-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
-  .mines-conf-col h3 { margin: 0 0 7px; font-size: 11.5px; font-weight: 700; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
-  .mc-row { display: grid; grid-template-columns: 28px 1fr 44px; align-items: center; gap: 7px; font-size: 12px; margin-bottom: 6px; }
-  .mc-row:last-child { margin-bottom: 0; }
-  .mc-tok { font: 700 12px var(--mono); color: var(--ink-2); text-align: center; padding: 1px 0; border-radius: 5px; background: var(--subtle); }
-  .mc-row.top .mc-tok { background: var(--teal); color: var(--on-teal); }
-  .mc-row.top .prob-bar { background: var(--teal); }
-  .mc-row.top .prob-pct { color: var(--teal); font-weight: 700; }
+  .mines-latest-box {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    padding: 10px 12px; border-radius: 10px; background: var(--bg); border: 1px solid var(--line);
+  }
+  .mines-pick {
+    display: inline-flex; align-items: center; gap: 9px; min-width: 0;
+  }
+  .mines-pick-coord {
+    display: inline-flex; align-items: center; justify-content: center;
+    min-width: 44px; height: 34px; padding: 0 10px; border-radius: 8px;
+    background: var(--teal); color: var(--on-teal);
+    font: 800 16px/1 var(--mono); letter-spacing: -0.02em;
+  }
+  .mines-pick-coord.idle { background: var(--subtle); color: var(--muted); }
+  .mines-pick-coord.boom { background: var(--claret); color: #fff; }
+  .mines-pick-detail { font-size: 13px; font-weight: 600; color: var(--ink); line-height: 1.3; }
+  .mines-pick-sub { font: 500 11.5px var(--mono); color: var(--muted); margin-top: 2px; }
 
   /* Footer */
   footer {
@@ -852,7 +861,6 @@
     .stage-grid { grid-template-columns: repeat(2, 1fr); }
     .manual-bar { flex-direction: column; align-items: stretch; }
     .face-btns { justify-content: space-between; }
-    .mines-conf-grid { grid-template-columns: 1fr; }
     .mcell { font-size: 13px; border-radius: 5px; }
     .t-2, .t-4, .t-8 { font-size: 26px; }
     .t-16, .t-32, .t-64 { font-size: 24px; }

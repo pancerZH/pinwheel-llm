@@ -409,17 +409,38 @@ export function create2048Game(host) {
     if (!legal.length) return null;
     const prompt = `<|bos|><|user|>${lookaheadText(g)}\n\nQuestion: Which way?<|end|><|assistant|>`;
     const t0 = performance.now();
-    const r = await host.complete({
-      prompt,
-      max_tokens: 1,
-      temperature: 0,
-      top_k: 1,
-      logprobs: 4,
-      logit_bias: LOGIT_BIAS,
-      cache_prompt: false,
-    });
+    let r;
+    let tops = null;
+    try {
+      r = await host.complete({
+        prompt,
+        max_tokens: 1,
+        temperature: 0,
+        top_k: 1,
+        logprobs: 4,
+        logit_bias: LOGIT_BIAS,
+        cache_prompt: false,
+      });
+      tops = r.choices?.[0]?.logprobs?.content?.[0]?.top_logprobs || [];
+    } catch (e) {
+      // Fallback without logprobs if a raw byte-level BPE tail token trips wllama's UTF-8 JSON serializer
+      if (!/UTF-8|json\.exception/i.test(String(e?.message || e))) throw e;
+      r = await host.complete({
+        prompt,
+        max_tokens: 1,
+        temperature: 0,
+        top_k: 1,
+        cache_prompt: false,
+      });
+    }
     const ms = Math.round(performance.now() - t0);
-    const tops = r.choices?.[0]?.logprobs?.content?.[0]?.top_logprobs || [];
+    const promptTokens = r.timings?.prompt_n ?? r.usage?.prompt_tokens ?? 108;
+    if (!tops) {
+      const txt = (r.choices?.[0]?.text || '').trim();
+      const chosen = legal.includes(txt) ? txt : legal[0];
+      const probs = Object.fromEntries(MOVES.map((m) => [m, m === chosen ? 1 : 0]));
+      return { chosen, legal, probs, ms, promptTokens };
+    }
     const logp = {};
     for (const m of MOVES) {
       const hit = tops.find((x) => x.id === MOVE_IDS[m]);
@@ -433,7 +454,6 @@ export function create2048Game(host) {
     for (const m of MOVES) probs[m] = exps[m] / sumExp;
     let bestM = legal[0];
     for (const m of legal) if (logp[m] > logp[bestM]) bestM = m;
-    const promptTokens = r.timings?.prompt_n ?? r.usage?.prompt_tokens ?? 108;
     return { chosen: bestM, legal, probs, ms, promptTokens };
   }
 
