@@ -26,6 +26,9 @@
 | `pinwheel/cube.py` | 3×3×3 Rubik's Cube simulator (3D-derived 18 outer-face moves) and exact lookup-table 8-stage CFOP teacher |
 | `pinwheel/mines.py` | 9×9 Beginner Minesweeper (10 mines) simulator and exact CSP + global mine-count probability teacher |
 | `pinwheel/patching.py` | Activation patching through nnsight (Zhang & Nanda 2024): STR / Gaussian-noise corruption, head / residual / attention / MLP sites with sliding windows, logit-difference, probability and KL effects, 2-SD detection (requires `uv sync --group interp`) |
+| `pinwheel/neurons.py` | Task-specific FFN neurons (Leng & Xiong 2024): attribution sum of dL/dω·ω per SwiGLU channel, top-k% selection, deactivation, Jaccard overlap |
+| `pinwheel/probe.py` | Linear probes with early stopping and probe directions for interventions (Nanda, Lee & Wattenberg 2023) |
+| `pinwheel/crosscoder.py` | Sparse acausal crosscoders with the L1-of-norms penalty, relative decoder norm and decoder cosine for model diffing (Lindsey et al. 2024) |
 
 ## Scripts (`scripts/`)
 

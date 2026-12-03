@@ -8,7 +8,8 @@ embeddings. Symmetric token replacement (STR) is just a second batch of tokens.
 A component is a list of patch points (site, layer, head, pos). Sites, in the order a layer runs them:
   resid  the residual stream entering the layer           z     the heads' outputs, concatenated, before W_O
   attn   the attention sublayer's write (W_O's output)     mlp   the MLP's write
-plus embed, the token embeddings (layer is ignored). head picks one head's channels of z; pos is None (all
+plus embed, the token embeddings (layer is ignored); resid at layer n_layer is the stream entering the final norm.
+head picks one head's channels of z; pos is None (all
 positions), a position, or one position per row. Patching runs `base` with those activations taken from `source`:
 denoising (the paper's direction) is base = corrupt, source = clean; noising is the reverse.
 
@@ -29,9 +30,9 @@ from nnsight import NNsight
 ORDER = {"embed": 0, "resid": 1, "z": 2, "attn": 3, "mlp": 4}
 
 # (module path, which side of it) for each site; {} is the layer.
-PINWHEEL = {"embed": ("tok_emb", "output"), "resid": ("blocks.{}", "input"), "z": ("blocks.{}.attn.wo", "input"),
+PINWHEEL = {"final": ("norm", "input"), "embed": ("tok_emb", "output"), "resid": ("blocks.{}", "input"), "z": ("blocks.{}.attn.wo", "input"),
             "attn": ("blocks.{}.attn.wo", "output"), "mlp": ("blocks.{}.mlp.w_down", "output")}
-GPT2 = {"embed": ("transformer.wte", "output"), "resid": ("transformer.h.{}", "input"),
+GPT2 = {"final": ("transformer.ln_f", "input"), "embed": ("transformer.wte", "output"), "resid": ("transformer.h.{}", "input"),
         "z": ("transformer.h.{}.attn.c_proj", "input"), "attn": ("transformer.h.{}.attn.c_proj", "output"),
         "mlp": ("transformer.h.{}.mlp.c_proj", "output")}
 
@@ -70,7 +71,7 @@ class Patcher:
         self.model, self.nn = model, NNsight(model)
 
     def _envoy(self, site, layer):
-        path, side = self.sites[site]
+        path, side = self.sites["final" if site == "resid" and layer == self.n_layer else site]
         envoy = self.nn
         for part in path.format(layer).split("."):
             envoy = envoy[int(part)] if part.isdigit() else getattr(envoy, part)
@@ -84,18 +85,23 @@ class Patcher:
         return (torch.arange(x.size(0), device=x.device), pos.to(x.device), ch)
 
     @torch.no_grad()
-    def run(self, run, save=(), patch=(), source=None):
+    def run(self, run, save=(), patch=(), source=None, steer=()):
         """Logits at each row's last token (B, V), and the activations at `save` ((site, layer) pairs).
 
         patch: patch points whose activations come from `source`, a dict {(site, layer): tensor} saved by an
         earlier run on a batch of the same shape.
+        steer: (site, layer, pos, vector) edits that add a vector, (D,) or one per row (B, D), at pos (None, a
+        position or one per row), after any patching; probe-direction interventions (Nanda et al. 2023).
         """
         key = lambda site, layer: (site, 0 if site == "embed" else layer)
         groups = {}
         for site, layer, head, pos in patch:
             groups.setdefault(key(site, layer), []).append((head, pos))
+        adds = {}
+        for site, layer, pos, vec in steer:
+            adds.setdefault(key(site, layer), []).append((pos, vec))
         save = {key(*k) for k in save}
-        keys = set(groups) | save
+        keys = set(groups) | set(adds) | save
         if run.noise is not None:
             keys.add(("embed", 0))
         keys = sorted(keys, key=lambda k: (k[1] if k[0] != "embed" else -1, ORDER[k[0]]))
@@ -115,6 +121,15 @@ class Patcher:
                     for head, pos in groups[(site, layer)]:
                         idx = self._index(x, head, pos)
                         x[idx] = src[idx].to(x)
+                    changed = True
+                if (site, layer) in adds:
+                    x = x.clone() if not changed else x
+                    for pos, vec in adds[(site, layer)]:
+                        idx = self._index(x, None, pos)
+                        vec = vec.to(x)
+                        if vec.dim() == 2 and pos is None:
+                            vec = vec[:, None]  # one vector per row, at every position
+                        x[idx] = x[idx] + vec
                     changed = True
                 if changed:
                     setattr(envoy, side, x)

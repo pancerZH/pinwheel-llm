@@ -233,3 +233,44 @@ def test_bootstrap():
     for i in range(len(res["effects"]["ld"])):
         e = effects({k: v[i] for k, v in res["patched"].items()}, res["clean"], res["corrupt"])
         assert e == pytest.approx({k: v[i] for k, v in res["effects"].items()})
+
+
+@pytest.mark.parametrize("make", MODELS)
+def test_steering_adds_vectors_where_asked(make):
+    model, sites = make()
+    clean, _ = runs()
+    p = Patcher(model)
+    g = torch.Generator().manual_seed(3)
+    v, per_row = torch.randn(32, generator=g), torch.randn(B, 32, generator=g)
+    rows = torch.tensor([2, 4, 6, 1, 0])
+    _, base = p.run(clean, save=[("resid", 1), ("resid", 2)])
+    for pos, vec in [(None, v), (4, v), (rows, per_row), (None, per_row), (4, per_row)]:
+        _, got = p.run(clean, save=[("resid", 1), ("resid", 2)], steer=[("resid", 1, pos, vec)])
+        want = base[("resid", 1)].clone()
+        if pos is None:
+            want += vec if vec.dim() == 1 else vec[:, None]
+        elif isinstance(pos, int):
+            want[:, pos] += vec
+        else:
+            want[torch.arange(B), pos] += vec
+        torch.testing.assert_close(got[("resid", 1)], want)
+        assert not torch.allclose(got[("resid", 2)], base[("resid", 2)])
+    zero, _ = p.run(clean, steer=[("resid", 2, None, torch.zeros(32))])
+    torch.testing.assert_close(zero, p.run(clean)[0], rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("make", MODELS)
+def test_final_residual_site(make):
+    model, _ = make()
+    clean, corrupt = runs()
+    p = Patcher(model)
+    logits, saved = p.run(clean, save=[("resid", 3)])
+    final = saved[("resid", 3)][torch.arange(B), clean.end]
+    with torch.no_grad():
+        if hasattr(model, "blocks"):
+            want = torch.nn.functional.linear(model.norm(final), model.tok_emb.weight)
+        else:
+            want = model.lm_head(model.transformer.ln_f(final))
+    torch.testing.assert_close(logits, want.float(), rtol=1e-5, atol=1e-5)
+    patched, _ = p.run(corrupt, patch=[("resid", 3, None, None)], source=saved)
+    torch.testing.assert_close(patched, logits, rtol=1e-5, atol=1e-5)
