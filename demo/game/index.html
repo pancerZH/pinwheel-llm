@@ -189,7 +189,7 @@
   /* Game Switcher Strip */
   .game-switcher {
     display: grid;
-    grid-template-columns: repeat(3, 1fr);
+    grid-template-columns: repeat(4, 1fr);
     gap: 10px;
     margin-bottom: 20px;
   }
@@ -811,6 +811,49 @@
   .mines-pick-detail { font-size: 13px; font-weight: 600; color: var(--ink); line-height: 1.3; }
   .mines-pick-sub { font: 500 11.5px var(--mono); color: var(--muted); margin-top: 2px; }
 
+  /* ===== Othello Specific Styles ===== */
+  .metric.on { border-color: var(--teal); box-shadow: 0 0 0 2px var(--teal-glow), var(--shadow-card); }
+  .metric.on .val { color: var(--teal); }
+  .oth-frame {
+    position: relative; width: 100%; padding: 12px 14px 14px 10px;
+    background: var(--board-bg); border-radius: 16px; border: 1px solid var(--line-strong);
+    box-shadow: var(--shadow-board); user-select: none;
+  }
+  .oth-col-head {
+    display: grid; grid-template-columns: 20px repeat(8, 1fr); gap: 3px;
+    margin-bottom: 5px; font: 600 11px/1 var(--mono); color: var(--muted); text-align: center;
+  }
+  .oth-board { display: grid; gap: 3px; }
+  .oth-row { display: grid; grid-template-columns: 20px repeat(8, 1fr); gap: 3px; align-items: center; }
+  .ocell {
+    position: relative; aspect-ratio: 1 / 1; padding: 0; border: 1px solid #23603f; border-radius: 5px;
+    background: #2f7a55; display: flex; align-items: center; justify-content: center; cursor: default;
+    box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.18);
+  }
+  :root[data-theme="dark"] .ocell { background: #235c40; border-color: #1a4630; }
+  .ocell.legal { cursor: pointer; }
+  .ocell.legal:hover { background: #3a8c63; }
+  .ocell .hint { width: 26%; height: 26%; border-radius: 50%; background: rgba(255, 255, 255, 0.38); }
+  .ocell .disc {
+    width: 80%; height: 80%; border-radius: 50%;
+    box-shadow: 0 2px 4px rgba(0, 0, 0, 0.35), inset 0 -2px 3px rgba(0, 0, 0, 0.18);
+    transition: background .18s;
+  }
+  .ocell .disc.black { background: radial-gradient(circle at 35% 30%, #4a4440, #15110f 62%); }
+  .ocell .disc.white { background: radial-gradient(circle at 35% 30%, #ffffff, #e4ddd4 68%); }
+  .ocell.last-ai { box-shadow: inset 0 0 0 2.5px var(--teal), 0 0 0 2px var(--teal-glow); z-index: 2; }
+  .ocell.last { box-shadow: inset 0 0 0 2.5px var(--amber); z-index: 2; }
+  .mines-pick-coord.human { background: var(--amber); color: #fff; }
+  .h-chip.pass { background: transparent; color: var(--muted); font-style: italic; }
+  .oth-cands-head { font-size: 11.5px; color: var(--muted); margin: 10px 0 6px; }
+  .oth-cands { display: grid; gap: 5px; min-height: 20px; }
+  .oth-cand .prob-track, .oth-cand .prob-bar { display: block; }
+  .oth-cand { display: grid; grid-template-columns: 34px 1fr 52px; align-items: center; gap: 10px; font-size: 13px; }
+  .oth-cand .oc-sq { font: 700 13px var(--mono); color: var(--ink-2); }
+  .oth-cand .oc-pct { text-align: right; font: 600 12.5px var(--mono); font-variant-numeric: tabular-nums; color: var(--muted); }
+  .oth-cand.chosen .oc-sq, .oth-cand.chosen .oc-pct { color: var(--teal); }
+  .oth-cand.chosen .prob-bar { background: var(--teal); }
+
   /* Footer */
   footer {
     margin-top: 34px;
@@ -837,6 +880,7 @@
 
   /* Responsive */
   @media (max-width: 860px) {
+    .game-switcher { grid-template-columns: repeat(2, 1fr); }
     .studio { grid-template-columns: 1fr; justify-items: center; }
     .sidebar { width: 100%; max-width: 480px; }
     footer { grid-template-columns: 1fr; }
@@ -1012,6 +1056,7 @@ import { Wllama } from './wllama/wllama.js';
 import { create2048Game } from './game-2048.js';
 import { createCubeGame } from './game-cube.js';
 import { createMinesGame } from './game-mines.js';
+import { createOthelloGame } from './game-othello.js';
 
 const N_CTX = 256;
 const MODEL_VER = '9c-quad';
@@ -1228,6 +1273,7 @@ const games = [
   create2048Game(host),
   createCubeGame(host),
   createMinesGame(host),
+  createOthelloGame(host),
 ];
 const gameById = Object.fromEntries(games.map((g) => [g.id, g]));
 const panes = {};

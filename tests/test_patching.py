@@ -210,7 +210,8 @@ def test_sweep_batching_and_denoising_effects():
     whole = sweep(p, corrupt, clean, comps, r, r2)
     parts = sweep(p, corrupt, clean, comps, r, r2, batch_size=2)
     for k in ("ld", "prob", "kl"):
-        assert whole["effects"][k] == pytest.approx(parts["effects"][k], abs=1e-6)
+        # fp32 kernels round differently by batch shape; the normalized LD divides by (clean - corrupt).
+        assert whole["effects"][k] == pytest.approx(parts["effects"][k], abs=1e-5)
     e = {k: v[0] for k, v in whole["effects"].items()}
     assert e["ld"] == pytest.approx(1.0, abs=1e-5)
     assert e["prob"] == pytest.approx((whole["clean"]["prob"] - whole["corrupt"]["prob"]).mean().item(), abs=1e-6)

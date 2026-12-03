@@ -3,7 +3,7 @@
     uv run python scripts/game_site.py --run 9c-quad-fresh           # needs runs/gguf/<run>-{q4_0,q8_0}.gguf
     uv run python scripts/game_site.py --run 9c-quad-fresh --serve 8000
 
-Copies the unified shell + game modules (2048, 3D Rubik's Cube, 9x9 Minesweeper), the two shared GGUF files,
+Copies the unified shell + game modules (2048, 3D Rubik's Cube, 9x9 Minesweeper, 8x8 Othello), the two shared GGUF files,
 wllama (llama.cpp in WebAssembly) and coi-serviceworker (adds cross-origin isolation headers for multi-threaded
 WASM on static hosts), both fetched with npm pack at pinned versions, and their licenses.
 """
