@@ -33,6 +33,7 @@ def test_the_loss_covers_the_answer_and_end_only():
              {"context": "Santa Clara.", "question": "Where?", "answers": ["Santa Clara"]}]
     examples = encode(tok, items)
     ids, start = examples[0]
+    ids = ids.tolist()  # encode packs the examples into an int16 array
     assert ids[start:] == answer_ids(tok, "Denver Broncos")
     assert ids[:start] == prompt_ids(tok, items[0]["context"], items[0]["question"])
     # The answer is cut into the same tokens as inside the passage.
@@ -40,6 +41,7 @@ def test_the_loss_covers_the_answer_and_end_only():
     pad = tok.token_to_id("<|pad|>")
     x, y = collate(examples, [0, 1], pad, "cpu")
     for r, (ids, start) in enumerate(examples):
+        ids = ids.tolist()
         kept = (y[r] != -100).nonzero().squeeze(1).tolist()
         assert kept == list(range(start - 1, len(ids) - 1))
         assert y[r, kept].tolist() == ids[start:]

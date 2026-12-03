@@ -31,14 +31,25 @@ PUNCT = set(string.punctuation)
 
 def prompt_ids(tok, context, question):
     """<|bos|><|user|>{context}\\n\\nQuestion: {question}<|end|><|assistant|>, or just the question without context."""
+    return prompt_ids_batch(tok, [(context, question)])[0]
+
+
+def prompt_ids_batch(tok, pairs):
+    """prompt_ids of many (context, question) pairs at once: the tokenizer runs them in parallel."""
     s = lambda name: tok.token_to_id(f"<|{name}|>")
-    text = f"{context}\n\nQuestion: {question}" if context else question
-    return [s("bos"), s("user"), *tok.encode(text).ids, s("end"), s("assistant")]
+    head, tail = [s("bos"), s("user")], [s("end"), s("assistant")]
+    texts = [f"{context}\n\nQuestion: {question}" if context else question for context, question in pairs]
+    return [head + e.ids + tail for e in tok.encode_batch(texts)]
 
 
 def answer_ids(tok, answer):
     """The answer after a space, so it is cut into the same tokens as inside the passage, then <|end|>."""
-    return [*tok.encode(" " + answer.strip()).ids, tok.token_to_id("<|end|>")]
+    return answer_ids_batch(tok, [answer])[0]
+
+
+def answer_ids_batch(tok, answers):
+    end = tok.token_to_id("<|end|>")
+    return [e.ids + [end] for e in tok.encode_batch([" " + a.strip() for a in answers])]
 
 
 def normalize(s):
@@ -148,6 +159,12 @@ def summarize_samples(rows, ks=(1, 2, 4, 8, 16)):
 def load_set(name, limit=None):
     with open(QA_DIR / f"{name}.jsonl") as f:
         return [json.loads(line) for line in f][:limit]
+
+
+def iter_set(name):
+    """The items of a set one at a time, so a large one need not be held in memory as dicts."""
+    with open(QA_DIR / f"{name}.jsonl") as f:
+        yield from map(json.loads, f)
 
 
 def evaluate(model, tok, items, batch_size=64, max_new_tokens=MAX_ANSWER_TOKENS):

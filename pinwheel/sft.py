@@ -14,9 +14,11 @@ into the saved weights. With --replay_seqs, every step also trains on that many 
 """
 
 import argparse
+import itertools
 import json
 import math
 import time
+from array import array
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 
@@ -25,7 +27,7 @@ import torch
 import torch.nn.functional as F
 
 from pinwheel.model import GPT, GPTConfig
-from pinwheel.qa import answer_ids, evaluate, load_set, prompt_ids, summarize
+from pinwheel.qa import answer_ids_batch, evaluate, iter_set, load_set, prompt_ids_batch, summarize
 from pinwheel.tokenizer import load_tokenizer
 from pinwheel.train import git_sha, make_optimizers
 
@@ -79,14 +81,39 @@ def parse_args():
     return SFTConfig(**vars(p.parse_args()))
 
 
-def encode(tok, items):
-    """(token ids of prompt + answer + <|end|>, index of the first answer token) per item. The answer is the item's
-    target (a worked solution) if it has one, else its first gold answer."""
-    out = []
-    for it in items:
-        prompt = prompt_ids(tok, it["context"], it["question"])
-        out.append((prompt + answer_ids(tok, it.get("target", it["answers"][0])), len(prompt)))
-    return out
+class Examples:
+    """Encoded examples packed into one int16 array (2 bytes a token; a list of Python ints takes 6 to 16 times that),
+    indexed like a list of (token ids, index of the first answer token)."""
+
+    def __init__(self, tokens, lengths, starts):
+        self.tokens, self.lengths, self.starts = tokens, lengths, starts
+        self.offsets = np.concatenate(([0], np.cumsum(lengths, dtype=np.int64)))
+
+    def __len__(self):
+        return len(self.lengths)
+
+    def __getitem__(self, i):
+        return self.tokens[self.offsets[i] : self.offsets[i + 1]], int(self.starts[i])
+
+    def __iter__(self):
+        return (self[i] for i in range(len(self)))
+
+
+def encode(tok, items, chunk=4096):
+    """(token ids of prompt + answer + <|end|>, index of the first answer token) per item, as Examples. The answer is
+    the item's target (a worked solution) if it has one, else its first gold answer. Items may be any iterable."""
+    assert tok.get_vocab_size() <= np.iinfo(np.int16).max
+    tokens, lengths, starts = array("h"), array("i"), array("i")
+    for batch in itertools.batched(items, chunk):
+        prompts = prompt_ids_batch(tok, [(it["context"], it["question"]) for it in batch])
+        answers = answer_ids_batch(tok, [it.get("target", it["answers"][0]) for it in batch])
+        for prompt, answer in zip(prompts, answers):
+            tokens.extend(prompt)
+            tokens.extend(answer)
+            lengths.append(len(prompt) + len(answer))
+            starts.append(len(prompt))
+    as_np = lambda a, dtype: np.frombuffer(a, dtype) if len(a) else np.zeros(0, dtype)
+    return Examples(as_np(tokens, np.int16), as_np(lengths, np.int32), as_np(starts, np.int32))
 
 
 def epoch_batches(examples, batch_size, rng, window=50):
@@ -109,7 +136,7 @@ def collate(examples, rows, pad, device, decision_only=False):
     y = torch.full((len(rows), T), -100, dtype=torch.long)
     for r, i in enumerate(rows):
         ids, start = examples[i]
-        ids = torch.tensor(ids)
+        ids = torch.as_tensor(ids, dtype=torch.long)
         x[r, : len(ids) - 1] = ids[:-1]
         first = len(ids) - 3 if decision_only else start - 1
         y[r, first : len(ids) - 1] = ids[first + 1 :]  # position j predicts token j + 1
@@ -263,7 +290,7 @@ def main():
         from pinwheel import tiles
 
         choices = torch.tensor([tok.encode(" " + m).ids[0] for m in tiles.MOVES], device=device)
-    train = encode(tok, load_set(cfg.train_set))
+    train = encode(tok, iter_set(cfg.train_set))
     dev_items = load_set(cfg.dev_set)
     dev = encode(tok, dev_items)
     max_steps = round(cfg.epochs * math.ceil(len(train) / cfg.batch_size))
@@ -285,7 +312,7 @@ def main():
             w_vals = w_vals * len(names)
         assert len(dev_names) == len(names) and len(bs_vals) == len(names) and len(w_vals) == len(names)
         for idx, (aname, dname, abs_, aw) in enumerate(zip(names, dev_names, bs_vals, w_vals)):
-            atrain = encode(tok, load_set(aname))
+            atrain = encode(tok, iter_set(aname))
             arng = np.random.default_rng(cfg.seed + 1000 + idx)
             aplan = []
             while len(aplan) < max_steps:
