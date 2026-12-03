@@ -8,6 +8,7 @@ A ~50M-parameter English language model trained from scratch on a single consume
 - **Experiment tree:** <https://pancerzh.github.io/pinwheel-llm/tree/> — every run, its parent, val BPB delta, and verdict (`scripts/tree.py`)
 - **Reading-QA demo:** <https://pancerzh.github.io/pinwheel-llm/demo/> — quantized 50M QA model running on CPU in-browser via WebAssembly (`scripts/demo_site.py`; weights CC BY-SA 4.0)
 - **2048 demo:** <https://pancerzh.github.io/pinwheel-llm/2048/> — quantized 50M lookahead + replay model playing 2048 live in-browser via WebAssembly (`scripts/tiles_site.py`; weights Apache-2.0)
+- **3D Rubik's Cube demo:** <https://pancerzh.github.io/pinwheel-llm/cube/> — quantized 50M 3-task model (English + 2048 + Cube) solving a 3D cube via 8-stage CFOP live in-browser via WebAssembly (`scripts/cube_site.py`; weights Apache-2.0)
 - **Experiment notes & codebase guide:** [docs/README.md](docs/README.md) — full results and takeaways for Stages 0–9, plus the module/script index
 
 ## Model architecture
