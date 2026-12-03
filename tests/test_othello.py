@@ -211,3 +211,63 @@ def test_paired_data_generation_and_compare(tmp_path):
     fb.write_text(json.dumps({"ladder": {"random": {"games": [{"won": True, "score": 1.0}] * 10}}}))
     othello_eval.compare_reports(str(fa), str(fb))
 
+
+
+def _eval_module():
+    import sys
+
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+    import othello_eval
+
+    return othello_eval
+
+
+def test_eval_openings_are_distinct_and_unseen():
+    othello_eval = _eval_module()
+    openings = othello_eval.make_openings(30, 8, set())
+    positions = []
+    for moves in openings:
+        g = othello.OthelloGame()
+        for name in moves:
+            assert g.step(othello.NAME_TO_SQ[name])
+        positions.append(g.current_boards())
+    assert len(set(positions)) == 30
+    # A position listed as seen in training is never used as an opening
+    seen = {othello_eval.board_key(*positions[0])}
+    again = othello_eval.make_openings(30, 8, seen)
+    assert openings[0] not in again and again[0] == openings[1]
+
+
+def test_masked_decoding_picks_highest_joint_logprob_legal_move():
+    import torch
+
+    from pinwheel.model import GPT, GPTConfig
+
+    tok_path = Path("data/tok8192/tokenizer.json")
+    if not tok_path.exists():
+        return
+    tok = load_tokenizer(tok_path)
+    othello_eval = _eval_module()
+    torch.manual_seed(0)
+    model = GPT(GPTConfig(n_layer=2, n_head=2, n_kv_head=1, d_model=64, d_ff=128, max_seq_len=256)).eval()
+
+    rng = random.Random(5)
+    boards = []
+    g = othello.OthelloGame()
+    while len(boards) < 6 and not g.done:
+        boards.append(g.current_boards())
+        g.step(othello.random_move(*g.current_boards(), rng))
+    for show_legal in (True, False):
+        picks = othello_eval.masked_moves(model, tok, boards, show_legal, batch_size=4)
+        for (me, opp), sq in zip(boards, picks):
+            prompt = prompt_ids(tok, othello.board_text(me, opp, show_legal=show_legal), othello.QUESTION)
+
+            def joint(s):
+                ids = prompt + answer_ids(tok, othello.sq_name(s))[:2]
+                with torch.no_grad():
+                    lp = torch.log_softmax(model(torch.tensor([ids])).float()[0], -1)
+                return float(lp[len(prompt) - 1, ids[-2]] + lp[len(prompt), ids[-1]])
+
+            legal = othello.mask_to_sqs(othello.legal_moves(me, opp))
+            assert sq in legal
+            assert joint(sq) >= max(joint(s) for s in legal) - 1e-4

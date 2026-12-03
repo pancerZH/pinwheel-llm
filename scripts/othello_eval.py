@@ -2,15 +2,27 @@
 
 Evaluates a checkpoint on held-out seeds (20_000_000+, disjoint from train/dev):
   1. Closed-loop matches against a ladder of opponents (default: random, greedy, positional, ab2, ab4, teacher).
-     Each opponent plays N games (half as Black, half as White, using paired 4-ply random openings so color bias cancels).
+     Openings are distinct positions after `--open_plies` random plies that never occur in the training file, each
+     played once as Black and once as White. Every opponent but `random` and the model's greedy decoding are
+     deterministic, so a repeated opening would replay the same game, and an opening seen in training lets the
+     model replay memorized teacher games instead of playing.
      Illegal or malformed moves terminate the game as an immediate loss and are tracked separately.
-  2. Isolated 1-shot accuracy on held-out teacher positions split by phase (opening / midgame / endgame):
-     legal rate, exact teacher match, optimal-tie match (score == best_score), and exact disc-diff regret in endgame.
+  2. Isolated 1-shot accuracy on held-out teacher positions split by phase (opening / midgame / endgame), each also
+     reported on positions absent from the training file (`*_unseen`): legal rate, exact teacher match,
+     optimal-tie match (score == best_score, the main metric: about a quarter of endgame positions have tied best
+     moves and the label is only the lexicographically smallest), and exact disc-diff regret in endgame.
+
+Decoding (`--decode`):
+  - free:   greedy generation, parsed as a coordinate (illegal = loss): can the model find legal moves at all?
+  - masked: the legal move whose two answer tokens have the highest joint log-prob: how good are its choices?
+`engine:<kind>` in place of a checkpoint plays a built-in engine on the same ladder (e.g. the teacher's strength).
 
 Examples:
     uv run python scripts/othello_eval.py ckpt/10a-othello-marked.pt --out runs/othello/10a-marked.json
     uv run python scripts/othello_eval.py ckpt/10a-othello-raw.pt --raw --out runs/othello/10a-raw.json
-    uv run python scripts/othello_eval.py --compare runs/othello/10a-marked.json runs/othello/10a-raw.json
+    uv run python scripts/othello_eval.py ckpt/10a-othello-raw.pt --raw --decode masked --out runs/othello/10a-raw-masked.json
+    uv run python scripts/othello_eval.py engine:teacher --opponents ab2,ab4 --out runs/othello/teacher.json
+    uv run python scripts/othello_eval.py --compare runs/othello/10a-raw.json runs/othello/10a-marked.json
 """
 
 import argparse
@@ -26,12 +38,15 @@ import torch
 from pinwheel import othello
 from pinwheel.bench import paired_diff_test, paired_rate_report
 from pinwheel.model import GPT, GPTConfig
-from pinwheel.qa import greedy_answers, prompt_ids
+from pinwheel.qa import QA_DIR, answer_ids, greedy_answers, prompt_ids
 from pinwheel.tokenizer import load_tokenizer
 
 EVAL_SEED_START = 20_000_000
+ISOLATED_SEED_START = EVAL_SEED_START + 500_000
 MAX_NEW_TOKENS = 6
 DEFAULT_OPPONENTS = ("random", "greedy", "positional", "ab2", "ab4", "teacher")
+DEFAULT_TRAIN_FILE = QA_DIR / "othello-raw-train-50k.jsonl"
+PHASES = ("opening", "midgame", "endgame")
 
 
 def load_model(ckpt_path: str, device: str):
@@ -41,6 +56,107 @@ def load_model(ckpt_path: str, device: str):
     model.eval()
     tok = load_tokenizer(Path(ck["train_config"]["data_dir"]).parent / "tokenizer.json")
     return model, tok
+
+
+def board_key(me: int, opp: int) -> int:
+    return hash(othello.board_text(me, opp, show_legal=False))
+
+
+def load_train_boards(path: str) -> set[int]:
+    """Hashes of every training board (legal-move markers removed), to tell seen positions from unseen ones."""
+    if not path:
+        return set()
+    if not Path(path).exists():
+        print(f"Training file {path} not found: openings are not filtered and every position counts as unseen")
+        return set()
+    t0 = time.time()
+    with open(path) as f:
+        seen = {hash(json.loads(line)["context"].replace("*", "+")) for line in f}
+    print(f"Loaded {len(seen)} distinct training boards from {path} ({time.time() - t0:.1f}s)")
+    return seen
+
+
+def make_openings(n: int, open_plies: int, seen: set[int]) -> list[tuple[str, ...]]:
+    """n distinct opening positions after open_plies random plies, none of them a training board (as move lists)."""
+    openings, keys = [], set()
+    for attempt in range(200 * n):
+        if len(openings) == n:
+            break
+        rng = random.Random(EVAL_SEED_START + attempt)
+        g = othello.OthelloGame()
+        moves = []
+        for _ in range(open_plies):
+            if g.done:
+                break
+            sq = othello.random_move(*g.current_boards(), rng)
+            g.step(sq)
+            moves.append(othello.sq_name(sq))
+        key = (g.black, g.white, g.turn)
+        if g.done or key in keys or board_key(*g.current_boards()) in seen:
+            continue
+        keys.add(key)
+        openings.append(tuple(moves))
+    if len(openings) < n:
+        raise ValueError(f"Only {len(openings)} of {n} distinct unseen openings after {open_plies} plies; use more plies")
+    return openings
+
+
+@torch.inference_mode()
+def masked_moves(model, tok, boards: list[tuple[int, int]], show_legal: bool, batch_size: int) -> list[int]:
+    """For each board, the legal move with the highest joint log-prob of its column and row tokens."""
+    col_ids = [answer_ids(tok, f"{c}1")[0] for c in othello.COLS]
+    row_ids = [answer_ids(tok, f"a{r}")[1] for r in othello.ROWS]
+    head = model.tok_emb.weight if model.head is None else model.head.weight
+    device = head.device
+
+    # One sequence per (board, legal column): prompt + column token, read at the prompt's end and after the column.
+    seqs, owners = [], []
+    legal = [othello.mask_to_sqs(othello.legal_moves(me, opp)) for me, opp in boards]
+    for i, (me, opp) in enumerate(boards):
+        prompt = prompt_ids(tok, othello.board_text(me, opp, show_legal=show_legal), othello.QUESTION)
+        for c in sorted({sq & 7 for sq in legal[i]}):
+            seqs.append(prompt + [col_ids[c]])
+            owners.append((i, c))
+
+    col_lp, row_lp = {}, {}
+    pad = tok.token_to_id("<|pad|>")
+    for k in range(0, len(seqs), batch_size):
+        chunk = seqs[k : k + batch_size]
+        lens = torch.tensor([len(s) for s in chunk], device=device)
+        x = torch.full((len(chunk), int(lens.max())), pad, device=device)
+        for j, s in enumerate(chunk):
+            x[j, : len(s)] = torch.tensor(s, device=device)
+        with torch.autocast(device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"):
+            h = model.hidden(x)
+        rows = torch.arange(len(chunk), device=device)
+        lp_first = torch.log_softmax(h[rows, lens - 2].float() @ head.float().T, -1)[:, col_ids].cpu()
+        lp_second = torch.log_softmax(h[rows, lens - 1].float() @ head.float().T, -1)[:, row_ids].cpu()
+        for j, (i, c) in enumerate(owners[k : k + batch_size]):
+            col_lp[i, c] = float(lp_first[j, c])
+            row_lp[i, c] = lp_second[j].tolist()
+
+    # max keeps the first of tied moves: in coordinate order that is the lexicographically smallest, like the teacher.
+    return [max(sorted(sqs, key=othello.sq_name), key=lambda sq: col_lp[i, sq & 7] + row_lp[i, sq & 7][sq >> 3])
+            for i, sqs in enumerate(legal)]
+
+
+def model_player(model, tok, show_legal: bool, decode: str, batch_size: int):
+    """A player: list of (me, opp) boards -> list of chosen squares (None if the answer is not a coordinate)."""
+    if decode == "masked":
+        return lambda boards: masked_moves(model, tok, boards, show_legal, batch_size)
+
+    def play(boards):
+        prompts = [prompt_ids(tok, othello.board_text(me, opp, show_legal=show_legal), othello.QUESTION)
+                   for me, opp in boards]
+        preds = greedy_answers(model, tok, prompts, batch_size=batch_size, max_new_tokens=MAX_NEW_TOKENS)
+        return [othello.parse_move(p) for p in preds]
+
+    return play
+
+
+def engine_player(kind: str, eng: othello.OthelloEngine):
+    rng = random.Random(EVAL_SEED_START - 1)
+    return lambda boards: [othello.choose_opponent_move(kind, eng, me, opp, rng) for me, opp in boards]
 
 
 def _wilson_ci(k: float, n: int, z: float = 1.96) -> tuple[float, float]:
@@ -53,39 +169,22 @@ def _wilson_ci(k: float, n: int, z: float = 1.96) -> tuple[float, float]:
     return max(0.0, center - half), min(1.0, center + half)
 
 
-def evaluate_vs_opponent(
-    model,
-    tok,
-    eng: othello.OthelloEngine,
-    opponent: str,
-    n_games: int,
-    show_legal: bool = True,
-    open_plies: int = 4,
-    batch_size: int = 128,
-) -> dict:
-    """Play n_games against `opponent` (paired openings: each opening played once as Black, once as White)."""
-    n_pairs = (n_games + 1) // 2
+def evaluate_vs_opponent(player, eng: othello.OthelloEngine, opponent: str, openings: list[tuple[str, ...]]) -> dict:
+    """Play every opening once as Black and once as White against `opponent`."""
     games: list[othello.OthelloGame] = []
     model_sides: list[int] = []
     opp_rngs: list[random.Random] = []
-    seeds: list[int] = []
+    game_openings: list[tuple[str, ...]] = []
 
-    for p_i in range(n_pairs):
-        seed = EVAL_SEED_START + p_i
+    for o_i, moves in enumerate(openings):
         for side in (0, 1):
-            if len(games) >= n_games:
-                break
-            open_rng = random.Random(seed)
             g = othello.OthelloGame()
-            for _ in range(open_plies):
-                if g.done:
-                    break
-                me, opp = g.current_boards()
-                g.step(othello.random_move(me, opp, open_rng))
+            for name in moves:
+                g.step(othello.NAME_TO_SQ[name])
             games.append(g)
             model_sides.append(side)
-            opp_rngs.append(random.Random(seed * 2 + side + 1))
-            seeds.append(seed)
+            opp_rngs.append(random.Random((EVAL_SEED_START + o_i) * 2 + side + 1))
+            game_openings.append(moves)
 
     n = len(games)
     alive = [not g.done for g in games]
@@ -93,12 +192,11 @@ def evaluate_vs_opponent(
     model_moves = [0] * n
 
     while True:
-        # Advance opponent turns until all alive games are either done or waiting for model
+        # Advance opponent turns until all alive games are either done or waiting for the model
         for i in range(n):
             while alive[i] and not games[i].done and games[i].turn != model_sides[i]:
                 me, opp = games[i].current_boards()
-                sq = othello.choose_opponent_move(opponent, eng, me, opp, opp_rngs[i])
-                games[i].step(sq)
+                games[i].step(othello.choose_opponent_move(opponent, eng, me, opp, opp_rngs[i]))
             if games[i].done:
                 alive[i] = False
 
@@ -106,16 +204,9 @@ def evaluate_vs_opponent(
         if not active:
             break
 
-        prompts = [
-            prompt_ids(tok, othello.board_text(*games[i].current_boards(), show_legal=show_legal), othello.QUESTION)
-            for i in active
-        ]
-        preds = greedy_answers(model, tok, prompts, batch_size=batch_size, max_new_tokens=MAX_NEW_TOKENS)
-
-        for i, pred in zip(active, preds):
+        for i, sq in zip(active, player([games[i].current_boards() for i in active])):
             g = games[i]
             model_moves[i] += 1
-            sq = othello.parse_move(pred)
             if sq is None:
                 alive[i] = False
                 fail_reason[i] = "bad_format"
@@ -147,18 +238,13 @@ def evaluate_vs_opponent(
         else:
             valid_finished += 1
             disc_diff_sum += diff
-            if diff > 0:
-                outcome = 1
-                wins += 1
-            elif diff < 0:
-                outcome = -1
-                losses += 1
-            else:
-                outcome = 0
-                draws += 1
+            outcome = (diff > 0) - (diff < 0)
+            wins += outcome == 1
+            draws += outcome == 0
+            losses += outcome == -1
         results.append(
             {
-                "seed": seeds[i],
+                "opening": " ".join(game_openings[i]),
                 "model_side": model_sides[i],
                 "outcome": outcome,
                 "won": outcome == 1,
@@ -170,92 +256,76 @@ def evaluate_vs_opponent(
         )
 
     score_pts = wins + 0.5 * draws
-    score_rate = score_pts / n
     lo, hi = _wilson_ci(score_pts, n)
-    legal_moves_ok = total_moves - bad_fmt - illegal
     return {
         "opponent": opponent,
         "n_games": n,
         "wins": wins,
         "draws": draws,
         "losses": losses,
-        "score_rate": score_rate,
+        "score_rate": score_pts / n,
         "ci95": [lo, hi],
         "bad_format_games": bad_fmt,
         "illegal_games": illegal,
-        "legal_move_rate": legal_moves_ok / max(1, total_moves),
+        "legal_move_rate": (total_moves - bad_fmt - illegal) / max(1, total_moves),
         "total_model_moves": total_moves,
         "mean_disc_diff_finished": disc_diff_sum / max(1, valid_finished),
         "games": results,
     }
 
 
+def _new_stat() -> dict:
+    return {"n": 0, "legal": 0, "exact_teacher": 0, "optimal_tie": 0, "bad_format": 0, "illegal": 0,
+            "regret_sum": 0.0, "regret_n": 0}
+
+
 def evaluate_isolated_phases(
-    model,
-    tok,
+    player,
     eng: othello.OthelloEngine,
+    seen: set[int],
     n_games: int = 80,
-    show_legal: bool = True,
     depth: int = 6,
     exact_empties: int = 12,
-    batch_size: int = 128,
 ) -> dict:
-    """Evaluate 1-shot accuracy on held-out teacher positions split by opening / midgame / endgame."""
+    """1-shot accuracy on held-out teacher positions by phase, and by phase on positions absent from training."""
     items = []
     for i in range(n_games):
-        seed = EVAL_SEED_START + 500_000 + i
-        trace = othello.play_teacher_game(eng, random.Random(seed), depth=depth, exact_empties=exact_empties)
+        trace = othello.play_teacher_game(
+            eng, random.Random(ISOLATED_SEED_START + i), depth=depth, exact_empties=exact_empties
+        )
         for me, opp, gold_sq, phase in trace:
             _, best_sc, is_exact, scores_map = eng.best_move(
                 me, opp, depth=depth, exact_empties=exact_empties, all_scores=True
             )
             items.append((me, opp, gold_sq, phase, best_sc, is_exact, scores_map))
 
-    prompts = [
-        prompt_ids(tok, othello.board_text(me, opp, show_legal=show_legal), othello.QUESTION)
-        for me, opp, _, _, _, _, _ in items
-    ]
-    preds = greedy_answers(model, tok, prompts, batch_size=batch_size, max_new_tokens=MAX_NEW_TOKENS)
+    preds = player([(me, opp) for me, opp, *_ in items])
 
-    stats = {
-        p: {
-            "n": 0,
-            "legal": 0,
-            "exact_teacher": 0,
-            "optimal_tie": 0,
-            "bad_format": 0,
-            "illegal": 0,
-            "regret_sum": 0.0,
-            "regret_n": 0,
-        }
-        for p in ("opening", "midgame", "endgame")
-    }
-
-    for (me, opp, gold_sq, phase, best_sc, is_exact, scores_map), pred in zip(items, preds):
-        rec = stats[phase]
-        rec["n"] += 1
-        sq = othello.parse_move(pred)
-        if sq is None:
-            rec["bad_format"] += 1
-            continue
-        if sq not in scores_map:
-            rec["illegal"] += 1
-            continue
-        rec["legal"] += 1
-        if sq == gold_sq:
-            rec["exact_teacher"] += 1
-        if scores_map[sq] == best_sc:
-            rec["optimal_tie"] += 1
-        if is_exact:
-            rec["regret_sum"] += float(best_sc - scores_map[sq])
-            rec["regret_n"] += 1
+    stats = {key: _new_stat() for p in PHASES for key in (p, f"{p}_unseen")}
+    for (me, opp, gold_sq, phase, best_sc, is_exact, scores_map), sq in zip(items, preds):
+        keys = [phase] if board_key(me, opp) in seen else [phase, f"{phase}_unseen"]
+        for key in keys:
+            rec = stats[key]
+            rec["n"] += 1
+            if sq is None:
+                rec["bad_format"] += 1
+                continue
+            if sq not in scores_map:
+                rec["illegal"] += 1
+                continue
+            rec["legal"] += 1
+            rec["exact_teacher"] += sq == gold_sq
+            rec["optimal_tie"] += scores_map[sq] == best_sc
+            if is_exact:
+                rec["regret_sum"] += float(best_sc - scores_map[sq])
+                rec["regret_n"] += 1
 
     for rec in stats.values():
         n = max(1, rec["n"])
         rec["legal_rate"] = rec["legal"] / n
         rec["exact_teacher_rate"] = rec["exact_teacher"] / n
         rec["optimal_tie_rate"] = rec["optimal_tie"] / n
-        rec["mean_exact_regret"] = rec["regret_sum"] / max(1, rec["regret_n"]) if rec["regret_n"] else None
+        rec["mean_exact_regret"] = rec["regret_sum"] / rec["regret_n"] if rec["regret_n"] else None
     return stats
 
 
@@ -268,12 +338,14 @@ def compare_reports(path_a: str, path_b: str):
             continue
         ga = a["ladder"][opp]["games"]
         gb = b["ladder"][opp]["games"]
-        n = min(len(ga), len(gb))
-        wa = np.array([1.0 if g["won"] else 0.0 for g in ga[:n]])
-        wb = np.array([1.0 if g["won"] else 0.0 for g in gb[:n]])
+        if [(g.get("opening"), g.get("model_side")) for g in ga] != [(g.get("opening"), g.get("model_side")) for g in gb]:
+            print(f"  {opp}: games are not paired (different openings or sides), skipped")
+            continue
+        wa = np.array([1.0 if g["won"] else 0.0 for g in ga])
+        wb = np.array([1.0 if g["won"] else 0.0 for g in gb])
         print("  " + paired_rate_report(f"win vs {opp}", wa, wb))
-        sa = np.array([float(g["score"]) for g in ga[:n]])
-        sb = np.array([float(g["score"]) for g in gb[:n]])
+        sa = np.array([float(g["score"]) for g in ga])
+        sb = np.array([float(g["score"]) for g in gb])
         diff, se, p = paired_diff_test(sa, sb)
         print(
             f"  {'score vs ' + opp:14s}: A={100*np.mean(sa):6.2f}% -> B={100*np.mean(sb):6.2f}% | "
@@ -283,10 +355,15 @@ def compare_reports(path_a: str, path_b: str):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("ckpt", nargs="?", help="checkpoint path")
+    ap.add_argument("ckpt", nargs="?", help="checkpoint path, or engine:<kind> to evaluate a built-in engine")
     ap.add_argument("--compare", nargs=2, metavar=("A", "B"), help="compare two eval json files")
     ap.add_argument("--raw", action="store_true", help="omit legal-move '*' markers from board prompt")
-    ap.add_argument("--games", type=int, default=200, help="games per ladder opponent (even number)")
+    ap.add_argument("--decode", choices=("free", "masked"), default="free",
+                    help="free generation (illegal = loss) or the best legal move by log-prob")
+    ap.add_argument("--games", type=int, default=472, help="games per ladder opponent (even: openings x 2 colors)")
+    ap.add_argument("--open_plies", type=int, default=8, help="random plies before each ladder game")
+    ap.add_argument("--train_file", default=str(DEFAULT_TRAIN_FILE),
+                    help="training jsonl whose boards are excluded from openings and split off as seen ('' = none)")
     ap.add_argument("--isolated_games", type=int, default=80, help="held-out teacher games for phase breakdown")
     ap.add_argument("--opponents", default=",".join(DEFAULT_OPPONENTS))
     ap.add_argument("--batch_size", type=int, default=128)
@@ -302,15 +379,24 @@ def main():
 
     t0 = time.time()
     show_legal = not args.raw
-    model, tok = load_model(args.ckpt, args.device)
     eng = othello.OthelloEngine()
+    if args.ckpt.startswith("engine:"):
+        player = engine_player(args.ckpt.split(":", 1)[1], eng)
+        mode = args.ckpt
+    else:
+        model, tok = load_model(args.ckpt, args.device)
+        player = model_player(model, tok, show_legal, args.decode, args.batch_size)
+        mode = f"{'marked *' if show_legal else 'raw'}, {args.decode} decoding"
+    seen = load_train_boards(args.train_file)
+    openings = make_openings(args.games // 2, args.open_plies, seen)
     opponents = [x.strip() for x in args.opponents.split(",") if x.strip()]
 
     ladder = {}
-    print(f"Evaluating {args.ckpt} ({'marked *' if show_legal else 'raw'}, {args.games} games/opponent):")
+    print(f"Evaluating {args.ckpt} ({mode}, {2 * len(openings)} games/opponent, "
+          f"{len(openings)} distinct unseen {args.open_plies}-ply openings x 2 colors):")
     for opp in opponents:
         t1 = time.time()
-        res = evaluate_vs_opponent(model, tok, eng, opp, args.games, show_legal=show_legal, batch_size=args.batch_size)
+        res = evaluate_vs_opponent(player, eng, opp, openings)
         ladder[opp] = res
         lo, hi = res["ci95"]
         print(
@@ -320,22 +406,26 @@ def main():
             f"diff={res['mean_disc_diff_finished']:+5.1f}  ({time.time()-t1:.1f}s)"
         )
 
-    phases = evaluate_isolated_phases(
-        model, tok, eng, n_games=args.isolated_games, show_legal=show_legal, batch_size=args.batch_size
-    )
-    print("Isolated teacher-board accuracy:")
-    for p in ("opening", "midgame", "endgame"):
-        r = phases[p]
-        reg = f"  exact_regret={r['mean_exact_regret']:.2f} discs" if r["mean_exact_regret"] is not None else ""
-        print(
-            f"  {p:8s} (n={r['n']:4d}): legal={100*r['legal_rate']:6.2f}%  "
-            f"exact={100*r['exact_teacher_rate']:5.1f}%  opt_tie={100*r['optimal_tie_rate']:5.1f}%{reg}"
-        )
+    phases = None
+    if not args.ckpt.startswith("engine:"):
+        phases = evaluate_isolated_phases(player, eng, seen, n_games=args.isolated_games)
+        print("Isolated teacher-board accuracy (optimal_tie is the main metric; *_unseen = not in training):")
+        for p in PHASES:
+            for key in (p, f"{p}_unseen"):
+                r = phases[key]
+                reg = f"  exact_regret={r['mean_exact_regret']:.2f} discs" if r["mean_exact_regret"] is not None else ""
+                print(
+                    f"  {key:15s} (n={r['n']:4d}): legal={100*r['legal_rate']:6.2f}%  "
+                    f"opt_tie={100*r['optimal_tie_rate']:5.1f}%  exact={100*r['exact_teacher_rate']:5.1f}%{reg}"
+                )
 
     report = {
         "ckpt": args.ckpt,
         "show_legal": show_legal,
-        "games_per_opponent": args.games,
+        "decode": args.decode,
+        "open_plies": args.open_plies,
+        "train_file": args.train_file,
+        "games_per_opponent": 2 * len(openings),
         "isolated_games": args.isolated_games,
         "elapsed_s": time.time() - t0,
         "ladder": ladder,
