@@ -66,13 +66,14 @@
 | `scripts/flow.py` + `scripts/flow_template.html` | Build the interactive training-step data-flow page (`runs/flow.html`) from checkpoints |
 | `scripts/tree.py` + `scripts/tree_template.html` | Build the interactive experiment tree (`runs/tree.html`) |
 | `scripts/demo_site.py` + `demo/index.html` | Assemble the in-browser Reading-QA WASM demo into `runs/demo/` |
-| `scripts/tiles_site.py` + `demo/2048.html` | Assemble the in-browser 2048 WASM demo into `runs/2048/` |
-| `scripts/cube_site.py` + `demo/cube.html` | Assemble the in-browser 3D Rubik's Cube WASM demo into `runs/cube-site/` |
+| `scripts/game_site.py` + `demo/game/` | Assemble the unified in-browser multi-game WASM demo (2048, 3D Cube, 9×9 Minesweeper, sharing one 50M model) into `runs/game/` |
+| `scripts/tiles_site.py` + `demo/2048.html` | Standalone 2048 WASM demo builder (`runs/2048/`) |
+| `scripts/cube_site.py` + `demo/cube.html` | Standalone 3D Rubik's Cube WASM demo builder (`runs/cube-site/`) |
 
 ## Local artifacts (gitignored)
 
 - `data/` — tokenizer and tokenized `.bin` shards / task JSONL datasets
-- `runs/<run>/` — per-run `config.json`, `log.jsonl`, `samples.md`, plus summary tables (`runs/results.tsv`, `runs/bench.tsv`, `runs/sft.tsv`, `runs/grpo.tsv`) and generated HTML/site outputs (`runs/flow.html`, `runs/tree.html`, `runs/demo/`, `runs/2048/`, `runs/cube-site/`, `runs/gguf/`)
+- `runs/<run>/` — per-run `config.json`, `log.jsonl`, `samples.md`, plus summary tables (`runs/results.tsv`, `runs/bench.tsv`, `runs/sft.tsv`, `runs/grpo.tsv`) and generated HTML/site outputs (`runs/flow.html`, `runs/tree.html`, `runs/demo/`, `runs/game/`, `runs/2048/`, `runs/cube-site/`, `runs/gguf/`)
 - `ckpt/` — `.pt` checkpoints
 - `prompts.txt` — fixed prompts sampled periodically during pretraining
 - `tests/` — unit tests covering model, optimizers, data, eval, SFT, GRPO, quantization, tasks, tiles, and site builders (`uv run pytest`)
