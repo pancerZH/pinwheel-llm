@@ -5,7 +5,7 @@ Runs (skipping already-computed outputs unless --force):
   2. 2048       : pinwheel.play (1200 fixed-seed games, lookahead) -> runs/tiles/<name>-1200.json
   3. Minesweeper: scripts/mines_eval.py (1000 games) -> runs/mines/<name>-1000.json
   4. Language   : pinwheel.eval (val_bpb) + pinwheel.bench (hellaswag) -> runs/regress/<name>-{bpb.tsv,hellaswag.txt}
-  5. Leakage    : scripts/move_leak.py --cube --mines -> runs/regress/<name>-leak.txt
+  5. Leakage    : scripts/move_leak.py --cube --mines --othello -> runs/regress/<name>-leak.txt
 
     uv run python scripts/regress.py run ckpt/9c-quad-fresh.pt
     uv run python scripts/regress.py compare 9b-quad-small-manual 9d-gn-b-s0
@@ -74,7 +74,8 @@ def run_regression(ckpt: str, force: bool = False):
 
     leak_file = Path(f"runs/regress/{name}-leak.txt")
     if force or set(_read_leak(name)) != set(LEAK_METRICS):
-        _run_cmd([PY, "scripts/move_leak.py", ckpt, "--samples", "512", "--show", "2", "--cube", "--mines"], leak_file)
+        _run_cmd([PY, "scripts/move_leak.py", ckpt, "--samples", "512", "--show", "2", "--cube", "--mines",
+                  "--othello"], leak_file)
 
 
 def _has_guess_scores(path):
@@ -114,7 +115,7 @@ def _read_hs(name):
     return None
 
 
-LEAK_METRICS = ("move-token", "cube-face", "mines-#", "mines-coord")
+LEAK_METRICS = ("move-token", "cube-face", "mines-#", "mines-coord", "othello-cell")
 
 
 def _read_leak(name):

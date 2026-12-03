@@ -83,6 +83,7 @@ def main():
     ap.add_argument("--show", type=int, default=3, help="continuations to print per model")
     ap.add_argument("--cube", action="store_true", help="also measure Rubik's cube face-token ( U/R/F/D/L/B) leakage")
     ap.add_argument("--mines", action="store_true", help="also measure Minesweeper coordinates and '#' tokens")
+    ap.add_argument("--othello", action="store_true", help="also measure Othello board-cell tokens (+ X O *)")
     args = ap.parse_args()
     data = TokenData(args.data_dir)
     for path in args.ckpts:
@@ -113,6 +114,12 @@ def main():
             coords, longest = coordinate_runs(texts)
             print(f"{path}\tmines-coord\tfree text {1000*coords/out.numel():.2f} per 1000 tokens\t"
                   f"longest run {longest}", flush=True)
+        if args.othello:
+            o_toks = torch.tensor([tok.encode(ch).ids[0] for ch in "+XO*"], device="cuda")
+            omass, otop = teacher_forced(model, data, o_toks, args.eval_tokens)
+            o_per_k, o_long = token_runs(out, o_toks)
+            print(f"{path}\tothello-cell prob {100 * omass:.3f}%\ttop-1 {100 * otop:.3f}%\t"
+                  f"free text {o_per_k:.2f} per 1000 tokens\tlongest run {o_long}", flush=True)
         for i in range(args.show):
             print(f"  [{tok.decode(x[i, -24:].tolist())!r}] -> {tok.decode(out[i].tolist())!r}")
 
