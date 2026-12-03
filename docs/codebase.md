@@ -28,7 +28,7 @@
 | `pinwheel/patching.py` | Activation patching through nnsight (Zhang & Nanda 2024): STR / Gaussian-noise corruption, head / residual / attention / MLP sites with sliding windows, logit-difference, probability and KL effects, 2-SD detection (requires `uv sync --group interp`) |
 | `pinwheel/neurons.py` | Task-specific FFN neurons (Leng & Xiong 2024): attribution sum of dL/dω·ω per SwiGLU channel, top-k% selection, deactivation, Jaccard overlap |
 | `pinwheel/probe.py` | Linear probes with early stopping and probe directions for interventions (Nanda, Lee & Wattenberg 2023) |
-| `pinwheel/crosscoder.py` | Sparse acausal crosscoders with the L1-of-norms penalty, relative decoder norm and decoder cosine for model diffing (Lindsey et al. 2024) |
+| `pinwheel/crosscoder.py` | Sparse acausal crosscoders, L1-of-norms (Lindsey et al. 2024) or BatchTopK, with relative decoder norm, decoder cosine and Latent Scaling for model diffing (Minder et al. 2025) |
 
 ## Scripts (`scripts/`)
 
@@ -63,7 +63,7 @@
 | `scripts/ioi_patching.py` | Validates `pinwheel/patching.py` by reproducing Zhang & Nanda's GPT-2 small IOI head detections (their Tables 4 and 5) |
 | `scripts/task_neurons.py` | Task-specific FFN neurons of a multi-task checkpoint: overlap, depth, and deactivation against random controls |
 | `scripts/othello_probe.py` | Per-layer linear probes for Othello board state and legal moves at the answer position, with controls, and probe-direction interventions |
-| `scripts/crosscoder_diff.py` | Crosscoder model diff of two checkpoints on language and game tokens (with a self-diff control) |
+| `scripts/crosscoder_diff.py` | Crosscoder model diff of two checkpoints on language and game tokens (BatchTopK by default, Latent Scaling of one-model latents, self-diff control) |
 | `scripts/stage2_preflight.py` | Stage 2 batch-size sweep and WSD confirmation runner |
 | `scripts/muon.sh` | Stage 2e 300M-token AdamW reference and Muon LR sweep |
 

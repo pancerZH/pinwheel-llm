@@ -8,6 +8,13 @@ decoder norm r = |d_B| / (|d_A| + |d_B|): about 0 means only model A uses it, ab
 the decoder cosine of shared latents; and which data each latent fires on. --self_control diffs a model against
 itself, where every latent must come out shared: the check that the method finds no differences where none exist.
 
+The default is the BatchTopK crosscoder (--k 100) with Latent Scaling of every one-model latent (Minder et al. 2025):
+an L1 crosscoder (--k 0) makes latents look one-model-only that the other model has too. A one-model latent counts
+only if the other model has little of it in its reconstruction error (nu_err < 0.2) and its reconstruction
+(nu_rec < 0.5). Scaling checks every latent leaning to one model (r < 0.3 or r > 0.7: BatchTopK puts few beyond 0.1
+and 0.9; Minder et al. check the top ones by relative norm) that fires at least --min_fires times in the evaluation
+tokens.
+
     uv run python scripts/crosscoder_diff.py ckpt/4b-anneal-m2-10b.pt ckpt/10b-quint-canon.pt --layer 5
 """
 
@@ -21,7 +28,7 @@ import torch
 
 from capacity_map import load_ckpt
 from capacity_map4 import TRAIN_SETS
-from pinwheel.crosscoder import Crosscoder, evaluate, norm_scales, train
+from pinwheel.crosscoder import Crosscoder, evaluate, latent_scaling, norm_scales, train
 from pinwheel.data import TokenData
 from pinwheel.qa import iter_set
 from pinwheel.sft import collate, encode
@@ -98,7 +105,10 @@ def main():
     ap.add_argument("--layer", type=int, default=5)
     ap.add_argument("--self_control", action="store_true", help="diff model_b against itself")
     ap.add_argument("--latents", type=int, default=16384)
-    ap.add_argument("--lam", type=float, default=2.0)
+    ap.add_argument("--k", type=int, default=100, help="BatchTopK latents per token; 0 = L1 penalty with --lam")
+    ap.add_argument("--lam", type=float, default=3.0)
+    ap.add_argument("--init_norm", type=float, default=None, help="decoder norm per source at init (0.1 L1, 1 BatchTopK)")
+    ap.add_argument("--min_fires", type=int, default=100)
     ap.add_argument("--lr", type=float, default=1e-4)
     ap.add_argument("--steps", type=int, default=30000)
     ap.add_argument("--batch_size", type=int, default=4096)
@@ -131,7 +141,7 @@ def main():
                 yield acts[i : i + args.batch_size] / scales[:, None]
             acts, _ = data.refill(args.buffer)
 
-    cc = Crosscoder(2, cfg.d_model, args.latents, seed=args.seed).to(args.device)
+    cc = Crosscoder(2, cfg.d_model, args.latents, seed=args.seed, k=args.k, init_norm=args.init_norm).to(args.device)
     train(cc, batches(), args.steps, args.lam, args.lr, log_every=1000)
 
     acts, src = data.refill(args.eval_tokens)
@@ -157,23 +167,42 @@ def main():
     share = density / density.sum(1, keepdim=True).clamp(min=1e-12)
     r = cc.relative_norm().cpu()
     groups = {"A-only": r < 0.1, "B-only": r > 0.9, "shared": (r > 0.3) & (r < 0.7)}
+
+    # Latent Scaling of the one-model latents along their decoder in their own model; nu = the other model's share.
+    frequent = (st["fire_rate"] * len(acts) >= args.min_fires).cpu()
+    scaling = {}
+    for name, own, lean in (("A-only", 0, r < 0.3), ("B-only", 1, r > 0.7)):
+        idx = torch.nonzero(lean & frequent).flatten()
+        if not len(idx):
+            continue
+        ls = latent_scaling(cc, acts, idx.tolist(), source=own)
+        nu_err, nu_rec = ls["nu_err"][1 - own], ls["nu_rec"][1 - own]
+        real = (ls["beta_err"][1 - own] >= 0) & (nu_err < 0.2) & (nu_rec < 0.5)
+        groups[f"{name} (scaled)"] = torch.zeros_like(r, dtype=torch.bool).index_fill_(0, idx[real], True)
+        quart = lambda v: " ".join(f"{x:.2f}" for x in torch.quantile(v.float(), torch.tensor([.25, .5, .75])).tolist())
+        print(f"Latent Scaling, r {'< 0.3' if own == 0 else '> 0.7'}, firing >= {args.min_fires} times: {len(idx)} "
+              f"latents, nu_err quartiles "
+              f"{quart(nu_err)}, nu_rec quartiles {quart(nu_rec)}; really {name[0]}-only (nu_err < 0.2, nu_rec < 0.5): {int(real.sum())}")
+        scaling[name] = {"latents": idx.tolist(), "nu_err": nu_err.tolist(), "nu_rec": nu_rec.tolist(),
+                         "beta_err": ls["beta_err"].tolist(), "beta_rec": ls["beta_rec"].tolist()}
+
     summary = {}
     for name, m in groups.items():
         m = m & live.cpu()
         top_src = share[m].argmax(1)
         counts = {s: int((top_src == i).sum()) for i, s in enumerate(SOURCES)}
         summary[name] = {"count": int(m.sum()), "by_top_source": counts}
-        print(f"{name:7s} {int(m.sum()):6d} latents; most active on: "
+        print(f"{name:16s} {int(m.sum()):6d} latents; most active on: "
               + " ".join(f"{s} {c}" for s, c in counts.items()))
 
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     tag = f"{Path(args.model_a).stem if not args.self_control else Path(args.model_b).stem}-vs-" \
-          f"{Path(args.model_b).stem}-L{args.layer}"
+          f"{Path(args.model_b).stem}-L{args.layer}-{f'k{args.k}' if args.k else f'l1-{args.lam:g}'}"
     torch.save({"state": cc.state_dict(), "scales": scales.cpu(), "args": vars(args)}, out / f"{tag}.pt")
     (out / f"{tag}.json").write_text(json.dumps({
         "args": vars(args), "fvu": st["fvu"], "l0": st["l0"], "dead": st["dead"], "rel_hist": hist,
-        "shared_cos_quantiles": q, "groups": summary, "share": share.tolist(),
+        "shared_cos_quantiles": q, "groups": summary, "latent_scaling": scaling, "share": share.tolist(),
         "relative_norm": cc.relative_norm().cpu().tolist(), "fire_rate": st["fire_rate"].tolist()}, indent=1))
 
 
