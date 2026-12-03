@@ -71,8 +71,21 @@ def pruning_language_batches(data_dir, n_fit, seq_len, device):
     return held_out
 
 
-def _sft_sensitivity(model, examples, n_items: int, micro_batch: int, pad: int, device: str):
-    """Accumulate mean (g * w)^2 over batches for an SFT task, and return (scores_dict, mean_loss)."""
+def _add_grads(model, grads, k):
+    """Sum each parameter's gradient into grads[k % 2]: gradients of even and odd batches kept apart."""
+    with torch.no_grad():
+        for name, p in model.named_parameters():
+            if p.grad is not None:
+                acc = grads[k % 2]
+                if name not in acc:
+                    acc[name] = torch.zeros_like(p, dtype=torch.float32)
+                acc[name].add_(p.grad.float())
+
+
+def _sft_sensitivity(model, examples, n_items: int, micro_batch: int, pad: int, device: str, grads=None):
+    """Accumulate mean (g * w)^2 over batches for an SFT task, and return (scores_dict, mean_loss).
+
+    grads: optional pair of dicts, filled with the summed gradients of even and odd batches (see _add_grads)."""
     n_items = min(n_items, len(examples))
     rows = list(range(n_items))
     scores = {name: torch.zeros_like(p, dtype=torch.float32) for name, p in model.named_parameters()}
@@ -92,6 +105,8 @@ def _sft_sensitivity(model, examples, n_items: int, micro_batch: int, pad: int, 
         loss.backward()
         total_nll += nll.item()
         total_toks += n_ans
+        if grads is not None:
+            _add_grads(model, grads, n_batches)
         n_batches += 1
         with torch.no_grad():
             for name, p in model.named_parameters():
@@ -105,7 +120,7 @@ def _sft_sensitivity(model, examples, n_items: int, micro_batch: int, pad: int, 
     return scores, total_nll / total_toks
 
 
-def _lang_sensitivity(model, data_dir: str, n_seqs: int, seq_len: int, micro_batch: int, device: str):
+def _lang_sensitivity(model, data_dir: str, n_seqs: int, seq_len: int, micro_batch: int, device: str, grads=None):
     """Accumulate mean (g * w)^2 over FineWeb-Edu val.bin windows, and return (scores_dict, mean_loss)."""
     td = TokenData(data_dir)
     scores = {name: torch.zeros_like(p, dtype=torch.float32) for name, p in model.named_parameters()}
@@ -119,6 +134,8 @@ def _lang_sensitivity(model, data_dir: str, n_seqs: int, seq_len: int, micro_bat
             loss = model(x, y)
         loss.backward()
         total_loss += loss.item()
+        if grads is not None:
+            _add_grads(model, grads, n_batches)
         n_batches += 1
         with torch.no_grad():
             for name, p in model.named_parameters():

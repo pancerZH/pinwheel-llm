@@ -5,7 +5,12 @@ Generalizes capacity_map.py to language + 2048, CFOP cube, Minesweeper and, with
      17,280 SwiGLU MLP neurons, and 10 layers (exclusive %, shared %, unused %, pairwise cosine matrix).
   2. Live surgical pruning verification: zeroes unused / each task's exclusive block parameters and re-measures
      every dev loss and the SFT tasks' teacher-forced exact match, on held-out games and text, alongside three same-size random controls.
-  3. Scaling-law language opportunity cost as tasks are added (--bpb_curve: val_bpb of the base and of each
+  3. Module composition: where each task's Fisher energy and masks sit, attention vs FFN and, within attention,
+     Q+K (where to look) vs V+O (what to read out).
+  4. Gradient conflict: cosine between the tasks' mean training-set gradients (negative = they pull the shared
+     weights apart), overall, per module and per layer, with each task's split-half reliability (even vs odd batches).
+     At the end of joint training the weighted task gradients nearly cancel, so what is left is the tug of war.
+  5. Scaling-law language opportunity cost as tasks are added (--bpb_curve: val_bpb of the base and of each
      checkpoint with one more task, ending with this one): an UPPER BOUND (it counts the one-off SFT optimisation
      tax as lost capacity too); only the differences between task counts are meaningful.
 See capacity_map.py for the caveats (per-example Fisher with --fisher_batch 1; near-zero-loss tasks).
@@ -22,9 +27,11 @@ import copy
 import json
 from pathlib import Path
 
+import itertools
+
 import torch
 
-from pinwheel.qa import load_set
+from pinwheel.qa import iter_set, load_set
 from pinwheel.sft import encode
 from capacity_map import (
     _lang_sensitivity,
@@ -40,6 +47,8 @@ from capacity_map import (
 )
 
 GAMES = {"tiles": "2048", "cube": "Cube", "mines": "Mines", "othello": "Othello"}
+TRAIN_SETS = {"tiles": "tiles-train-fresh-after", "cube": "cube8-train-300k", "mines": "mines-train-160k",
+              "othello": "othello-canon-train-60k"}
 LABELS = {"lang": "Lang", **GAMES}
 TASKS: tuple[str, ...] = ()  # "lang" then the games in use, set in main()
 
@@ -67,6 +76,28 @@ def venn(masks: dict[str, torch.Tensor]) -> dict:
         "unused": pct(cnt == 0),
         "jaccard": jaccard,
     }
+
+
+MODULES = {"Q": "attn.wq.", "K": "attn.wk.", "V": "attn.wv.", "O": "attn.wo.", "FFN": "mlp.w_"}
+
+
+def module_of(name: str) -> str:
+    return next((m for m, key in MODULES.items() if key in name), "norm")
+
+
+def split_shares(by_module: dict[str, float]) -> dict:
+    """Attention % of attention + FFN, and Q+K % of attention."""
+    attn = sum(by_module[m] for m in "QKVO")
+    return {"attn": 100.0 * attn / max(1e-30, attn + by_module["FFN"]),
+            "qk": 100.0 * (by_module["Q"] + by_module["K"]) / max(1e-30, attn)}
+
+
+def fmt_shares(sh: dict) -> str:
+    return f"attn {sh['attn']:5.1f}% (QK {sh['qk']:5.1f}%)"
+
+
+def cos(a: torch.Tensor, b: torch.Tensor) -> float:
+    return float((a @ b) / (a.norm() * b.norm() + 1e-30))
 
 
 def per_task(values: dict, fmt: str = "5.1f", suffix: str = "%") -> str:
@@ -110,6 +141,8 @@ def main():
     ap.add_argument("--micro_batch", type=int, default=32)
     ap.add_argument("--fisher_batch", type=int, default=1, help="examples per gradient in the sensitivity pass")
     ap.add_argument("--energy", type=float, default=0.90)
+    ap.add_argument("--grad_n", type=int, default=32768, help="training examples per game for the mean gradients")
+    ap.add_argument("--grad_lang_seqs", type=int, default=1024, help="language windows for the mean gradient")
     ap.add_argument("--bpb_curve", default="",
                     help="comma-separated val_bpb of the base, then of the 1-task, 2-task, ... checkpoints, ending with this one")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
@@ -167,6 +200,68 @@ def main():
         per_layer.append(row)
         print(f"  L{i:02d}: {per_task(row)}")
 
+    # Module composition: Fisher energy, and parameter counts inside the masks
+    modules = [module_of(n) for n in block_names]
+    sizes = [model.get_parameter(n).numel() for n in block_names]
+    mod_names = [*MODULES, "norm"]
+    gid = torch.cat([torch.full((sz,), mod_names.index(m), device=args.device) for m, sz in zip(modules, sizes)])
+
+    def mask_shares(mask: torch.Tensor) -> dict:
+        counts = torch.bincount(gid[mask], minlength=len(mod_names)).tolist()
+        return split_shares(dict(zip(mod_names, counts)))
+
+    every = split_shares({m: float(sum(sz for mm, sz in zip(modules, sizes) if mm == m)) for m in mod_names})
+    energy_sh = {t: split_shares({m: sum(s_map[t][n].sum().item() for n, mm in zip(block_names, modules) if mm == m)
+                                  for m in mod_names}) for t in TASKS}
+    exclusive_masks = {}
+    for t in TASKS:
+        others = torch.zeros_like(p_masks[t])
+        for o in TASKS:
+            if o != t:
+                others |= p_masks[o]
+        exclusive_masks[t] = p_masks[t] & ~others
+    all_way = torch.ones_like(p_masks["lang"])
+    for t in TASKS:
+        all_way &= p_masks[t]
+    composition = {
+        "all_params": every,
+        "energy": energy_sh,
+        "marginal": {t: mask_shares(p_masks[t]) for t in TASKS},
+        "exclusive": {t: mask_shares(exclusive_masks[t]) for t in TASKS},
+        "all_way": mask_shares(all_way),
+    }
+    print(f"\n--- Module composition: attention % of attention+FFN, (Q+K % of attention) ---")
+    print(f"  All block params : {fmt_shares(every)}")
+    print(f"  All-way shared   : {fmt_shares(composition['all_way'])}")
+    for t in TASKS:
+        print(f"  {LABELS[t]:8s} energy {fmt_shares(energy_sh[t])} | marginal mask {fmt_shares(composition['marginal'][t])}"
+              f" | exclusive mask {fmt_shares(composition['exclusive'][t])}")
+
+    # Gradient conflict between the tasks' mean gradients
+    def flat(d: dict, names) -> torch.Tensor:
+        return torch.cat([d[n].flatten() for n in names])
+
+    print(f"\nMean gradients: {args.grad_n} training examples per game, {args.grad_lang_seqs} language windows ...")
+    halves = {t: ({}, {}) for t in TASKS}
+    _lang_sensitivity(model, args.lang_dir, args.grad_lang_seqs, args.seq_len, 16, args.device, halves["lang"])
+    for g in games:
+        ex = encode(tok, itertools.islice(iter_set(TRAIN_SETS[g]), args.grad_n))
+        _sft_sensitivity(model, ex, len(ex), args.micro_batch, pad, args.device, halves[g])
+    grad = {t: {n: halves[t][0][n] + halves[t][1][n] for n in block_names} for t in TASKS}
+    reliability = {t: cos(flat(halves[t][0], block_names), flat(halves[t][1], block_names)) for t in TASKS}
+    print("\n--- Gradient conflict: cosine of mean gradients over block params (negative = conflict) ---")
+    print("  split-half reliability (even vs odd batches): " + " | ".join(f"{LABELS[t]} {r:+.3f}" for t, r in reliability.items()))
+    groups = {"all": block_names, **{m: [n for n, mm in zip(block_names, modules) if mm == m] for m in MODULES}}
+    groups.update({f"L{i:02d}": [n for n in block_names if n.startswith(f"blocks.{i}.")] for i in range(mcfg.n_layer)})
+    grad_cos = {}
+    for i, a in enumerate(TASKS):
+        for b in TASKS[i + 1 :]:
+            grad_cos[f"{a}_{b}"] = {k: cos(flat(grad[a], names), flat(grad[b], names)) for k, names in groups.items()}
+    for key, row in grad_cos.items():
+        layers_s = " ".join(f"{row[f'L{i:02d}']:+.2f}" for i in range(mcfg.n_layer))
+        print(f"  {key:15s}: all {row['all']:+.3f} | " + " ".join(f"{m} {row[m]:+.3f}" for m in MODULES)
+              + f" | layers {layers_s}")
+
     # Live surgical pruning
     lang_batches = pruning_language_batches(args.lang_dir, args.n_lang_seqs, args.seq_len, args.device)
     orig_state = copy.deepcopy({n: model.state_dict()[n] for n in block_names})
@@ -201,11 +296,7 @@ def main():
         any_active |= p_masks[t]
     prune_results["unused"] = test_prune("unused", ~any_active)
     for t in TASKS:
-        others = torch.zeros_like(p_masks[t])
-        for o in TASKS:
-            if o != t:
-                others |= p_masks[o]
-        prune_results[f"{t}_only"] = test_prune(f"{t}_only", p_masks[t] & ~others)
+        prune_results[f"{t}_only"] = test_prune(f"{t}_only", exclusive_masks[t])
 
     sc_out = None
     if args.bpb_curve:
@@ -233,6 +324,9 @@ def main():
                     "cos_heads": cos_h,
                     "cos_mlp": cos_m,
                     "per_layer": per_layer,
+                    "composition": composition,
+                    "grad_reliability": reliability,
+                    "grad_cos": grad_cos,
                     "prune_results": prune_results,
                     "scaling_law": sc_out,
                 },
