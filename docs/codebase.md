@@ -51,7 +51,7 @@
 | `scripts/mines_eval.py` | Closed-loop and per-tier (`single` / `coupled` / `guess`) Minesweeper evaluation + paired 95% CI comparator |
 | `scripts/regress.py` | Standard 5-way multi-task regression runner and paired B−A 95% CI comparator |
 | `scripts/capacity_map.py` | 3-task per-example Fisher sensitivity, random-mask-controlled surgical pruning, and scaling-law upper-bound cost |
-| `scripts/capacity_map4.py` | 4-task extension of `capacity_map.py` (language, 2048, cube, Minesweeper) |
+| `scripts/capacity_map4.py` | multi-task extension of `capacity_map.py` (language, 2048, cube, Minesweeper, optional Othello) |
 | `scripts/delta_svd.py` | Per-matrix SVD effective rank and Frobenius cosine of ΔW with same-task (`--ref_ckpt`) and random baselines |
 | `scripts/plot.py` | Plot and compare training / validation BPB curves across runs |
 | `scripts/scaling.py` | Fit and plot the Stage 1 mini scaling law (run via `scripts/scaling.sh`) |
