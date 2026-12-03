@@ -13,9 +13,12 @@ models), their acausal crosscoder:
 The L1 sparsity term weights each latent by the L1 norm of its per-source decoder norms (their "L1 of norms"; the L2
 version finds only shared latents). Each source is divided by a constant so that its mean squared norm is d.
 
-Recipe, from Anthropic's April 2024 SAE update: decoder vectors in random directions with the same norm per source
-(0.1 for L1, 1 for BatchTopK as in Minder et al.), W_enc = W_dec transposed, zero biases, Adam, lam ramped up from 0
-over the first 5% of steps and the learning rate decayed to 0 over the last 20%.
+Recipe, from Anthropic's April 2024 SAE update: decoder vectors in random directions, norm 0.1 per source (1 for
+BatchTopK as in Minder et al.), W_enc = W_dec transposed, zero biases, Adam, lam ramped up from 0 over the first 5% of
+steps and the learning rate decayed to 0 over the last 20%. A latent starts with the same decoder vector in every
+source (Minder et al. pair them): sources that see the same data get the same gradient, so a random difference at
+init would never go away, and without an L1 term to shrink it, it shows as a low decoder cosine (in a self-diff,
+median 0.42 instead of 1).
 
 Model diffing with two sources A and B: the relative decoder norm r_i = ||d_i^B|| / (||d_i^A|| + ||d_i^B||) is near
 0 for latents only A uses, near 1 for B-only ones and near 0.5 for shared ones. Minder et al. show the L1 penalty
@@ -36,7 +39,7 @@ class Crosscoder(nn.Module):
                  aux_weight=1 / 32):
         super().__init__()
         g = torch.Generator().manual_seed(seed)
-        dec = torch.randn(n_latents, n_sources, d, generator=g)
+        dec = torch.randn(n_latents, 1, d, generator=g).expand(-1, n_sources, -1)  # the same in every source
         dec = (init_norm or (1.0 if k else 0.1)) * dec / dec.norm(dim=-1, keepdim=True)
         self.W_dec = nn.Parameter(dec)  # (F, S, d)
         self.W_enc = nn.Parameter(dec.permute(1, 2, 0).clone())  # (S, d, F)

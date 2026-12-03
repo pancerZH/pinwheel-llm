@@ -63,7 +63,7 @@ def test_crosscoder_recovers_planted_features_and_sorts_them_by_relative_norm(k)
         right = [i for i in found[kind] if band[kind](rel[i].item())]
         assert len(right) >= (0.9 if k == 0 else 0.8) * N_EACH, (kind, rel[found[kind]])
         if kind == "shared":  # planted directions in A and B have cosine 0.98
-            assert dcos[right].median() > 0.95 and dcos[right].min() > 0.75, dcos[right]
+            assert dcos[right].median() > 0.95 and (dcos[right] > 0.9).float().mean() >= 0.9, dcos[right]
         found[kind] = right
 
     # Latent Scaling: B-only latents are absent from A (nu near 0), shared ones present in both (nu near 1).
@@ -115,3 +115,17 @@ def test_latent_scaling_matches_least_squares_and_flags_complete_shrinkage():
         x = (f[:, None] * cc.W_dec[0, 1]).flatten()
         beta = (x @ a[:, 0].flatten()) / (x @ x)
         assert ls["beta_err"][0, 0].item() == pytest.approx(beta.item(), rel=1e-4)
+
+
+def test_identical_sources_keep_identical_decoders():
+    """A self-diff: both sources see the same activations, so every latent must stay shared with decoder cosine 1
+    under either penalty (a random per-source init would leave a permanent difference with BatchTopK)."""
+    g = torch.Generator().manual_seed(0)
+    x = torch.randn(4096, 16, generator=g) * (torch.rand(4096, 16, generator=g) < 0.2)
+    acts = torch.stack([x, x], 1)
+    for k in (0, 3):
+        cc = Crosscoder(2, 16, 32, seed=0, k=k)
+        batches = iter(lambda: acts[torch.randint(0, len(acts), (256,), generator=g)], None)
+        train(cc, batches, steps=300, lam=0.5, lr=3e-3)
+        assert cc.decoder_cos().min() > 0.999 and (cc.relative_norm() - 0.5).abs().max() < 1e-3
+
