@@ -61,6 +61,9 @@
 | `scripts/scaling.py` | Fit and plot the Stage 1 mini scaling law (run via `scripts/scaling.sh`) |
 | `scripts/gpt2_ref.py` | Score OpenAI GPT-2 124M on the same evaluation harness |
 | `scripts/ioi_patching.py` | Validates `pinwheel/patching.py` by reproducing Zhang & Nanda's GPT-2 small IOI head detections (their Tables 4 and 5) |
+| `scripts/task_neurons.py` | Task-specific FFN neurons of a multi-task checkpoint: overlap, depth, and deactivation against random controls |
+| `scripts/othello_probe.py` | Per-layer linear probes for Othello board state and legal moves at the answer position, with controls, and probe-direction interventions |
+| `scripts/crosscoder_diff.py` | Crosscoder model diff of two checkpoints on language and game tokens (with a self-diff control) |
 | `scripts/stage2_preflight.py` | Stage 2 batch-size sweep and WSD confirmation runner |
 | `scripts/muon.sh` | Stage 2e 300M-token AdamW reference and Muon LR sweep |
 
