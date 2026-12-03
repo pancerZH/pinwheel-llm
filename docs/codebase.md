@@ -25,6 +25,7 @@
 | `pinwheel/mimic.py` | Mimicking initialization: plant association and previous-token attention heads in a randomly initialized model |
 | `pinwheel/cube.py` | 3×3×3 Rubik's Cube simulator (3D-derived 18 outer-face moves) and exact lookup-table 8-stage CFOP teacher |
 | `pinwheel/mines.py` | 9×9 Beginner Minesweeper (10 mines) simulator and exact CSP + global mine-count probability teacher |
+| `pinwheel/patching.py` | Activation patching through nnsight (Zhang & Nanda 2024): STR / Gaussian-noise corruption, head / residual / attention / MLP sites with sliding windows, logit-difference, probability and KL effects, 2-SD detection (requires `uv sync --group interp`) |
 
 ## Scripts (`scripts/`)
 
@@ -56,6 +57,7 @@
 | `scripts/plot.py` | Plot and compare training / validation BPB curves across runs |
 | `scripts/scaling.py` | Fit and plot the Stage 1 mini scaling law (run via `scripts/scaling.sh`) |
 | `scripts/gpt2_ref.py` | Score OpenAI GPT-2 124M on the same evaluation harness |
+| `scripts/ioi_patching.py` | Validates `pinwheel/patching.py` by reproducing Zhang & Nanda's GPT-2 small IOI head detections (their Tables 4 and 5) |
 | `scripts/stage2_preflight.py` | Stage 2 batch-size sweep and WSD confirmation runner |
 | `scripts/muon.sh` | Stage 2e 300M-token AdamW reference and Muon LR sweep |
 

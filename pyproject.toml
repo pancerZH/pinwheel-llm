@@ -19,6 +19,10 @@ cpu = [
     "llama-cpp-python>=0.3.38",
 ]
 dev = ["pytest"]
+interp = [
+    "nnsight>=0.8.4",
+    "transformers>=5.25.1",
+]
 
 [build-system]
 requires = ["hatchling"]
