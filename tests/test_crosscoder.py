@@ -129,3 +129,36 @@ def test_identical_sources_keep_identical_decoders():
         train(cc, batches, steps=300, lam=0.5, lr=3e-3)
         assert cc.decoder_cos().min() > 0.999 and (cc.relative_norm() - 0.5).abs().max() < 1e-3
 
+
+
+def test_batchtopk_keeps_the_strength_ratio_of_a_feature_weaker_in_one_model():
+    """Minder et al.'s complete shrinkage, with ground truth: a feature both models have, at strength s in A and 1 in
+    B, should get relative norm 1 / (1 + s) and Latent Scaling nu near s. An L1 crosscoder pushes r of the weak ones
+    toward 1 (at lam 2, s = 0.2-0.4 gave r 0.91-1.00); BatchTopK should not."""
+    g = torch.Generator().manual_seed(100)
+    unit = lambda k: (lambda v: v / v.norm(dim=-1, keepdim=True))(torch.randn(k, D, generator=g))
+    eq, weak = unit(12), unit(12)
+    s_a = torch.tensor([0.2, 0.3, 0.4, 0.5] * 3)
+
+    def data(n, seed):
+        s = torch.Generator().manual_seed(seed)
+        coef = lambda: (torch.rand(n, 12, generator=s) < 0.08) * (0.5 + torch.rand(n, 12, generator=s))
+        ce, cw = coef(), coef()
+        return torch.stack([ce @ eq + (cw * s_a) @ weak, ce @ eq + cw @ weak], 1)
+
+    acts = data(60_000, 0)
+    scales = norm_scales(acts)
+    acts, test = acts / scales[:, None], data(20_000, 1) / scales[:, None]
+    torch.manual_seed(0)
+    cc = Crosscoder(2, D, 64, seed=0, k=2, dead_steps=200)
+    gb = torch.Generator().manual_seed(1)
+    train(cc, iter(lambda: acts[torch.randint(0, len(acts), (512,), generator=gb)], None), 4000, 0, lr=3e-3)
+    fire = evaluate(cc, test)["fire_rate"]
+    pairs = [(j, i) for j in range(12) if (i := match(cc, weak[j], 1, fire)) is not None]
+    assert len(pairs) >= 10
+    found, idx = torch.tensor([j for j, _ in pairs]), [i for _, i in pairs]
+    ideal = (1 / (1 + s_a * scales[1] / scales[0]))[found]  # normalization rescales each model
+    assert (cc.relative_norm()[idx] - ideal).abs().max() < 0.08, (cc.relative_norm()[idx], ideal)
+    nu = latent_scaling(cc, test, idx)["nu_err"][0] * (scales[0] / scales[1]).item()
+    ratio = nu / s_a[found]
+    assert ratio.min() > 0.8 and ratio.max() < 1.4, ratio
