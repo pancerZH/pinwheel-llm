@@ -8,7 +8,7 @@ Evaluates a checkpoint on held-out seeds (20_000_000+, disjoint from train/dev):
      model replay memorized teacher games instead of playing.
      Illegal or malformed moves terminate the game as an immediate loss and are tracked separately.
   2. Isolated 1-shot accuracy on held-out teacher positions split by phase (opening / midgame / endgame), each also
-     reported on positions absent from the training file (`*_unseen`): legal rate, exact teacher match,
+     reported on positions absent from the training file up to symmetry (`*_unseen`): legal rate, exact teacher match,
      optimal-tie match (score == best_score, the main metric: about a quarter of endgame positions have tied best
      moves and the label is only the lexicographically smallest), and exact disc-diff regret in endgame.
 
@@ -21,6 +21,8 @@ Examples:
     uv run python scripts/othello_eval.py ckpt/10a-othello-marked.pt --out runs/othello/10a-marked.json
     uv run python scripts/othello_eval.py ckpt/10a-othello-raw.pt --raw --out runs/othello/10a-raw.json
     uv run python scripts/othello_eval.py ckpt/10a-othello-raw.pt --raw --decode masked --out runs/othello/10a-raw-masked.json
+    uv run python scripts/othello_eval.py ckpt/10a-othello-raw.pt --raw --decode masked --sym --out runs/othello/10a-raw-sym.json
+    uv run python scripts/othello_eval.py ckpt/10c-othello-canon.pt --raw --canon --decode masked --out runs/othello/10c-canon.json
     uv run python scripts/othello_eval.py engine:teacher --opponents ab2,ab4 --out runs/othello/teacher.json
     uv run python scripts/othello_eval.py --compare runs/othello/10a-raw.json runs/othello/10a-marked.json
 """
@@ -58,12 +60,22 @@ def load_model(ckpt_path: str, device: str):
     return model, tok
 
 
-def board_key(me: int, opp: int) -> int:
-    return hash(othello.board_text(me, opp, show_legal=False))
+def board_key(me: int, opp: int) -> tuple[int, int]:
+    """A position up to symmetry: seen/unseen ignores orientation, so raw and canonical models share one test set."""
+    return othello.canonical(me, opp)[:2]
 
 
-def load_train_boards(path: str) -> set[int]:
-    """Hashes of every training board (legal-move markers removed), to tell seen positions from unseen ones."""
+_ME_BITS = str.maketrans("XO+*", "1000")
+_OPP_BITS = str.maketrans("XO+*", "0100")
+
+
+def _parse_board(context: str) -> tuple[int, int]:
+    cells = "".join(line[2:] for line in context.splitlines()[2:])[::-1]
+    return int(cells.translate(_ME_BITS), 2), int(cells.translate(_OPP_BITS), 2)
+
+
+def load_train_boards(path: str) -> set[tuple[int, int]]:
+    """Every training board up to symmetry, to tell seen positions from unseen ones."""
     if not path:
         return set()
     if not Path(path).exists():
@@ -71,12 +83,12 @@ def load_train_boards(path: str) -> set[int]:
         return set()
     t0 = time.time()
     with open(path) as f:
-        seen = {hash(json.loads(line)["context"].replace("*", "+")) for line in f}
-    print(f"Loaded {len(seen)} distinct training boards from {path} ({time.time() - t0:.1f}s)")
+        seen = {board_key(*_parse_board(json.loads(line)["context"])) for line in f}
+    print(f"Loaded {len(seen)} distinct training boards (up to symmetry) from {path} ({time.time() - t0:.1f}s)")
     return seen
 
 
-def make_openings(n: int, open_plies: int, seen: set[int]) -> list[tuple[str, ...]]:
+def make_openings(n: int, open_plies: int, seen: set[tuple[int, int]]) -> list[tuple[str, ...]]:
     """n distinct opening positions after open_plies random plies, none of them a training board (as move lists)."""
     openings, keys = [], set()
     for attempt in range(200 * n):
@@ -102,8 +114,8 @@ def make_openings(n: int, open_plies: int, seen: set[int]) -> list[tuple[str, ..
 
 
 @torch.inference_mode()
-def masked_moves(model, tok, boards: list[tuple[int, int]], show_legal: bool, batch_size: int) -> list[int]:
-    """For each board, the legal move with the highest joint log-prob of its column and row tokens."""
+def legal_logprobs(model, tok, boards: list[tuple[int, int]], show_legal: bool, batch_size: int) -> list[dict[int, float]]:
+    """For each board, the joint log-prob of the column and row tokens of every legal move."""
     col_ids = [answer_ids(tok, f"{c}1")[0] for c in othello.COLS]
     row_ids = [answer_ids(tok, f"a{r}")[1] for r in othello.ROWS]
     head = model.tok_emb.weight if model.head is None else model.head.weight
@@ -135,23 +147,47 @@ def masked_moves(model, tok, boards: list[tuple[int, int]], show_legal: bool, ba
             col_lp[i, c] = float(lp_first[j, c])
             row_lp[i, c] = lp_second[j].tolist()
 
-    # max keeps the first of tied moves: in coordinate order that is the lexicographically smallest, like the teacher.
-    return [max(sorted(sqs, key=othello.sq_name), key=lambda sq: col_lp[i, sq & 7] + row_lp[i, sq & 7][sq >> 3])
-            for i, sqs in enumerate(legal)]
+    return [{sq: col_lp[i, sq & 7] + row_lp[i, sq & 7][sq >> 3] for sq in sqs} for i, sqs in enumerate(legal)]
 
 
-def model_player(model, tok, show_legal: bool, decode: str, batch_size: int):
-    """A player: list of (me, opp) boards -> list of chosen squares (None if the answer is not a coordinate)."""
-    if decode == "masked":
-        return lambda boards: masked_moves(model, tok, boards, show_legal, batch_size)
+def best_scored(scores: dict[int, float]) -> int:
+    """The highest-scoring move; ties go to the lexicographically smallest coordinate, like the teacher."""
+    return max(sorted(scores, key=othello.sq_name), key=scores.get)
 
-    def play(boards):
+
+def model_player(model, tok, show_legal: bool, decode: str, batch_size: int, canon: bool = False, sym: bool = False):
+    """A player: list of (me, opp) boards -> list of chosen squares (None if the answer is not a coordinate).
+
+    canon: the model was trained on canonical boards, so it reads each board in its canonical orientation and its
+    move is turned back. sym (masked only): sum the legal-move log-probs over the 4 orientations of START_SYMS.
+    """
+
+    def free(boards):
         prompts = [prompt_ids(tok, othello.board_text(me, opp, show_legal=show_legal), othello.QUESTION)
                    for me, opp in boards]
         preds = greedy_answers(model, tok, prompts, batch_size=batch_size, max_new_tokens=MAX_NEW_TOKENS)
         return [othello.parse_move(p) for p in preds]
 
-    return play
+    def masked(boards):
+        frames = othello.START_SYMS if sym else (0,)
+        totals = [dict.fromkeys(othello.mask_to_sqs(othello.legal_moves(me, opp)), 0.0) for me, opp in boards]
+        for t in frames:
+            turned = [(othello.transform(me, t), othello.transform(opp, t)) for me, opp in boards]
+            for total, scores in zip(totals, legal_logprobs(model, tok, turned, show_legal, batch_size)):
+                for sq, lp in scores.items():
+                    total[othello.SYM_INV_SQ[t][sq]] += lp
+        return [best_scored(total) for total in totals]
+
+    play = masked if decode == "masked" else free
+    if not canon:
+        return play
+
+    def play_canonical(boards):
+        turned = [othello.canonical(me, opp) for me, opp in boards]
+        moves = play([(me, opp) for me, opp, _ in turned])
+        return [None if sq is None else othello.SYM_INV_SQ[t][sq] for sq, (_, _, t) in zip(moves, turned)]
+
+    return play_canonical
 
 
 def engine_player(kind: str, eng: othello.OthelloEngine):
@@ -282,7 +318,7 @@ def _new_stat() -> dict:
 def evaluate_isolated_phases(
     player,
     eng: othello.OthelloEngine,
-    seen: set[int],
+    seen: set[tuple[int, int]],
     n_games: int = 80,
     depth: int = 6,
     exact_empties: int = 12,
@@ -360,6 +396,8 @@ def main():
     ap.add_argument("--raw", action="store_true", help="omit legal-move '*' markers from board prompt")
     ap.add_argument("--decode", choices=("free", "masked"), default="free",
                     help="free generation (illegal = loss) or the best legal move by log-prob")
+    ap.add_argument("--canon", action="store_true", help="the model reads boards in canonical orientation (canon data)")
+    ap.add_argument("--sym", action="store_true", help="with --decode masked: sum log-probs over 4 board orientations")
     ap.add_argument("--games", type=int, default=472, help="games per ladder opponent (even: openings x 2 colors)")
     ap.add_argument("--open_plies", type=int, default=8, help="random plies before each ladder game")
     ap.add_argument("--train_file", default=str(DEFAULT_TRAIN_FILE),
@@ -376,6 +414,8 @@ def main():
         return
     if not args.ckpt:
         ap.error("provide a checkpoint path or --compare A B")
+    if args.sym and (args.decode != "masked" or args.canon):
+        ap.error("--sym needs --decode masked and no --canon")
 
     t0 = time.time()
     show_legal = not args.raw
@@ -385,8 +425,9 @@ def main():
         mode = args.ckpt
     else:
         model, tok = load_model(args.ckpt, args.device)
-        player = model_player(model, tok, show_legal, args.decode, args.batch_size)
-        mode = f"{'marked *' if show_legal else 'raw'}, {args.decode} decoding"
+        player = model_player(model, tok, show_legal, args.decode, args.batch_size, args.canon, args.sym)
+        board = "canonical" if args.canon else ("marked *" if show_legal else "raw")
+        mode = f"{board}, {args.decode} decoding{' + 4-way symmetry' if args.sym else ''}"
     seen = load_train_boards(args.train_file)
     openings = make_openings(args.games // 2, args.open_plies, seen)
     opponents = [x.strip() for x in args.opponents.split(",") if x.strip()]
@@ -423,6 +464,8 @@ def main():
         "ckpt": args.ckpt,
         "show_legal": show_legal,
         "decode": args.decode,
+        "canon": args.canon,
+        "sym": args.sym,
         "open_plies": args.open_plies,
         "train_file": args.train_file,
         "games_per_opponent": 2 * len(openings),

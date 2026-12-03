@@ -149,6 +149,38 @@ def phase_name(me: int, opp: int, exact_empties: int = 12) -> str:
     return "midgame"
 
 
+_K1, _K2, _K4 = 0x5555555555555555, 0x3333333333333333, 0x0F0F0F0F0F0F0F0F
+
+
+def transform(bb: int, t: int) -> int:
+    """Apply symmetry t (0..7) of the square to a bitboard: transpose if t & 4, then mirror columns if t & 1,
+    then mirror rows if t & 2. The rules are invariant under all 8; START_SYMS also keep the initial position."""
+    if t & 4:  # (r, c) -> (c, r)
+        x = 0x0F0F0F0F00000000 & (bb ^ (bb << 28))
+        bb ^= x ^ (x >> 28)
+        x = 0x3333000033330000 & (bb ^ (bb << 14))
+        bb ^= x ^ (x >> 14)
+        x = 0x5500550055005500 & (bb ^ (bb << 7))
+        bb ^= x ^ (x >> 7)
+    if t & 1:  # c -> 7 - c
+        bb = ((bb >> 1) & _K1) | ((bb & _K1) << 1)
+        bb = ((bb >> 2) & _K2) | ((bb & _K2) << 2)
+        bb = ((bb >> 4) & _K4) | ((bb & _K4) << 4)
+    if t & 2:  # r -> 7 - r
+        bb = int.from_bytes(bb.to_bytes(8, "little"), "big")
+    return bb
+
+
+SYM_SQ = tuple(tuple(transform(1 << sq, t).bit_length() - 1 for sq in range(64)) for t in range(8))
+SYM_INV_SQ = tuple(tuple(SYM_SQ[t].index(sq) for sq in range(64)) for t in range(8))
+START_SYMS = (0, 3, 4, 7)  # identity, 180-degree turn, both diagonal reflections
+
+
+def canonical(me: int, opp: int) -> tuple[int, int, int]:
+    """The smallest `(me, opp)` over the 8 symmetries, and the symmetry t that gives it."""
+    return min((transform(me, t), transform(opp, t), t) for t in range(8))
+
+
 def board_text(me: int, opp: int, show_legal: bool = True) -> str:
     """Format canonical board from side-to-move perspective ('X' = me, 'O' = opp, '+' = empty, '*' = legal)."""
     lm = legal_moves(me, opp) if show_legal else 0

@@ -53,6 +53,38 @@ def _ref_exact(me: int, opp: int, passed: bool = False) -> int:
     return best
 
 
+def test_symmetries_match_coordinates_and_keep_rules():
+    def ref(sq, t):
+        r, c = divmod(sq, 8)
+        if t & 4:
+            r, c = c, r
+        if t & 1:
+            c = 7 - c
+        if t & 2:
+            r = 7 - r
+        return r * 8 + c
+
+    for t in range(8):
+        assert list(othello.SYM_SQ[t]) == [ref(sq, t) for sq in range(64)]
+        assert all(othello.SYM_INV_SQ[t][othello.SYM_SQ[t][sq]] == sq for sq in range(64))
+    keep_start = [t for t in range(8)
+                  if (othello.transform(othello.INIT_BLACK, t), othello.transform(othello.INIT_WHITE, t))
+                  == (othello.INIT_BLACK, othello.INIT_WHITE)]
+    assert keep_start == list(othello.START_SYMS)
+
+    rng = random.Random(3)
+    g = othello.OthelloGame()
+    while not g.done:
+        me, opp = g.current_boards()
+        c_me, c_opp, ct = othello.canonical(me, opp)
+        for t in range(8):
+            a, b = othello.transform(me, t), othello.transform(opp, t)
+            assert othello.legal_moves(a, b) == othello.transform(othello.legal_moves(me, opp), t)
+            assert othello.canonical(a, b)[:2] == (c_me, c_opp)
+        assert (othello.transform(me, ct), othello.transform(opp, ct)) == (c_me, c_opp)
+        g.step(othello.random_move(me, opp, rng))
+
+
 def test_initial_position_and_notation():
     g = othello.OthelloGame()
     me, opp = g.current_boards()
@@ -192,17 +224,24 @@ def test_paired_data_generation_and_compare(tmp_path):
     import othello_data
     import othello_eval
 
-    m_lines, r_lines, phases = othello_data._gen_chunk((0, 4, 0, 4, 8, "mixed", True, True))
-    assert len(m_lines) == len(r_lines) and len(m_lines) > 50
+    lines, phases = othello_data._gen_chunk((0, 4, 0, 4, 8, "mixed", ("marked", "raw", "canon")))
+    m_lines, r_lines, c_lines = lines["marked"], lines["raw"], lines["canon"]
+    assert len(m_lines) == len(r_lines) == len(c_lines) and len(m_lines) > 50
     assert sum(phases.values()) == len(m_lines)
-    for ml, rl in zip(m_lines, r_lines):
-        mi, ri = json.loads(ml), json.loads(rl)
-        assert mi["id"] == ri["id"]
-        assert mi["subset"] == ri["subset"]
+    eng = othello.OthelloEngine()
+    for ml, rl, cl in zip(m_lines, r_lines, c_lines):
+        mi, ri, ci = json.loads(ml), json.loads(rl), json.loads(cl)
+        assert mi["id"] == ri["id"] == ci["id"]
+        assert mi["subset"] == ri["subset"] == ci["subset"]
         assert mi["answers"] == ri["answers"]
         assert "*" in mi["context"]
         assert "*" not in ri["context"]
         assert mi["context"].replace("*", "+") == ri["context"]
+        # The canonical board is the raw board turned, labelled by the teacher in that orientation
+        me, opp = othello_eval._parse_board(ri["context"])
+        c_me, c_opp, _ = othello.canonical(me, opp)
+        assert othello_eval._parse_board(ci["context"]) == (c_me, c_opp)
+        assert ci["answers"] == [othello.sq_name(eng.best_move(c_me, c_opp, depth=4, exact_empties=8)[0])]
 
     # Smoke-test compare_reports direction (B - A)
     fa = tmp_path / "a.json"
@@ -233,7 +272,7 @@ def test_eval_openings_are_distinct_and_unseen():
         positions.append(g.current_boards())
     assert len(set(positions)) == 30
     # A position listed as seen in training is never used as an opening
-    seen = {othello_eval.board_key(*positions[0])}
+    seen = {othello_eval.board_key(*positions[0])}  # also excludes every orientation of it
     again = othello_eval.make_openings(30, 8, seen)
     assert openings[0] not in again and again[0] == openings[1]
 
@@ -258,7 +297,7 @@ def test_masked_decoding_picks_highest_joint_logprob_legal_move():
         boards.append(g.current_boards())
         g.step(othello.random_move(*g.current_boards(), rng))
     for show_legal in (True, False):
-        picks = othello_eval.masked_moves(model, tok, boards, show_legal, batch_size=4)
+        picks = othello_eval.model_player(model, tok, show_legal, "masked", batch_size=4)(boards)
         for (me, opp), sq in zip(boards, picks):
             prompt = prompt_ids(tok, othello.board_text(me, opp, show_legal=show_legal), othello.QUESTION)
 
@@ -271,3 +310,26 @@ def test_masked_decoding_picks_highest_joint_logprob_legal_move():
             legal = othello.mask_to_sqs(othello.legal_moves(me, opp))
             assert sq in legal
             assert joint(sq) >= max(joint(s) for s in legal) - 1e-4
+
+
+def test_symmetric_and_canonical_players_return_legal_moves():
+    import torch
+
+    from pinwheel.model import GPT, GPTConfig
+
+    tok_path = Path("data/tok8192/tokenizer.json")
+    if not tok_path.exists():
+        return
+    tok = load_tokenizer(tok_path)
+    othello_eval = _eval_module()
+    torch.manual_seed(1)
+    model = GPT(GPTConfig(n_layer=2, n_head=2, n_kv_head=1, d_model=64, d_ff=128, max_seq_len=256)).eval()
+    rng = random.Random(8)
+    boards = []
+    g = othello.OthelloGame()
+    while len(boards) < 8 and not g.done:
+        boards.append(g.current_boards())
+        g.step(othello.random_move(*g.current_boards(), rng))
+    for kw in ({"sym": True}, {"canon": True}):
+        for (me, opp), sq in zip(boards, othello_eval.model_player(model, tok, False, "masked", 4, **kw)(boards)):
+            assert othello.legal_moves(me, opp) >> sq & 1
