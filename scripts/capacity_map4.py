@@ -4,7 +4,7 @@ Generalizes capacity_map.py to 4 tasks:
   1. First-order Taylor / Fisher sensitivity I = E[(g * w)^2] across block params (45.5M), 100 attention heads,
      17,280 SwiGLU MLP neurons, and 10 layers (exclusive %, shared %, unused %, 4x4 cosine matrix).
   2. Live surgical pruning verification: zeroes unused / each task's exclusive block parameters and re-measures
-     all 4 dev losses and the SFT tasks' teacher-forced exact match, next to a same-size random mask (control).
+     all 4 dev losses and the SFT tasks' teacher-forced exact match, on held-out games and text, alongside three same-size random controls.
   3. Scaling-law language opportunity cost across 1 -> 2 -> 3 -> 4 tasks: an UPPER BOUND (it counts the one-off SFT
      optimisation tax as lost capacity too); only the differences between task counts are meaningful.
 See capacity_map.py for the caveats (per-example Fisher with --fisher_batch 1; near-zero-loss tasks).
@@ -21,7 +21,6 @@ from pathlib import Path
 
 import torch
 
-from pinwheel.data import TokenData
 from pinwheel.qa import load_set
 from pinwheel.sft import encode
 from capacity_map import (
@@ -30,7 +29,9 @@ from capacity_map import (
     cosine_sim,
     extract_unit_scores,
     load_ckpt,
-    random_mask_like,
+    evaluate_random_controls,
+    pruning_language_batches,
+    split_game_examples,
     sft_eval,
     top_energy_mask,
 )
@@ -110,9 +111,12 @@ def main():
 
     model, mcfg, tok = load_ckpt(args.ckpt, args.device)
     pad = tok.token_to_id("<|pad|>")
-    tiles_ex = encode(tok, load_set(args.tiles_dev))[: args.n_sft]
-    cube_ex = encode(tok, load_set(args.cube_dev))[: args.n_sft]
-    mines_ex = encode(tok, load_set(args.mines_dev))[: args.n_sft]
+    tiles_fit, tiles_holdout = split_game_examples(load_set(args.tiles_dev), args.n_sft)
+    tiles_ex, tiles_eval = encode(tok, tiles_fit), encode(tok, tiles_holdout)
+    cube_fit, cube_holdout = split_game_examples(load_set(args.cube_dev), args.n_sft)
+    cube_ex, cube_eval = encode(tok, cube_fit), encode(tok, cube_holdout)
+    mines_fit, mines_holdout = split_game_examples(load_set(args.mines_dev), args.n_sft)
+    mines_ex, mines_eval = encode(tok, mines_fit), encode(tok, mines_holdout)
 
     print(f"Computing 4-task Taylor/Fisher importance on {args.ckpt} ...")
     s_map = {}
@@ -154,9 +158,8 @@ def main():
         print(f"  L{i:02d}: Lang {row['lang']:5.1f}% | 2048 {row['tiles']:5.1f}% | Cube {row['cube']:5.1f}% | Mines {row['mines']:5.1f}%")
 
     # Live surgical pruning
-    td = TokenData(args.lang_dir)
-    lang_batches = [(x, y) for x, y, _ in td.val_batches(8, args.seq_len, 64 * args.seq_len, args.device)]
-    sft_eval_map = {"tiles": tiles_ex[:256], "cube": cube_ex[:256], "mines": mines_ex[:256]}
+    lang_batches = pruning_language_batches(args.lang_dir, args.n_lang_seqs, args.seq_len, args.device)
+    sft_eval_map = {"tiles": tiles_eval, "cube": cube_eval, "mines": mines_eval}
     orig_state = copy.deepcopy({n: model.state_dict()[n] for n in block_names})
     base_eval = eval_four_losses(model, lang_batches, sft_eval_map, pad, args.micro_batch, args.device)
 
@@ -172,16 +175,17 @@ def main():
         return eval_four_losses(model, lang_batches, sft_eval_map, pad, args.micro_batch, args.device)
 
     def test_prune(label: str, zero_mask: torch.Tensor):
-        res, ctl = zero_and_eval(zero_mask), zero_and_eval(random_mask_like(zero_mask))
+        res = zero_and_eval(zero_mask)
+        controls, mean_control = evaluate_random_controls(zero_mask, zero_and_eval)
         frac = 100.0 * zero_mask.sum().item() / zero_mask.numel()
-        for tag, r in ((label, res), ("  random ctl", ctl)):
+        for tag, r in ((label, res), ("random mean", mean_control)):
             d = {t: r[t] - base_eval[t] for t in TASKS}
             print(
                 f"  Zero {tag:12s} ({frac:5.1f}%): dloss lang {d['lang']:+.3f} | 2048 {d['tiles']:+.3f} | "
                 f"cube {d['cube']:+.4f} | mines {d['mines']:+.4f} || EM 2048 {100*r['tiles_em']:5.1f}% | "
                 f"cube {100*r['cube_em']:5.1f}% | mines {100*r['mines_em']:5.1f}%"
             )
-        return {"masked": res, "random_control": ctl}
+        return {"masked": res, "random_control": controls[0], "random_controls": controls, "random_mean": mean_control}
 
     print("\n--- Live surgical pruning verification (delta dev loss, teacher-forced EM; base EM "
           + " | ".join(f"{t} {100*base_eval[t + '_em']:.1f}%" for t in TASKS[1:]) + ") ---")

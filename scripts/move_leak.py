@@ -11,6 +11,7 @@ Plain English uses "up", "down", "left" and "right" too, so each number is compa
 """
 
 import argparse
+import re
 
 import numpy as np
 import torch
@@ -34,13 +35,17 @@ def teacher_forced(model, data, moves, n_tokens):
 
 
 @torch.no_grad()
-def free_text(model, data, moves, samples, prefix, new):
+def free_text(model, data, samples, prefix, new):
     val = data._tokens("val")
     g = torch.Generator(device="cuda").manual_seed(0)
     starts = torch.linspace(0, len(val) - prefix - 1, samples).long().tolist()
     x = torch.from_numpy(np.stack([val[s : s + prefix] for s in starts]).astype("int64")).cuda()
     with torch.autocast("cuda", dtype=torch.bfloat16):
         out = torch.stack(list(model.generate(x, new, temperature=0.8, top_k=50, generator=g)), 1)
+    return x, out
+
+
+def token_runs(out, moves):
     hit = torch.isin(out, moves)
     longest = 0
     for row in hit.tolist():
@@ -48,7 +53,23 @@ def free_text(model, data, moves, samples, prefix, new):
         for h in row:
             run = run + 1 if h else 0
             longest = max(longest, run)
-    return x, out, 1000 * hit.float().mean().item(), longest
+    return 1000 * hit.float().mean().item(), longest
+
+
+# Count complete coordinates; runs continue across whitespace within one continuation.
+COORD = re.compile(r"\b[a-i][1-9]\b")
+
+
+def coordinate_runs(texts):
+    count = longest = 0
+    for text in texts:
+        end, run = 0, 0
+        for match in COORD.finditer(text):
+            run = run + 1 if text[end:match.start()].isspace() else 1
+            end = match.end()
+            count += 1
+            longest = max(longest, run)
+    return count, longest
 
 
 def main():
@@ -61,14 +82,15 @@ def main():
     ap.add_argument("--new", type=int, default=128)
     ap.add_argument("--show", type=int, default=3, help="continuations to print per model")
     ap.add_argument("--cube", action="store_true", help="also measure Rubik's cube face-token ( U/R/F/D/L/B) leakage")
-    ap.add_argument("--mines", action="store_true", help="also measure Minesweeper '#' token leakage")
+    ap.add_argument("--mines", action="store_true", help="also measure Minesweeper coordinates and '#' tokens")
     args = ap.parse_args()
     data = TokenData(args.data_dir)
     for path in args.ckpts:
         model, tok = load_checkpoint(path)
         moves = torch.tensor([tok.encode(" " + m).ids[0] for m in tiles.MOVES], device="cuda")
         mass, top = teacher_forced(model, data, moves, args.eval_tokens)
-        x, out, per_k, longest = free_text(model, data, moves, args.samples, args.prefix, args.new)
+        x, out = free_text(model, data, args.samples, args.prefix, args.new)
+        per_k, longest = token_runs(out, moves)
         print(f"{path}\tmove-token prob {100 * mass:.3f}%\ttop-1 {100 * top:.3f}%\t"
               f"free text {per_k:.2f} per 1000 tokens\tlongest run {longest}", flush=True)
         if args.cube:
@@ -76,15 +98,21 @@ def main():
 
             c_toks = torch.tensor([tok.encode(" " + f).ids[0] for f in cube.FACES], device="cuda")
             cmass, ctop = teacher_forced(model, data, c_toks, args.eval_tokens)
-            _, _, c_per_k, c_long = free_text(model, data, c_toks, args.samples, args.prefix, args.new)
+            c_per_k, c_long = token_runs(out, c_toks)
             print(f"{path}\tcube-face  prob {100 * cmass:.3f}%\ttop-1 {100 * ctop:.3f}%\t"
                   f"free text {c_per_k:.2f} per 1000 tokens\tlongest run {c_long}", flush=True)
         if args.mines:
             m_toks = torch.tensor([tok.encode("#").ids[0]], device="cuda")
             mmass, mtop = teacher_forced(model, data, m_toks, args.eval_tokens)
-            _, _, m_per_k, m_long = free_text(model, data, m_toks, args.samples, args.prefix, args.new)
+            m_per_k, m_long = token_runs(out, m_toks)
             print(f"{path}\tmines-#    prob {100 * mmass:.3f}%\ttop-1 {100 * mtop:.3f}%\t"
                   f"free text {m_per_k:.2f} per 1000 tokens\tlongest run {m_long}", flush=True)
+            # Use the same visible text as the printed continuations. Hidden end tokens
+            # between moves otherwise break coordinate runs such as "a1 b2 c3".
+            texts = tok.decode_batch(out.tolist(), skip_special_tokens=True)
+            coords, longest = coordinate_runs(texts)
+            print(f"{path}\tmines-coord\tfree text {1000*coords/out.numel():.2f} per 1000 tokens\t"
+                  f"longest run {longest}", flush=True)
         for i in range(args.show):
             print(f"  [{tok.decode(x[i, -24:].tolist())!r}] -> {tok.decode(out[i].tolist())!r}")
 

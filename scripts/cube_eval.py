@@ -25,7 +25,7 @@ from pathlib import Path
 import torch
 
 from pinwheel import cube
-from pinwheel.bench import paired_diff_test
+from pinwheel.bench import paired_rate_report
 from pinwheel.model import GPT, GPTConfig
 from pinwheel.qa import greedy_answers, prompt_ids
 from pinwheel.tokenizer import load_tokenizer
@@ -267,11 +267,7 @@ def compare_files(path_a: str, path_b: str):
     for metric in ("strict_solved", "retry_solved"):
         va = [float(r[metric]) for r in ca]
         vb = [float(r[metric]) for r in cb]
-        diff, se, p = paired_diff_test(va, vb)  # mean(b - a)
-        print(
-            f"{metric:14s}: A={100*sum(va)/len(va):5.1f}% -> B={100*sum(vb)/len(vb):5.1f}% | "
-            f"B-A {100*diff:+.2f}pp +/- {196*se:.2f}pp (95% CI, p={p:.4g})"
-        )
+        print(paired_rate_report(metric, va, vb))
 
 
 def main():

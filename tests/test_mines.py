@@ -53,3 +53,19 @@ def test_teacher_plays_cleanly():
         wins += int(won)
         assert len(trace) >= 1
     assert wins >= 80
+
+
+def test_guess_credits_any_minimum_risk_coordinate(monkeypatch):
+    from scripts import mines_eval
+
+    board = [-1] * mines.N_CELLS
+    risks = {}
+    gold, tier, _, minimum = mines.solve_step(board, guess_risks=risks)
+    assert tier == "guess" and gold == 0
+    assert len(risks) == mines.N_CELLS and set(risks.values()) == {minimum}
+    monkeypatch.setattr(mines, "play_teacher_game", lambda rng: (True, [(board, gold, tier, minimum)]))
+    monkeypatch.setattr(mines_eval, "prompt_ids", lambda *args: [])
+    monkeypatch.setattr(mines_eval, "greedy_answers", lambda *args, **kwargs: ["b2", "invalid"])
+    guess = mines_eval.evaluate_isolated_tiers(None, None, [1, 2])["guess"]
+    assert (guess["n"], guess["exact_teacher"], guess["min_risk_ok"], guess["invalid"]) == (2, 0, 1, 1)
+    assert guess["chosen_risk_sum"] == guess["min_risk_sum"] == minimum

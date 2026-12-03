@@ -5,8 +5,7 @@ Implements two complementary, zero-retraining measurements:
      - All transformer block parameters (45.5M) and full model (50.7M)
      - Structural units: 100 attention heads + 17,280 SwiGLU MLP neurons (plus per-layer breakdown)
      - Live pruning verification: actually zeroes the "unused" region (and task-exclusive regions) and re-measures
-       all three dev losses and the SFT tasks' teacher-forced exact match, each next to a random mask of the same
-       size (control): a region is only task-specific if zeroing it hurts that task more than the random control does.
+       all three dev losses and the SFT tasks' teacher-forced exact match, on held-out games and text, alongside three same-size random controls.
      With the default --fisher_batch 1 the squares are of per-example gradients (empirical Fisher). Caveat: a task at
      near-zero loss (cube ~3e-5) has near-zero first-order gradients, so its map is the least reliable; the pruning
      control and exact match are what check it.
@@ -24,6 +23,7 @@ import argparse
 import copy
 import json
 import math
+import random
 from pathlib import Path
 
 import numpy as np
@@ -45,6 +45,30 @@ def load_ckpt(path: str, device: str):
     model.eval()
     tok = load_tokenizer(Path(ck["train_config"]["data_dir"]).parent / "tokenizer.json")
     return model, mcfg, tok
+
+
+def split_game_examples(items, n_fit, n_eval=256):
+    """Sample decisions from disjoint games, including multi-part cube stage IDs."""
+    games = sorted({row["id"].split("-", 1)[0] for row in items})
+    if len(games) < 2:
+        raise ValueError("pruning validation needs at least two distinct games")
+    rng = random.Random(0)
+    rng.shuffle(games)
+    eval_games = set(games[:max(1, len(games) // 3)])
+    fit, held_out = [], []
+    for row in items:
+        group = held_out if row["id"].split("-", 1)[0] in eval_games else fit
+        group.append(row)
+    return rng.sample(fit, min(n_fit, len(fit))), rng.sample(held_out, min(n_eval, len(held_out)))
+
+
+def pruning_language_batches(data_dir, n_fit, seq_len, device):
+    data = TokenData(data_dir)
+    batches = data.val_batches(8, seq_len, 64 * seq_len, device, start_token=n_fit * seq_len + 1)
+    held_out = [(x, y) for x, y, _ in batches]
+    if not held_out:
+        raise ValueError("no held-out language windows after the Fisher sample")
+    return held_out
 
 
 def _sft_sensitivity(model, examples, n_items: int, micro_batch: int, pad: int, device: str):
@@ -149,6 +173,12 @@ def random_mask_like(mask: torch.Tensor, seed: int = 0) -> torch.Tensor:
     out = torch.zeros_like(mask)
     out[torch.randperm(mask.numel(), generator=g)[: int(mask.sum())].to(mask.device)] = True
     return out
+
+
+def evaluate_random_controls(mask, evaluate):
+    controls = [evaluate(random_mask_like(mask, seed=seed)) for seed in range(3)]
+    means = {key: sum(c[key] for c in controls) / len(controls) for key in controls[0]}
+    return controls, means
 
 
 def top_energy_mask(vec: torch.Tensor, frac: float) -> torch.Tensor:
@@ -274,8 +304,10 @@ def main():
 
     model, mcfg, tok = load_ckpt(args.ckpt, args.device)
     pad = tok.token_to_id("<|pad|>")
-    tiles_ex = encode(tok, load_set(args.tiles_dev))[: args.n_sft]
-    cube_ex = encode(tok, load_set(args.cube_dev))[: args.n_sft]
+    tiles_fit, tiles_holdout = split_game_examples(load_set(args.tiles_dev), args.n_sft)
+    tiles_ex, tiles_eval = encode(tok, tiles_fit), encode(tok, tiles_holdout)
+    cube_fit, cube_holdout = split_game_examples(load_set(args.cube_dev), args.n_sft)
+    cube_ex, cube_eval = encode(tok, cube_fit), encode(tok, cube_holdout)
 
     print(f"Computing Taylor/Fisher importance on {args.ckpt} ...")
     s_lang, l_lang = _lang_sensitivity(model, args.lang_dir, args.n_lang_seqs, args.seq_len, args.fisher_batch, args.device)
@@ -313,10 +345,9 @@ def main():
         print(f"  L{i:02d}: Lang {100*lay_l[i]/sl:5.1f}% | 2048 {100*lay_t[i]/st:5.1f}% | Cube {100*lay_c[i]/sc:5.1f}%")
 
     # 3. Live pruning verification (zero out unused / task-exclusive block params and re-eval)
-    td = TokenData(args.lang_dir)
-    lang_batches = [(x, y) for x, y, _ in td.val_batches(8, args.seq_len, 64 * args.seq_len, args.device)]
+    lang_batches = pruning_language_batches(args.lang_dir, args.n_lang_seqs, args.seq_len, args.device)
     orig_state = copy.deepcopy({n: model.state_dict()[n] for n in block_names})
-    base_eval = eval_three_losses(model, lang_batches, tiles_ex[:256], cube_ex[:256], pad, args.micro_batch, args.device)
+    base_eval = eval_three_losses(model, lang_batches, tiles_eval, cube_eval, pad, args.micro_batch, args.device)
 
     def zero_and_eval(zero_mask: torch.Tensor):
         offset = 0
@@ -327,18 +358,19 @@ def main():
                 p.copy_(orig_state[n])
                 p[zero_mask[offset : offset + sz].view_as(p)] = 0.0
                 offset += sz
-        return eval_three_losses(model, lang_batches, tiles_ex[:256], cube_ex[:256], pad, args.micro_batch, args.device)
+        return eval_three_losses(model, lang_batches, tiles_eval, cube_eval, pad, args.micro_batch, args.device)
 
     def test_prune(label: str, zero_mask: torch.Tensor):
-        res, ctl = zero_and_eval(zero_mask), zero_and_eval(random_mask_like(zero_mask))
+        res = zero_and_eval(zero_mask)
+        controls, mean_control = evaluate_random_controls(zero_mask, zero_and_eval)
         frac = 100.0 * zero_mask.sum().item() / zero_mask.numel()
         d = lambda r, k: r[k] - base_eval[k]
-        for tag, r in ((label, res), ("  random ctl", ctl)):
+        for tag, r in ((label, res), ("random mean", mean_control)):
             print(
                 f"  Zero {tag:12s} ({frac:5.1f}%): dloss lang {d(r, 'lang'):+.3f} | 2048 {d(r, 'tiles'):+.3f} | "
                 f"cube {d(r, 'cube'):+.4f} || EM 2048 {100*r['tiles_em']:5.1f}% | cube {100*r['cube_em']:5.1f}%"
             )
-        return {"masked": res, "random_control": ctl}
+        return {"masked": res, "random_control": controls[0], "random_controls": controls, "random_mean": mean_control}
 
     print(f"\n--- Live pruning verification (base EM 2048 {100*base_eval['tiles_em']:.1f}% | "
           f"cube {100*base_eval['cube_em']:.1f}%) ---")

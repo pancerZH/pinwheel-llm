@@ -8,7 +8,8 @@ Runs (skipping already-computed outputs unless --force):
   5. Leakage    : scripts/move_leak.py --cube --mines -> runs/regress/<name>-leak.txt
 
     uv run python scripts/regress.py run ckpt/9c-quad-fresh.pt
-    uv run python scripts/regress.py compare 9b-quad-small-manual 9b-quad-small-gn-s0
+    uv run python scripts/regress.py compare 9b-quad-small-manual 9d-gn-b-s0
+    uv run python scripts/regress.py compare 8b-tri-fresh-w0.2 9c-quad-fresh --allow-partial
 """
 
 from __future__ import annotations
@@ -20,7 +21,9 @@ import subprocess
 import sys
 from pathlib import Path
 
-from pinwheel.bench import paired_diff_test
+import numpy as np
+
+from pinwheel.bench import mcnemar_test, paired_diff_test, paired_rate_report
 
 PY = sys.executable
 
@@ -52,100 +55,164 @@ def run_regression(ckpt: str, force: bool = False):
                   "--out", str(tiles_json)], Path(f"runs/tiles/{name}-1200.txt"))
 
     mines_json = Path(f"runs/mines/{name}-1000.json")
-    if force or not mines_json.exists():
+    if force or not mines_json.is_file() or not _has_guess_scores(mines_json):
         _run_cmd([PY, "scripts/mines_eval.py", ckpt, "--games", "1000", "--out", str(mines_json)],
                  Path(f"runs/mines/{name}-1000.txt"))
 
     bpb_file = Path(f"runs/regress/{name}-bpb.tsv")
-    if force or not bpb_file.exists():
+    if force or not bpb_file.exists() or _read_bpb(name) is None:
         res = subprocess.run([PY, "-m", "pinwheel.eval", ckpt], check=True, stdout=subprocess.PIPE, text=True)
         lines = [l for l in res.stdout.splitlines() if "val_bpb" in l]
+        if not lines:
+            raise ValueError("evaluation produced no val_bpb")
         bpb_file.write_text("\n".join(lines) + "\n")
         print("\n".join(lines), flush=True)
 
     hs_file = Path(f"runs/regress/{name}-hellaswag.txt")
-    if force or not hs_file.exists():
+    if force or not hs_file.exists() or _read_hs(name) is None:
         _run_cmd([PY, "-m", "pinwheel.bench", ckpt, "--tasks", "hellaswag"], hs_file)
 
     leak_file = Path(f"runs/regress/{name}-leak.txt")
-    if force or not leak_file.exists():
+    if force or set(_read_leak(name)) != set(LEAK_METRICS):
         _run_cmd([PY, "scripts/move_leak.py", ckpt, "--samples", "512", "--show", "2", "--cube", "--mines"], leak_file)
 
 
-def _find_file(candidates: list[Path]) -> Path | None:
-    for p in candidates:
-        if p.exists():
-            return p
+def _has_guess_scores(path):
+    report = json.loads(path.read_text())
+    return "min_risk_ok" in report.get("summary", {}).get("isolated", {}).get("guess", {})
+
+
+def _reports(name, suffix):
+    for folder in ("regress", "mines", "cube"):
+        path = Path("runs") / folder / f"{name}-{suffix}"
+        if path.is_file():
+            yield path
+
+
+def _read_bpb(name):
+    for path in _reports(name, "bpb.tsv"):
+        for line in path.read_text().splitlines():
+            fields = line.split()
+            if len(fields) >= 3 and Path(fields[0]).stem == name and fields[1] == "val_bpb":
+                try:
+                    value = float(fields[2])
+                except ValueError:
+                    continue
+                if np.isfinite(value):
+                    return value
     return None
 
 
-def _read_bpb(name: str) -> str:
-    p = _find_file([Path(f"runs/regress/{name}-bpb.tsv"), Path(f"runs/mines/{name}-bpb.tsv"), Path(f"runs/cube/{name}-bpb.tsv")])
-    if not p:
-        return "n/a"
-    m = re.search(r"val_bpb\s+([0-9.]+)", p.read_text())
-    return m.group(1) if m else "n/a"
+def _read_hs(name):
+    path = Path("runs/bench") / f"{name}.npz"
+    if path.is_file():
+        with np.load(path) as scores:
+            if "hellaswag__correct" in scores:
+                correct = scores["hellaswag__correct"]
+                if correct.shape == (10042,) and np.isin(correct, [0, 1]).all():
+                    return correct.astype(float)
+    return None
 
 
-def _read_hs(name: str) -> str:
-    p = _find_file([Path(f"runs/regress/{name}-hellaswag.txt"), Path(f"runs/mines/{name}-hellaswag.txt"), Path(f"runs/cube/{name}-hellaswag.txt")])
-    if not p:
-        return "n/a"
-    for line in p.read_text().splitlines():
-        if line.startswith("hellaswag"):
-            parts = line.split()
-            if len(parts) >= 3:
-                return f"{100 * float(parts[2]):.2f}%"
-    return "n/a"
+LEAK_METRICS = ("move-token", "cube-face", "mines-#", "mines-coord")
 
 
-def _fmt_pp(label: str, va: list[float], vb: list[float]):
-    diff, se, p = paired_diff_test(va, vb)  # mean(b - a)
-    print(f"  {label:14s}: A={100*sum(va)/len(va):6.2f}% -> B={100*sum(vb)/len(vb):6.2f}% | "
-          f"B-A {100*diff:+6.2f}pp +/- {196*se:5.2f}pp (95% CI, p={p:.4g})")
+def _read_leak(name):
+    for path in _reports(name, "leak.txt"):
+        results = {}
+        for line in path.read_text().splitlines():
+            ckpt, sep, rest = line.partition("\t")
+            if not sep or Path(ckpt).stem != name:
+                continue
+            match = re.fullmatch(r"(\S+)\s+.*?free text ([0-9.]+) per 1000 tokens\s+longest run (\d+)", rest)
+            if match and match[1] in LEAK_METRICS:
+                results[match[1]] = (float(match[2]), int(match[3]))
+        if results:
+            return results
+    return {}
 
 
-def compare_runs(a: str, b: str):
-    print(f"=== Paired regression comparison: A={a} vs B={b} (B - A, 95% CI) ===")
+def _check_pairs(seeds_a, seeds_b, count):
+    if len(set(seeds_a)) != count or len(seeds_a) != count or seeds_a != seeds_b:
+        raise ValueError(f"expected {count} unique, matching game seeds")
+
+
+def compare_runs(a: str, b: str, allow_partial: bool = False):
+    print(f"=== Paired regression comparison: A={a} vs B={b} (B - A) ===")
+    missing = []
+    compared = False
 
     # 1. Cube (1000)
     ca_p, cb_p = Path(f"runs/cube/{a}-1000.json"), Path(f"runs/cube/{b}-1000.json")
     if ca_p.exists() and cb_p.exists():
         ca = json.loads(ca_p.read_text())["per_cube"]
         cb = json.loads(cb_p.read_text())["per_cube"]
-        assert [r["seed"] for r in ca] == [r["seed"] for r in cb]
+        _check_pairs([r["seed"] for r in ca], [r["seed"] for r in cb], 1000)
         print("[Cube, n=1000]")
-        _fmt_pp("strict_solved", [float(r["strict_solved"]) for r in ca], [float(r["strict_solved"]) for r in cb])
-        _fmt_pp("retry_solved", [float(r["retry_solved"]) for r in ca], [float(r["retry_solved"]) for r in cb])
+        for metric in ("strict_solved", "retry_solved"):
+            print(paired_rate_report(metric, [r[metric] for r in ca], [r[metric] for r in cb]))
+        compared = True
+    else:
+        missing.extend(str(path) for path in (ca_p, cb_p) if not path.is_file())
 
     # 2. 2048 (1200)
     ta_p, tb_p = Path(f"runs/tiles/{a}-1200.json"), Path(f"runs/tiles/{b}-1200.json")
     if ta_p.exists() and tb_p.exists():
         ga = json.loads(ta_p.read_text())["games"]
         gb = json.loads(tb_p.read_text())["games"]
-        assert len(ga) == 1200 and len(gb) == 1200 and [g[0] for g in ga] == [g[0] for g in gb]
+        _check_pairs([g[0] for g in ga], [g[0] for g in gb], 1200)
         print("[2048, n=1200]")
         sa, sb = [float(g[1]) for g in ga], [float(g[1]) for g in gb]
         diff, se, p = paired_diff_test(sa, sb)
         print(f"  {'score':14s}: A={sum(sa)/len(sa):7.0f} -> B={sum(sb)/len(sb):7.0f} | "
               f"B-A {diff:+7.0f} +/- {1.96*se:5.0f} (95% CI, p={p:.4g})")
         for tile in (2048, 4096, 8192):
-            _fmt_pp(f"reach_{tile}", [1.0 if g[2] >= tile else 0.0 for g in ga], [1.0 if g[2] >= tile else 0.0 for g in gb])
+            print(paired_rate_report(f"reach_{tile}", [g[2] >= tile for g in ga], [g[2] >= tile for g in gb]))
+        compared = True
+    else:
+        missing.extend(str(path) for path in (ta_p, tb_p) if not path.is_file())
 
     # 3. Minesweeper (1000)
     ma_p, mb_p = Path(f"runs/mines/{a}-1000.json"), Path(f"runs/mines/{b}-1000.json")
     if ma_p.exists() and mb_p.exists():
         da, db = json.loads(ma_p.read_text()), json.loads(mb_p.read_text())
         ga, gb = da["per_game"], db["per_game"]
-        assert [r["seed"] for r in ga] == [r["seed"] for r in gb]
+        _check_pairs([r["seed"] for r in ga], [r["seed"] for r in gb], 1000)
         t_pct = 100 * db["summary"]["teacher_win_rate"]
         print(f"[Minesweeper, n=1000 | exact teacher {t_pct:.1f}%]")
-        _fmt_pp("win_rate", [float(r["won"]) for r in ga], [float(r["won"]) for r in gb])
+        print(paired_rate_report("win_rate", [float(r["won"]) for r in ga], [float(r["won"]) for r in gb]))
+        compared = True
+    else:
+        missing.extend(str(path) for path in (ma_p, mb_p) if not path.is_file())
 
     # 4. Language
     print("[Language]")
-    print(f"  val_bpb       : A={_read_bpb(a)} -> B={_read_bpb(b)}")
-    print(f"  HellaSwag norm: A={_read_hs(a)} -> B={_read_hs(b)}")
+    ba, bb = _read_bpb(a), _read_bpb(b)
+    if ba is None or bb is None:
+        missing.extend(f"{name}: val_bpb" for name, value in ((a, ba), (b, bb)) if value is None)
+    else:
+        print(f"  val_bpb       : A={ba:.4f} -> B={bb:.4f} | B-A {bb-ba:+.4f}")
+        compared = True
+    ha, hb = _read_hs(a), _read_hs(b)
+    if ha is None or hb is None:
+        missing.extend(f"{name}: 10042 HellaSwag item scores" for name, h in ((a, ha), (b, hb)) if h is None)
+    else:
+        print(paired_rate_report("HellaSwag norm", ha, hb))
+        _, _, p = mcnemar_test(ha, hb)
+        print(f"  paired McNemar p={p:.4g} (n={len(ha)})")
+        compared = True
+
+    print("[Leakage, occurrences per 1000 generated tokens / longest run]")
+    la, lb = _read_leak(a), _read_leak(b)
+    for metric in LEAK_METRICS:
+        if metric in la and metric in lb:
+            print(f"  {metric:14s}: A={la[metric][0]:.2f}/{la[metric][1]} -> B={lb[metric][0]:.2f}/{lb[metric][1]}")
+            compared = True
+        else:
+            missing.extend(f"{name}: {metric}" for name, data in ((a, la), (b, lb)) if metric not in data)
+    if missing:
+        print("INCOMPLETE comparison. Missing: " + ", ".join(missing))
+    return not missing or (allow_partial and compared)
 
 
 def main():
@@ -157,11 +224,13 @@ def main():
     p_cmp = sub.add_parser("compare")
     p_cmp.add_argument("a")
     p_cmp.add_argument("b")
+    p_cmp.add_argument("--allow-partial", action="store_true", help="allow missing metrics if a shared metric exists")
     args = ap.parse_args()
     if args.cmd == "run":
         run_regression(args.ckpt, force=args.force)
     else:
-        compare_runs(args.a, args.b)
+        if not compare_runs(args.a, args.b, args.allow_partial):
+            sys.exit(1)
 
 
 if __name__ == "__main__":

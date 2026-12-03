@@ -313,6 +313,19 @@ def paired_diff_test(a, b, n_clusters=None):
     return mean, se, math.erfc(abs(mean / se) / math.sqrt(2.0))
 
 
+def paired_rate_report(label, va, vb):
+    """Format B minus A for paired binary outcomes, including samples with no discordance."""
+    diff, se, p = paired_diff_test(va, vb)
+    if np.array_equal(va, vb):
+        # |population delta| is bounded by the probability of any discordant pair.
+        half_width = 100 * (1 - 0.05 ** (1 / len(va)))
+        interval = f"+/- {half_width:.2f}pp (95% bound, zero discordant pairs)"
+    else:
+        interval = f"+/- {196*se:.2f}pp (95% CI, p={p:.4g})"
+    return (f"{label:14s}: A={100*np.mean(va):6.2f}% -> B={100*np.mean(vb):6.2f}% | "
+            f"B-A {100*diff:+6.2f}pp {interval}")
+
+
 def compare_saved(path_a, path_b):
     """Compare two saved runs/bench/*.npz files on all shared tasks with paired significance tests."""
     da, db = np.load(path_a), np.load(path_b)

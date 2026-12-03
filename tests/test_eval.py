@@ -18,6 +18,10 @@ def test_val_bpb_clean_skips_windows_with_overlap(tmp_path):
     data = TokenData(tmp_path)
     assert [c.tolist() for _, _, c in data.val_batches(B, T, 4 * T, "cpu")] == [[True, False], [True, True]]
 
+    x, y, clean = next(data.val_batches(B, T, B * T, "cpu", start_token=T))
+    assert x[0, 0] == val[T] and y[-1, -1] == val[3 * T]
+    assert clean.tolist() == [False, True]
+
     def model(x, y, reduction):  # loss = target id / 10 at every position
         return (y.float() / 10).reshape(-1)
 

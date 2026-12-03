@@ -224,9 +224,11 @@ def solve_step(
     visible: list[int] | tuple[int, ...],
     n_mines: int = N_MINES,
     full_safe: bool = False,
+    *, guess_risks: dict[int, float] | None = None,
 ) -> tuple[int, str, set[int], float]:
     """Choose the next cell to open from visible state alone.
 
+    On a guess, fill guess_risks (if supplied) with P(mine) for every hidden cell.
     Returns (cell_idx, tier, safe_set, mine_prob):
       - tier is 'single' (1-cell rule), 'coupled' (exact CSP / global count), or 'guess' (min P(mine)).
       - safe_set is the set of 100%-safe cells found (all of them when full_safe=True or tier!='single').
@@ -397,6 +399,9 @@ def solve_step(
         return best, "coupled", all_safe, 0.0
 
     # No guaranteed safe cell -> exact minimum mine probability (tie-break: frontier first, then lex)
+    if guess_risks is not None:
+        guess_risks.update(probs)
+        guess_risks.update(dict.fromkeys(known_mines, 1.0))
     min_p = min(probs.values())
     cands = [c for c, p in probs.items() if p <= min_p + 1e-12]
     front_cands = [c for c in cands if c in frontier_set]

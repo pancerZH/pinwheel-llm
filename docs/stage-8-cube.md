@@ -61,7 +61,7 @@ Because 2048 answers are 2 tokens while CFOP stage answers are 13–40 tokens, p
 | **`8b-tri-fresh-w0.2` (3-task)** | **100.0%** | **92.25% / 57.17% / 55.23k** | **1.1220** | **28.24%** | **1.01 / 7.64 (max run 1)** |
 
 - **Paired 95% CI comparisons:**
-  - Cube vs `8b-cube8-200k`: **+0.00 ± 0.00 pp** (`p = 1`).
+  - Cube vs `8b-cube8-200k`: 0 discordant pairs in 1,000 cubes (95% upper bound on the absolute difference: 0.30 pp).
   - 2048 vs `7l-fresh-replay` (1200 paired seeds): score `+1,634 ± 2,086 (p = 0.12)`, reach 2048 `+1.25 ± 2.25 pp (p = 0.28)`, reach 4096 `+2.83 ± 4.00 pp (p = 0.16)` — no degradation.
   - 2048 vs `7d-after-fresh` (1200 paired seeds): reach 4096 **`+5.08 ± 3.86 pp (p = 0.0098)`**.
 - **2×2 takeaway on language cost:** going from M2 (1.014) to any single game with replay already pays `+0.088` (cube) to `+0.103` (2048) BPB — largely a one-time SFT optimization tax from leaving the cooldown minimum. Adding the second game on top costs only **`+0.005` BPB** (`1.117 → 1.1220`).

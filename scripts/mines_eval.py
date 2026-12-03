@@ -5,7 +5,7 @@ Evaluates a checkpoint on N held-out games (default 1000, seeds 20_000_000..20_0
      breakdown (boom on single-rule board, boom on coupled-CSP board, boom on true guess board, invalid/repeat move).
   2. Isolated per-tier accuracy on teacher-reached boards (single / coupled / guess):
      - For single & coupled: % picking ANY 100%-safe cell, % matching teacher's exact cell, % invalid/repeat.
-     - For guess: % matching teacher's min-probability cell, mean chosen P(mine) vs teacher's min P(mine).
+     - For guess: % matching teacher's min-probability cell, % choosing any equally low-risk cell, and mean risks on valid guesses.
 
     uv run python scripts/mines_eval.py ckpt/9a-mines-100k.pt
     uv run python scripts/mines_eval.py ckpt/9a-mines-100k.pt --games 1000 --out runs/mines/9a-mines-100k-1000.json
@@ -23,7 +23,7 @@ from pathlib import Path
 import torch
 
 from pinwheel import mines
-from pinwheel.bench import paired_diff_test
+from pinwheel.bench import paired_rate_report
 from pinwheel.model import GPT, GPTConfig
 from pinwheel.qa import greedy_answers, prompt_ids
 from pinwheel.tokenizer import load_tokenizer
@@ -99,9 +99,10 @@ def evaluate_isolated_tiers(model, tok, seeds: list[int], batch_size: int = 128,
     items = []
     for s in seeds[:max_games]:
         _, trace = mines.play_teacher_game(random.Random(s))
-        for vis, move_idx, tier, prob in trace:
-            _, _, safe_set, _ = mines.solve_step(vis, mines.N_MINES, full_safe=True)
-            items.append((vis, move_idx, tier, safe_set, prob))
+        for vis, move_idx, tier, _ in trace:
+            risks = {}
+            _, _, safe_set, _ = mines.solve_step(vis, mines.N_MINES, full_safe=True, guess_risks=risks)
+            items.append((vis, move_idx, tier, safe_set, risks))
 
     prompts = [prompt_ids(tok, mines.board_text(vis), mines.QUESTION) for vis, _, _, _, _ in items]
     preds = greedy_answers(model, tok, prompts, batch_size=batch_size, max_new_tokens=MAX_NEW_TOKENS)
@@ -110,7 +111,9 @@ def evaluate_isolated_tiers(model, tok, seeds: list[int], batch_size: int = 128,
         t: {"n": 0, "safe_ok": 0, "exact_teacher": 0, "invalid": 0, "repeat": 0}
         for t in ("single", "coupled", "guess")
     }
-    for (vis, gold, tier, safe_set, _), pred in zip(items, preds):
+    guess = stats["guess"]
+    guess.update(min_risk_ok=0, chosen_risk_sum=0.0, min_risk_sum=0.0)
+    for (vis, gold, tier, safe_set, risks), pred in zip(items, preds):
         rec = stats[tier]
         rec["n"] += 1
         idx = mines.parse_move(pred)
@@ -122,7 +125,12 @@ def evaluate_isolated_tiers(model, tok, seeds: list[int], batch_size: int = 128,
             continue
         if idx == gold:
             rec["exact_teacher"] += 1
-        if tier != "guess" and idx in safe_set:
+        if tier == "guess":
+            minimum = min(risks.values())
+            guess["min_risk_ok"] += int(risks[idx] <= minimum + 1e-12)
+            guess["chosen_risk_sum"] += risks[idx]
+            guess["min_risk_sum"] += minimum
+        elif idx in safe_set:
             rec["safe_ok"] += 1
     return stats
 
@@ -174,7 +182,12 @@ def print_report(label: str, summary: dict, dt: float):
             sf = 100 * rec["safe_ok"] / m
             print(f"  {t:8s}: safe_ok {sf:5.1f}% | exact_teacher {ex:5.1f}% | invalid/rep {inv:4.1f}% (n={m})")
         else:
-            print(f"  {t:8s}: exact_teacher {ex:5.1f}% | invalid/rep {inv:4.1f}% (n={m})")
+            valid = m - rec["invalid"] - rec["repeat"]
+            print(f"  {t:8s}: min_risk {100*rec['min_risk_ok']/m:5.1f}% | exact_teacher {ex:5.1f}% | "
+                  f"invalid/rep {inv:4.1f}% (n={m})")
+            if valid:
+                print(f"    Mean P(mine), {valid} valid guesses: chosen {rec['chosen_risk_sum']/valid:.4f}, "
+                      f"minimum {rec['min_risk_sum']/valid:.4f}")
 
 
 def compare_files(path_a: str, path_b: str):
@@ -184,11 +197,7 @@ def compare_files(path_a: str, path_b: str):
     assert [r["seed"] for r in ga] == [r["seed"] for r in gb], "seed mismatch"
     va = [float(r["won"]) for r in ga]
     vb = [float(r["won"]) for r in gb]
-    diff, se, p = paired_diff_test(va, vb)  # mean(b - a)
-    print(
-        f"win_rate: A={100*sum(va)/len(va):5.1f}% -> B={100*sum(vb)/len(vb):5.1f}% | "
-        f"B-A {100*diff:+.2f}pp +/- {196*se:.2f}pp (95% CI, p={p:.4g})"
-    )
+    print(paired_rate_report("win_rate", va, vb))
 
 
 def main():

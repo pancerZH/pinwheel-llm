@@ -27,7 +27,9 @@ class TokenData:
         data = self._tokens("train")
         starts = np.random.randint(0, len(data) - T - 1, size=B)
         x = torch.from_numpy(np.stack([data[s : s + T + 1] for s in starts]).astype(np.int64))
-        x = x.pin_memory().to(device, non_blocking=True)
+        if torch.device(device).type == "cuda":
+            x = x.pin_memory()
+        x = x.to(device, non_blocking=True)
         return x[:, :-1], x[:, 1:]
 
     def sequential_batch(self, B, T, index, device):
@@ -36,18 +38,21 @@ class TokenData:
         start = index * B * T
         assert start + B * T + 1 <= len(data), f"train.bin has {len(data):,} tokens, batch {index} needs more"
         x = torch.from_numpy(data[start : start + B * T + 1].astype(np.int64))
-        x = x.pin_memory().to(device, non_blocking=True)
+        if torch.device(device).type == "cuda":
+            x = x.pin_memory()
+        x = x.to(device, non_blocking=True)
         return x[:-1].view(B, T), x[1:].view(B, T)
 
-    def val_batches(self, B, T, n_tokens, device):
-        """The same windows every time: the first n_tokens of val.bin, cut into (B, T) batches.
+    def val_batches(self, B, T, n_tokens, device, *, start_token=0):
+        """The same windows every time: n_tokens of val.bin from start_token, cut into (B, T) batches.
 
         Also yields a (B,) bool tensor: True for a window with no token in val_overlap, or None
         when there is no mask for this part of val.
         """
         data = self._tokens("val")
-        for b in range(min(n_tokens, len(data) - 1) // (B * T)):
-            lo, hi = b * B * T, (b + 1) * B * T + 1
+        for b in range(min(n_tokens, len(data) - start_token - 1) // (B * T)):
+            lo = start_token + b * B * T
+            hi = lo + B * T + 1
             chunk = torch.from_numpy(data[lo:hi].astype(np.int64)).to(device)
             clean = None
             if self.val_overlap is not None and hi <= len(self.val_overlap):
