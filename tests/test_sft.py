@@ -93,3 +93,22 @@ def test_gradnorm_step_sum_preserving_and_no_jensen_lockin():
     w_clamped = gradnorm_step([0.5, 0.5], [1.0, 0.1], [1.0, 0.1], gn_sum=1.0, alpha=1.0, lr=0.05, min_w=0.8)
     assert all(abs(wi - 0.5) < 1e-9 for wi in w_clamped)
     assert gradnorm_step([0.7, 0.3], [0.0, 0.0], [1.0, 1.0], gn_sum=1.0, alpha=1.0, lr=0.05, min_w=0.1) == [0.7, 0.3]
+
+
+def test_project_conflict_removes_only_the_opposing_component():
+    from pinwheel.sft import project_conflict
+
+    a, b = torch.nn.Parameter(torch.zeros(2, 2)), torch.nn.Parameter(torch.zeros(2, 2))
+    a.grad = torch.tensor([[1.0, 0.0], [0.0, 0.0]])  # replay gradients
+    b.grad = torch.tensor([[1.0, 0.0], [0.0, 0.0]])
+    task = [torch.tensor([[-1.0, 1.0], [0.0, 0.0]]),  # conflicts with a's replay gradient
+            torch.tensor([[1.0, 1.0], [0.0, 0.0]])]  # agrees with b's
+    cos, frac = project_conflict([a, b], [t.clone() for t in task], apply=True)
+    assert frac == 0.5
+    assert abs(cos - 0.0) < 1e-6  # (-1 + 1) / ...
+    assert torch.allclose(a.grad, torch.tensor([[1.0, 1.0], [0.0, 0.0]]))  # replay + task without its -x part
+    assert torch.allclose(b.grad, torch.tensor([[2.0, 1.0], [0.0, 0.0]]))  # untouched sum
+
+    a.grad, b.grad = torch.tensor([[1.0, 0.0], [0.0, 0.0]]), torch.tensor([[1.0, 0.0], [0.0, 0.0]])
+    project_conflict([a, b], [t.clone() for t in task], apply=False)
+    assert torch.allclose(a.grad, torch.tensor([[0.0, 1.0], [0.0, 0.0]]))  # measured only: plain sum

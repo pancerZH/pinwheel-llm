@@ -69,6 +69,9 @@ class SFTConfig:
     gradnorm_min_ratio: float = 0.05  # floor on each task's L(t)/L(0): a task whose loss nears 0 (cube) would
     # otherwise get a target gradient of ~0 and its weight driven to the floor
     gradnorm_min_w: float = 0.1  # floor on each GradNorm task weight (0.05 on cube already collapsed it, stage 8b)
+    project: str = ""  # comma-separated q,k,v,o,ffn or all: per weight matrix, remove from the SFT tasks' summed
+    # gradient its component against the replay (language) gradient when they conflict (PCGrad); needs replay
+    project_apply: bool = True  # false: only measure and log the conflict (cosine), leave the gradients as they are
     move_choice: bool = False  # 2048 moves: the loss is a 4-way softmax over the move tokens' logits (what play compares),
     # with no pull on the rest of the vocabulary and none on <|end|>
 
@@ -262,6 +265,33 @@ def gradnorm_step(weights: list[float], norms: list[float], ratios: list[float],
             return w
 
 
+PROJECT_KEYS = {"q": "attn.wq.", "k": "attn.wk.", "v": "attn.wv.", "o": "attn.wo.", "ffn": "mlp.w_", "all": "blocks."}
+
+
+@torch.no_grad()
+def project_conflict(params, task_grads, apply):
+    """params' .grad holds the replay gradient, task_grads the SFT tasks' summed gradient of the same params. Per
+    matrix, when the two point apart, drop the task gradient's component along the replay gradient (PCGrad); then
+    put their sum back in .grad. Returns the cosine of the two gradients over all these params, before projecting,
+    and the fraction of matrices projected."""
+    dots, sq = [], []
+    for p, g in zip(params, task_grads):
+        if p.grad is None:
+            p.grad = torch.zeros_like(p)
+        r = p.grad.float()
+        dots.append((g.float() * r).sum())
+        sq.append((r * r).sum())
+    dots, sq = torch.stack(dots), torch.stack(sq)
+    tn = torch.stack([(g.float() ** 2).sum() for g in task_grads])
+    dot, norm_t, norm_r = dots.sum().item(), tn.sum().item(), sq.sum().item()
+    conflict = (dots < 0).tolist()
+    for p, g, d, r2, c in zip(params, task_grads, dots.tolist(), sq.tolist(), conflict):
+        if apply and c and r2 > 0:
+            g = g - (d / r2) * p.grad.to(g.dtype)
+        p.grad.add_(g)
+    return dot / max(1e-30, (norm_t * norm_r) ** 0.5), sum(conflict) / len(conflict)
+
+
 def main():
     cfg = parse_args()
     torch.manual_seed(cfg.seed)
@@ -321,6 +351,11 @@ def main():
             tag = "aux" if len(names) == 1 else f"aux{idx}"
             aux_streams.append({"name": aname, "tag": tag, "train": atrain, "dev": adev, "plan": aplan, "bs": abs_, "w": aw})
     params = [p for p in model.parameters() if p.requires_grad]
+    proj_params = []
+    if cfg.project:
+        assert replay is not None, "--project needs replay data: the language gradient to project against"
+        keys = [PROJECT_KEYS[k.strip()] for k in cfg.project.split(",") if k.strip()]
+        proj_params = [p for n, p in model.named_parameters() if p.requires_grad and p.ndim == 2 and any(k in n for k in keys)]
     optimizers = make_optimizers(model, cfg)
 
     run = cfg.run or time.strftime("sft-%Y%m%d-%H%M%S")
@@ -426,12 +461,20 @@ def main():
                 ratios = [max(e / max(l0, 1e-6), cfg.gradnorm_min_ratio) for e, l0 in zip(gn_ema, gn_l0)]
                 gn_w = gradnorm_step(gn_w, gn_norms, ratios, gn_sum, cfg.gradnorm, cfg.gradnorm_lr, cfg.gradnorm_min_w)
         replay_loss = None
+        task_grads = None
+        if proj_params:  # set the SFT gradient of those params aside, so the replay gradient lands alone in .grad
+            task_grads = [p.grad if p.grad is not None else torch.zeros_like(p) for p in proj_params]
+            for p in proj_params:
+                p.grad = None
         if replay:
             x, y = replay.random_batch(cfg.replay_seqs, cfg.replay_len, device)
             with autocast:
                 replay_loss = model(x, y)
             (cfg.replay_weight * replay_loss).backward()
             n_tokens += x.numel()
+        proj = None
+        if task_grads is not None:
+            proj = project_conflict(proj_params, task_grads, cfg.project_apply)
         grad_norm = torch.nn.utils.clip_grad_norm_(params, cfg.grad_clip)
         for opt in optimizers:
             opt.step()
@@ -443,6 +486,8 @@ def main():
                     extra[f"w{i}"], extra[f"g{i}"] = wi, gi
             if replay_loss is not None:
                 extra["replay_loss"] = replay_loss.item()
+            if proj is not None:
+                extra["conflict_cos"], extra["proj_frac"] = proj
             record(step=step, loss=main_loss_val, **extra, lr_frac=frac, grad_norm=grad_norm.item(),
                    tok_per_s=round(n_tokens / (time.time() - t0)))
         if (step + 1) % cfg.eval_every == 0 or step + 1 == max_steps:
