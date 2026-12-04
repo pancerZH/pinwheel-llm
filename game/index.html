@@ -1,0 +1,1435 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pinwheel Game · 同一个 50M 语言模型在浏览器里玩多款游戏</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg%20xmlns=%22http://www.w3.org/2000/svg%22%20viewBox=%220%200%2064%2064%22%3E%3Crect%20width=%2264%22%20height=%2264%22%20rx=%2214%22%20fill=%22%231a1715%22/%3E%3Crect%20x=%229%22%20y=%229%22%20width=%229.5%22%20height=%229.5%22%20rx=%222.6%22%20fill=%22%23f5e4d3%22/%3E%3Crect%20x=%2220.5%22%20y=%229%22%20width=%229.5%22%20height=%229.5%22%20rx=%222.6%22%20fill=%22%23dc764b%22/%3E%3Crect%20x=%229%22%20y=%2220.5%22%20width=%229.5%22%20height=%229.5%22%20rx=%222.6%22%20fill=%22%23d9a03b%22/%3E%3Crect%20x=%2220.5%22%20y=%2220.5%22%20width=%229.5%22%20height=%229.5%22%20rx=%222.6%22%20fill=%22%230d7680%22/%3E%3Cpolygon%20points=%2244.5,9%2054.5,14.5%2044.5,20%2034.5,14.5%22%20fill=%22%23f2c938%22/%3E%3Cpolygon%20points=%2234.5,14.5%2044.5,20%2044.5,30%2034.5,24.5%22%20fill=%22%231f9d55%22/%3E%3Cpolygon%20points=%2254.5,14.5%2044.5,20%2044.5,30%2054.5,24.5%22%20fill=%22%23d63638%22/%3E%3Cpath%20d=%22M44.5,9%20L54.5,14.5%20L54.5,24.5%20L44.5,30%20L34.5,24.5%20L34.5,14.5%20Z%20M44.5,20%20L44.5,30%20M44.5,20%20L34.5,14.5%20M44.5,20%20L54.5,14.5%22%20fill=%22none%22%20stroke=%22%231a1715%22%20stroke-width=%221.3%22%20stroke-linejoin=%22round%22/%3E%3Crect%20x=%229%22%20y=%2234%22%20width=%2221%22%20height=%2221%22%20rx=%225.5%22%20fill=%22%239e2541%22/%3E%3Ccircle%20cx=%2219.5%22%20cy=%2244.5%22%20r=%224.8%22%20fill=%22%23fff6e0%22/%3E%3Cpath%20d=%22M19.5,37.2%20L19.5,51.8%20M12.2,44.5%20L26.8,44.5%20M14.4,39.4%20L24.6,49.6%20M24.6,39.4%20L14.4,49.6%22%20stroke=%22%23fff6e0%22%20stroke-width=%221.9%22%20stroke-linecap=%22round%22/%3E%3Crect%20x=%2234%22%20y=%2234%22%20width=%2221%22%20height=%2221%22%20rx=%225.5%22%20fill=%22%232f7a55%22/%3E%3Cpath%20d=%22M44.5,34%20V55%20M34,44.5%20H55%22%20stroke=%22%231f5a3d%22%20stroke-width=%221.1%22/%3E%3Ccircle%20cx=%2239.5%22%20cy=%2239.5%22%20r=%223.6%22%20fill=%22%23f4efe8%22/%3E%3Ccircle%20cx=%2249.5%22%20cy=%2249.5%22%20r=%223.6%22%20fill=%22%23f4efe8%22/%3E%3Ccircle%20cx=%2249.5%22%20cy=%2239.5%22%20r=%223.6%22%20fill=%22%2315110f%22/%3E%3Ccircle%20cx=%2239.5%22%20cy=%2249.5%22%20r=%223.6%22%20fill=%22%2315110f%22/%3E%3C/svg%3E">
+<!-- Adds the cross-origin isolation headers GitHub Pages cannot send, so wllama can use multiple threads. -->
+<script src="coi-serviceworker.js"></script>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Libre+Franklin:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&family=Noto+Sans+SC:wght@400;500;700;800&display=swap">
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #f8ede5;
+    --bg-accent: #f2e1d5;
+    --panel: #fffbf8;
+    --subtle: #f3e5db;
+    --board-bg: #dfd0c4;
+    --slot-bg: #ebe0d7;
+    --stage-bg: #ebe0d6;
+    --stage-glow: rgba(255, 251, 248, 0.85);
+    --ink: #1a1715;
+    --ink-2: #4c4540;
+    --muted: #7d726b;
+    --line: #e6d5ca;
+    --line-strong: #cfb8aa;
+    --teal: #0d7680;
+    --teal-dark: #08575e;
+    --teal-soft: #d9eeec;
+    --teal-glow: rgba(13, 118, 128, 0.22);
+    --amber: #b37218;
+    --amber-soft: #faeacc;
+    --claret: #9e2541;
+    --on-teal: #ffffff;
+    --shadow-card: 0 1px 2px rgba(26, 23, 21, 0.04), 0 8px 24px rgba(84, 52, 34, 0.06);
+    --shadow-board: inset 0 2px 6px rgba(60, 40, 26, 0.09), 0 12px 32px rgba(72, 46, 28, 0.09);
+    --shadow-tile: 0 2px 5px rgba(30, 20, 14, 0.14), inset 0 1px 0 rgba(255, 255, 255, 0.24);
+    --sans: "Libre Franklin", -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Noto Sans SC", "Microsoft YaHei", sans-serif;
+    --mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Noto Sans SC", "PingFang SC", "Microsoft YaHei", monospace;
+    --stage-w: 425px;
+    --cell: 92px;
+    --gap: 11px;
+    --pad: 12px;
+  }
+
+  :root[data-theme="dark"] {
+    --bg: #151210;
+    --bg-accent: #1d1815;
+    --panel: #201b18;
+    --subtle: #2a231f;
+    --board-bg: #181411;
+    --slot-bg: #27201c;
+    --stage-bg: #181411;
+    --stage-glow: rgba(48, 40, 35, 0.65);
+    --ink: #f3eae3;
+    --ink-2: #c9bdb4;
+    --muted: #93867d;
+    --line: #342c27;
+    --line-strong: #4a3f38;
+    --teal: #38b2bc;
+    --teal-dark: #25919b;
+    --teal-soft: #153437;
+    --teal-glow: rgba(56, 178, 188, 0.28);
+    --amber: #e2a74d;
+    --amber-soft: #362814;
+    --claret: #e06384;
+    --on-teal: #0b1e20;
+    --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.28), 0 10px 28px rgba(0, 0, 0, 0.34);
+    --shadow-board: inset 0 2px 8px rgba(0, 0, 0, 0.5), 0 14px 36px rgba(0, 0, 0, 0.45);
+    --shadow-tile: 0 3px 8px rgba(0, 0, 0, 0.36), inset 0 1px 0 rgba(255, 255, 255, 0.12);
+  }
+
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: var(--bg);
+    color: var(--ink);
+    font: 15px/1.55 var(--sans);
+    -webkit-font-smoothing: antialiased;
+    min-height: 100%;
+  }
+
+  body {
+    background-image:
+      radial-gradient(900px 420px at 14% -8%, var(--bg-accent) 0%, transparent 72%),
+      radial-gradient(700px 360px at 92% 6%, var(--teal-soft) 0%, transparent 66%);
+  }
+
+  button { font: inherit; color: inherit; cursor: pointer; }
+  a { color: var(--teal); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+
+  .page {
+    max-width: 1040px;
+    margin: 0 auto;
+    padding: 20px 20px 48px;
+  }
+
+  /* Header */
+  header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    flex-wrap: wrap;
+    padding-bottom: 16px;
+    margin-bottom: 18px;
+    border-bottom: 1px solid var(--line);
+  }
+
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 13px;
+    min-width: 0;
+  }
+
+  .brand-mark {
+    width: 38px;
+    height: 38px;
+    flex-shrink: 0;
+    border-radius: 10px;
+    box-shadow: 0 2px 8px rgba(26, 23, 21, 0.14);
+  }
+
+  .brand h1 {
+    margin: 0;
+    font-size: 20px;
+    font-weight: 800;
+    letter-spacing: -0.025em;
+    line-height: 1.15;
+  }
+
+  .brand .sub {
+    margin: 2px 0 0;
+    font-size: 13px;
+    color: var(--muted);
+  }
+
+  .top-right {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+
+  .toggles {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
+  }
+
+  .nav-links {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    font-size: 13px;
+    color: var(--muted);
+    flex-wrap: wrap;
+  }
+  .nav-links a { color: var(--ink-2); font-weight: 500; }
+  .nav-links a:hover { color: var(--teal); text-decoration: none; }
+
+  .pill-switch {
+    display: inline-flex;
+    border: 1px solid var(--line-strong);
+    border-radius: 8px;
+    background: var(--panel);
+    overflow: hidden;
+  }
+  .pill-switch button {
+    border: 0;
+    background: transparent;
+    padding: 4px 10px;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--muted);
+    transition: background .15s, color .15s;
+  }
+  .pill-switch button.active {
+    background: var(--ink);
+    color: var(--panel);
+  }
+
+  /* Game Switcher Strip */
+  .game-switcher {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 10px;
+    margin-bottom: 20px;
+  }
+
+  .game-tab {
+    display: flex;
+    align-items: center;
+    gap: 11px;
+    padding: 10px 13px;
+    border-radius: 13px;
+    border: 1.5px solid var(--line);
+    background: var(--panel);
+    text-align: left;
+    box-shadow: var(--shadow-card);
+    transition: border-color .15s, box-shadow .15s, transform .1s, background .15s;
+  }
+  .game-tab:hover {
+    border-color: var(--line-strong);
+    background: color-mix(in srgb, var(--panel) 80%, var(--subtle));
+  }
+  .game-tab:active { transform: translateY(1px); }
+  .game-tab.active {
+    border-color: var(--teal);
+    box-shadow: 0 0 0 3px var(--teal-glow), var(--shadow-card);
+    background: var(--panel);
+  }
+  .game-tab .gt-icon {
+    width: 32px;
+    height: 32px;
+    border-radius: 8px;
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .game-tab .gt-icon svg { width: 32px; height: 32px; border-radius: 8px; display: block; }
+  .game-tab .gt-info { min-width: 0; flex: 1; }
+  .game-tab .gt-title {
+    font-size: 14px;
+    font-weight: 800;
+    letter-spacing: -0.015em;
+    color: var(--ink);
+    line-height: 1.2;
+  }
+  .game-tab.active .gt-title { color: var(--teal); }
+  .game-tab .gt-sub {
+    font: 500 11.5px/1.3 var(--mono);
+    color: var(--muted);
+    margin-top: 2px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  /* Main two-column studio */
+  .studio {
+    display: grid;
+    grid-template-columns: auto minmax(300px, 1fr);
+    gap: 28px;
+    align-items: start;
+  }
+
+  .stage-host {
+    width: var(--stage-w);
+    max-width: 100%;
+  }
+
+  .stage {
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+
+  .slot-pane { display: none; }
+  .slot-pane.active { display: block; }
+
+  .metrics-strip {
+    display: grid;
+    grid-template-columns: 1.35fr 0.95fr 0.9fr 0.85fr;
+    gap: 8px;
+  }
+  .metrics-strip.cols-2048 {
+    grid-template-columns: 1.35fr 1fr 0.85fr 1fr;
+  }
+
+  .metric {
+    position: relative;
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 11px;
+    padding: 9px 11px 8px;
+    box-shadow: var(--shadow-card);
+    min-width: 0;
+  }
+  .metric .label {
+    font-size: 11px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--muted);
+    white-space: nowrap;
+  }
+  .metric .val {
+    font-size: 20px;
+    font-weight: 800;
+    letter-spacing: -0.025em;
+    line-height: 1.2;
+    font-variant-numeric: tabular-nums;
+    margin-top: 2px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .metric.accent .val { color: var(--teal); }
+
+  /* Shared Controls & Buttons */
+  .controls-bar {
+    display: grid;
+    grid-template-columns: 1.35fr 1fr auto;
+    gap: 10px;
+  }
+
+  .btn {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 7px;
+    min-height: 44px;
+    padding: 0 15px;
+    border-radius: 11px;
+    border: 1px solid var(--line-strong);
+    background: var(--panel);
+    color: var(--ink);
+    font-size: 14px;
+    font-weight: 700;
+    box-shadow: var(--shadow-card);
+    transition: transform .1s, background .15s, border-color .15s, box-shadow .15s;
+    overflow: hidden;
+    white-space: nowrap;
+  }
+  .btn:hover:not(:disabled) { border-color: var(--teal); background: var(--subtle); }
+  .btn:active:not(:disabled) { transform: translateY(1px); }
+  .btn:disabled { opacity: 0.52; cursor: not-allowed; }
+
+  .btn-primary {
+    background: var(--teal);
+    border-color: var(--teal-dark);
+    color: var(--on-teal);
+    box-shadow: 0 3px 12px var(--teal-glow);
+  }
+  .btn-primary:hover:not(:disabled) { background: var(--teal-dark); border-color: var(--teal-dark); color: var(--on-teal); }
+  .btn-primary.running {
+    background: var(--ink);
+    border-color: var(--ink);
+    color: var(--panel);
+    box-shadow: 0 3px 14px rgba(26, 23, 21, 0.22);
+  }
+  .btn-primary.running:hover:not(:disabled) { background: var(--ink-2); border-color: var(--ink-2); color: var(--panel); }
+
+  .btn .cadence-tag {
+    font: 600 11px/1 var(--mono);
+    padding: 3px 6px;
+    border-radius: 5px;
+    background: rgba(255, 255, 255, 0.18);
+  }
+  .btn-primary.running .cadence-tag { background: rgba(255, 255, 255, 0.14); }
+
+  .pulse-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: #5ce6d0;
+    display: none;
+    animation: beat 0.5s ease-in-out infinite;
+  }
+  .btn-primary.running .pulse-dot { display: inline-block; }
+  @keyframes beat {
+    0%, 100% { transform: scale(0.85); opacity: 0.6; }
+    50% { transform: scale(1.25); opacity: 1; }
+  }
+
+  .board-foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px 10px;
+    font-size: 12px;
+    color: var(--muted);
+    padding: 0 2px;
+  }
+  .foot-toggles { display: inline-flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+  .kbd {
+    display: inline-block;
+    padding: 1px 5px;
+    border: 1px solid var(--line-strong);
+    border-radius: 4px;
+    background: var(--panel);
+    font: 500 11px var(--mono);
+    color: var(--ink-2);
+  }
+  .letter-toggle {
+    border: 0;
+    background: transparent;
+    padding: 2px 0;
+    color: var(--ink-2);
+    font-size: 12px;
+    font-weight: 600;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    cursor: pointer;
+  }
+  .letter-toggle:hover { color: var(--teal); }
+  .letter-toggle input { accent-color: var(--teal); margin: 0; }
+
+  /* Shared Overlay */
+  .board-overlay {
+    position: absolute;
+    inset: 0;
+    border-radius: 15px;
+    background: rgba(248, 237, 229, 0.84);
+    backdrop-filter: blur(5px);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+    z-index: 10;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 220ms ease;
+    text-align: center;
+    padding: 20px;
+  }
+  :root[data-theme="dark"] .board-overlay { background: rgba(21, 18, 16, 0.84); }
+  .board-overlay.show { opacity: 1; pointer-events: auto; }
+  .board-overlay h2 { margin: 0; font-size: 25px; font-weight: 800; letter-spacing: -0.02em; }
+  .board-overlay p { margin: 0; color: var(--ink-2); font-size: 14px; font-variant-numeric: tabular-nums; }
+  .overlay-actions { display: flex; align-items: center; justify-content: center; gap: 10px; margin-top: 4px; flex-wrap: wrap; }
+
+  /* Right Column: Shared Model Card + Per-game Telemetry & Inspector */
+  .sidebar { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 14px;
+    padding: 16px 18px;
+    box-shadow: var(--shadow-card);
+  }
+  .card-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 12px;
+  }
+  .card-head h2 { margin: 0; font-size: 14px; font-weight: 800; letter-spacing: -0.01em; }
+  .card-head .meta { font: 500 12px var(--mono); color: var(--muted); }
+
+  .model-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .model-opt {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    padding: 11px 12px;
+    border: 1.5px solid var(--line);
+    border-radius: 11px;
+    background: var(--bg);
+    cursor: pointer;
+    transition: border-color .15s, background .15s, box-shadow .15s;
+  }
+  .model-opt:hover { border-color: var(--line-strong); }
+  .model-opt input { position: absolute; opacity: 0; pointer-events: none; }
+  .model-opt.selected { border-color: var(--teal); background: var(--panel); box-shadow: 0 0 0 3px var(--teal-glow); }
+  .model-opt .m-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+  .model-opt .m-name { font: 700 14px var(--mono); color: var(--ink); }
+  .model-opt .m-size { font: 600 11.5px var(--mono); color: var(--teal); background: var(--teal-soft); padding: 1px 6px; border-radius: 5px; }
+  .model-opt .m-desc { font-size: 12px; color: var(--muted); line-height: 1.35; }
+  .model-opt .m-stat { font: 500 11px var(--mono); color: var(--ink-2); margin-top: 2px; }
+
+  .status-line {
+    margin-top: 12px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    font-size: 12.5px;
+    color: var(--ink-2);
+    min-height: 20px;
+  }
+  .status-dot {
+    display: inline-block;
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--line-strong);
+    margin-right: 7px;
+    vertical-align: middle;
+  }
+  .status-dot.ready { background: var(--teal); }
+  .status-dot.busy  { background: var(--amber); animation: beat 0.8s infinite; }
+  .status-dot.err   { background: var(--claret); }
+
+  .progress-track { height: 4px; border-radius: 999px; background: var(--subtle); margin-top: 8px; overflow: hidden; display: none; }
+  .progress-track.show { display: block; }
+  .progress-fill { height: 100%; width: 0%; background: var(--teal); border-radius: 999px; transition: width 120ms linear; }
+
+  .timing-row {
+    margin-top: 12px;
+    padding-top: 11px;
+    border-top: 1px solid var(--line);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    font: 500 12px var(--mono);
+    color: var(--muted);
+    flex-wrap: wrap;
+  }
+
+  /* Shared Collapsible Prompt Inspector */
+  details.inspector {
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 14px;
+    box-shadow: var(--shadow-card);
+    overflow: hidden;
+  }
+  details.inspector summary {
+    padding: 13px 18px;
+    font-size: 13.5px;
+    font-weight: 700;
+    cursor: pointer;
+    list-style: none;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    color: var(--ink-2);
+  }
+  details.inspector summary::-webkit-details-marker { display: none; }
+  details.inspector summary::after { content: "▾"; font-size: 13px; color: var(--muted); transition: transform .18s; }
+  details.inspector[open] summary::after { transform: rotate(180deg); }
+  details.inspector .ins-body { padding: 0 18px 16px; border-top: 1px solid var(--line); }
+  details.inspector .ins-note { font-size: 12px; color: var(--muted); margin: 10px 0 8px; line-height: 1.45; }
+  details.inspector pre {
+    margin: 0;
+    padding: 10px 12px;
+    border-radius: 9px;
+    background: var(--bg);
+    border: 1px solid var(--line);
+    font: 11.5px/1.45 var(--mono);
+    color: var(--ink-2);
+    overflow-x: auto;
+    max-height: 240px;
+  }
+
+  /* ===== 2048 Specific Styles ===== */
+  .score-pop {
+    position: absolute; right: 10px; top: 8px; font-size: 12.5px; font-weight: 700;
+    color: var(--teal); font-variant-numeric: tabular-nums; pointer-events: none;
+    animation: scoreRise 680ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  }
+  @keyframes scoreRise {
+    0% { opacity: 0; transform: translateY(6px); }
+    20% { opacity: 1; transform: translateY(0); }
+    100% { opacity: 0; transform: translateY(-18px); }
+  }
+  .board-frame {
+    position: relative; padding: var(--pad); background: var(--board-bg);
+    border-radius: 16px; border: 1px solid var(--line-strong);
+    box-shadow: var(--shadow-board); user-select: none; touch-action: none;
+  }
+  .board-grid {
+    position: relative;
+    width: calc(var(--cell) * 4 + var(--gap) * 3);
+    height: calc(var(--cell) * 4 + var(--gap) * 3);
+    display: grid; grid-template-columns: repeat(4, var(--cell));
+    grid-template-rows: repeat(4, var(--cell)); gap: var(--gap);
+  }
+  .slot { background: var(--slot-bg); border-radius: 10px; box-shadow: inset 0 1px 3px rgba(45, 32, 22, 0.08); }
+  .tiles-layer { position: absolute; inset: 0; pointer-events: none; }
+  .tile {
+    position: absolute; top: 0; left: 0; width: var(--cell); height: var(--cell);
+    transform: translate3d(calc(var(--c) * (var(--cell) + var(--gap))), calc(var(--r) * (var(--cell) + var(--gap))), 0);
+    transition: transform 135ms cubic-bezier(0.22, 1, 0.36, 1); z-index: 2; will-change: transform;
+  }
+  .tile.dying { z-index: 1; }
+  .tile-inner {
+    width: 100%; height: 100%; border-radius: 10px;
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    font-weight: 800; letter-spacing: -0.03em; font-variant-numeric: tabular-nums;
+    box-shadow: var(--shadow-tile); border: 1px solid rgba(26, 23, 21, 0.08); position: relative;
+  }
+  .tile-inner .num { line-height: 1; }
+  .tile-inner .tok-letter { position: absolute; right: 6px; bottom: 4px; font: 500 10px/1 var(--mono); opacity: 0; transition: opacity .18s; }
+  .show-letters .tile-inner .tok-letter { opacity: 0.62; }
+  .tile.new .tile-inner { animation: tileSpawn 170ms cubic-bezier(0.22, 1, 0.36, 1) 55ms both; }
+  .tile.merged .tile-inner { animation: tileMerge 190ms cubic-bezier(0.22, 1, 0.36, 1) 70ms both; }
+  .full-speed .tile { transition-duration: 35ms; }
+  .full-speed .tile.new .tile-inner, .full-speed .tile.merged .tile-inner { animation: none; }
+  @keyframes tileSpawn { 0% { opacity: 0; transform: scale(0.45); } 100% { opacity: 1; transform: scale(1); } }
+  @keyframes tileMerge { 0% { transform: scale(0.82); } 55% { transform: scale(1.11); } 100% { transform: scale(1); } }
+  .t-2    { background: #fdf8f4; color: #2b2522; font-size: 33px; }
+  .t-4    { background: #f5e4d3; color: #2b2522; font-size: 33px; }
+  .t-8    { background: #e9a276; color: #ffffff; font-size: 33px; }
+  .t-16   { background: #dc764b; color: #ffffff; font-size: 31px; }
+  .t-32   { background: #cc513b; color: #ffffff; font-size: 31px; }
+  .t-64   { background: #9e2541; color: #ffffff; font-size: 31px; }
+  .t-128  { background: #d9a03b; color: #ffffff; font-size: 27px; box-shadow: 0 3px 10px rgba(217, 160, 59, 0.32), inset 0 1px 0 rgba(255,255,255,0.28); }
+  .t-256  { background: #c98b24; color: #ffffff; font-size: 27px; box-shadow: 0 3px 12px rgba(201, 139, 36, 0.36), inset 0 1px 0 rgba(255,255,255,0.28); }
+  .t-512  { background: #b37218; color: #ffffff; font-size: 27px; box-shadow: 0 3px 14px rgba(179, 114, 24, 0.4), inset 0 1px 0 rgba(255,255,255,0.25); }
+  .t-1024 { background: #0d7680; color: #ffffff; font-size: 22px; box-shadow: 0 4px 16px rgba(13, 118, 128, 0.42), inset 0 1px 0 rgba(255,255,255,0.28); }
+  .t-2048 { background: linear-gradient(145deg, #0b6d76 0%, #074c52 100%); color: #fff6e0; font-size: 22px; border-color: #e6b85c; box-shadow: 0 0 0 1.5px #e6b85c, 0 5px 20px rgba(13, 118, 128, 0.5); }
+  .t-4096 { background: linear-gradient(145deg, #324991 0%, #1f2e63 100%); color: #fff5d6; font-size: 22px; border-color: #e6b85c; box-shadow: 0 0 0 1.5px #e6b85c, 0 5px 22px rgba(43, 61, 122, 0.52); }
+  .t-super { background: linear-gradient(145deg, #272220 0%, #12100f 100%); color: #f3c86b; font-size: 21px; border-color: #e6b85c; box-shadow: 0 0 0 1.5px #e6b85c, 0 5px 22px rgba(230, 184, 92, 0.36); }
+  :root[data-theme="dark"] .t-2 { background: #3b332e; color: #f4ebe4; border-color: rgba(255,255,255,0.06); }
+  :root[data-theme="dark"] .t-4 { background: #52443a; color: #f8eee6; border-color: rgba(255,255,255,0.08); }
+  .edge-pulse { position: absolute; pointer-events: none; border-radius: 999px; background: var(--teal); opacity: 0; transition: opacity 220ms ease; }
+  .edge-pulse.up    { top: 3px; left: 50%; width: 52px; height: 3.5px; transform: translateX(-50%); }
+  .edge-pulse.down  { bottom: 3px; left: 50%; width: 52px; height: 3.5px; transform: translateX(-50%); }
+  .edge-pulse.left  { left: 3px; top: 50%; width: 3.5px; height: 52px; transform: translateY(-50%); }
+  .edge-pulse.right { right: 3px; top: 50%; width: 3.5px; height: 52px; transform: translateY(-50%); }
+  .edge-pulse.lit   { opacity: 0.9; }
+  .milestone-toast {
+    position: absolute; top: 16px; left: 50%; transform: translate(-50%, -10px);
+    background: var(--ink); color: #fff6e0; border: 1px solid #e6b85c; padding: 6px 14px;
+    border-radius: 999px; font-size: 13px; font-weight: 700; box-shadow: 0 8px 24px rgba(0, 0, 0, 0.25);
+    opacity: 0; pointer-events: none; transition: opacity 260ms, transform 260ms cubic-bezier(0.22, 1, 0.36, 1);
+    z-index: 9; white-space: nowrap;
+  }
+  .milestone-toast.show { opacity: 1; transform: translate(-50%, 0); }
+  .probs { display: grid; gap: 9px; }
+  .prob-row { display: grid; grid-template-columns: 58px 1fr 48px; align-items: center; gap: 10px; font-size: 13px; }
+  .prob-dir { display: flex; align-items: center; gap: 6px; font-weight: 700; color: var(--ink-2); }
+  .prob-dir .arrow { display: inline-flex; align-items: center; justify-content: center; width: 22px; height: 22px; border-radius: 6px; background: var(--subtle); font-size: 12px; color: var(--ink); }
+  .prob-track { height: 12px; background: var(--subtle); border-radius: 999px; overflow: hidden; }
+  .prob-bar { height: 100%; width: 0%; background: color-mix(in srgb, var(--ink) 20%, transparent); border-radius: 999px; transition: width 210ms cubic-bezier(0.22, 1, 0.36, 1), background 180ms; }
+  .prob-pct { text-align: right; font: 600 12.5px var(--mono); font-variant-numeric: tabular-nums; color: var(--muted); }
+  .prob-row.chosen .prob-dir { color: var(--teal); }
+  .prob-row.chosen .prob-dir .arrow { background: var(--teal); color: var(--on-teal); }
+  .prob-row.chosen .prob-bar { background: var(--teal); }
+  .prob-row.chosen .prob-pct { color: var(--teal); font-weight: 700; }
+  .prob-row.illegal { opacity: 0.42; }
+  .prob-row.illegal .prob-dir span:last-child { text-decoration: line-through; }
+  .history-ribbon { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; margin-top: 10px; }
+  .history-ribbon .h-lbl { font-size: 11.5px; color: var(--muted); margin-right: 4px; }
+  .h-chip {
+    min-width: 21px; height: 21px; padding: 0 5px; border-radius: 5px;
+    display: inline-flex; align-items: center; justify-content: center;
+    font: 700 11px var(--mono); background: var(--subtle); color: var(--ink-2);
+  }
+  .h-chip.latest { background: var(--teal); color: var(--on-teal); }
+  .h-chip.human { background: var(--amber-soft); color: var(--amber); }
+  .h-chip.boom { background: var(--claret); color: #fff; }
+
+  /* ===== 3D Cube Specific Styles ===== */
+  .cube-frame {
+    position: relative; width: 100%; aspect-ratio: 1 / 1;
+    background: radial-gradient(68% 68% at 50% 42%, var(--stage-glow) 0%, transparent 74%), var(--stage-bg);
+    border-radius: 16px; border: 1px solid var(--line-strong);
+    box-shadow: var(--shadow-board); user-select: none; touch-action: none; overflow: hidden;
+  }
+  .cube-canvas { display: block; width: 100%; height: 100%; cursor: grab; }
+  .cube-canvas.dragging { cursor: grabbing; }
+  .move-banner { position: absolute; top: 12px; left: 12px; right: 12px; display: flex; align-items: center; justify-content: center; pointer-events: none; z-index: 4; }
+  .move-pill {
+    display: inline-flex; align-items: center; gap: 6px; max-width: 100%;
+    padding: 5px 11px; border-radius: 999px;
+    background: color-mix(in srgb, var(--panel) 88%, transparent); backdrop-filter: blur(8px);
+    border: 1px solid var(--line-strong); box-shadow: 0 4px 14px rgba(26, 23, 21, 0.08);
+    font: 600 12px/1.2 var(--mono); color: var(--ink-2);
+    opacity: 0; transform: translateY(-6px); transition: opacity 180ms ease, transform 200ms cubic-bezier(0.22, 1, 0.36, 1); overflow: hidden;
+  }
+  .move-pill.show { opacity: 1; transform: translateY(0); }
+  .move-pill .mp-stage { color: var(--teal); font-weight: 700; flex-shrink: 0; }
+  .move-pill .mp-seq { display: inline-flex; align-items: center; gap: 3px; overflow: hidden; white-space: nowrap; }
+  .move-pill .mp-tok { padding: 1px 4px; border-radius: 4px; color: var(--muted); }
+  .move-pill .mp-tok.done { color: var(--ink-2); }
+  .move-pill .mp-tok.active { background: var(--teal); color: var(--on-teal); font-weight: 700; }
+  .canvas-hint {
+    position: absolute; left: 12px; bottom: 11px; padding: 3px 9px; border-radius: 999px;
+    background: color-mix(in srgb, var(--panel) 76%, transparent); border: 1px solid var(--line);
+    font-size: 11.5px; color: var(--muted); pointer-events: none; transition: opacity 320ms ease; z-index: 4;
+  }
+  .canvas-hint.faded { opacity: 0; }
+  .cam-controls { position: absolute; right: 11px; bottom: 10px; display: inline-flex; gap: 5px; z-index: 5; }
+  .cam-btn {
+    border: 1px solid var(--line-strong); background: color-mix(in srgb, var(--panel) 84%, transparent);
+    backdrop-filter: blur(6px); color: var(--ink-2); border-radius: 7px; padding: 3px 8px;
+    font-size: 11.5px; font-weight: 600; transition: border-color .15s, color .15s, background .15s;
+  }
+  .cam-btn:hover { border-color: var(--teal); color: var(--teal); }
+  .cam-btn.active { background: var(--ink); border-color: var(--ink); color: var(--panel); }
+  .manual-bar {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 8px 10px; border-radius: 11px; background: var(--panel);
+    border: 1px solid var(--line); box-shadow: var(--shadow-card);
+  }
+  .manual-label { font-size: 12px; font-weight: 600; color: var(--muted); white-space: nowrap; }
+  .face-btns { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; justify-content: flex-end; }
+  .fbtn {
+    display: inline-flex; align-items: center; justify-content: center; gap: 4px;
+    min-width: 36px; height: 30px; padding: 0 7px; border-radius: 7px;
+    border: 1px solid var(--line-strong); background: var(--bg);
+    font: 700 12.5px var(--mono); color: var(--ink); transition: border-color .12s, background .12s, transform .08s;
+  }
+  .fbtn:hover:not(:disabled) { border-color: var(--teal); background: var(--subtle); }
+  .fbtn:active:not(:disabled) { transform: scale(0.95); }
+  .fbtn:disabled { opacity: 0.45; cursor: not-allowed; }
+  .fbtn .fdot { width: 8px; height: 8px; border-radius: 2px; border: 1px solid rgba(26, 23, 21, 0.25); flex-shrink: 0; }
+  .fbtn.prime-toggle { min-width: 34px; background: var(--subtle); color: var(--ink-2); }
+  .fbtn.prime-toggle.active { background: var(--ink); border-color: var(--ink); color: var(--panel); }
+  .stage-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 7px; }
+  .stage-chip { display: flex; flex-direction: column; gap: 2px; padding: 7px 8px; border-radius: 9px; border: 1px solid var(--line); background: var(--bg); transition: border-color .18s, background .18s, box-shadow .18s; }
+  .stage-chip .st-top { display: flex; align-items: center; justify-content: space-between; gap: 4px; font: 700 11.5px var(--mono); color: var(--muted); }
+  .stage-chip .st-sub { font: 500 10.5px var(--mono); color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .stage-chip.done { border-color: color-mix(in srgb, var(--teal) 45%, var(--line)); background: color-mix(in srgb, var(--teal-soft) 55%, var(--panel)); }
+  .stage-chip.done .st-top { color: var(--teal); }
+  .stage-chip.current { border-color: var(--teal); background: var(--panel); box-shadow: 0 0 0 2.5px var(--teal-glow); }
+  .stage-chip.current .st-top { color: var(--ink); }
+  .output-box {
+    margin-top: 12px; padding: 10px 12px; border-radius: 10px; background: var(--bg);
+    border: 1px solid var(--line); font: 500 12.5px/1.55 var(--mono); color: var(--ink-2);
+    min-height: 44px; word-break: break-word;
+  }
+  .output-box .out-stage { color: var(--teal); font-weight: 700; margin-right: 6px; }
+  .output-box .out-tok { display: inline-block; padding: 0 3px; border-radius: 4px; margin: 1px 1px; }
+  .output-box .out-tok.active { background: var(--teal); color: var(--on-teal); font-weight: 700; }
+  .output-box .out-tok.done { color: var(--ink); }
+  .output-box .out-tok.pending { color: var(--muted); }
+  .output-box .out-idle { color: var(--muted); font-family: var(--sans); font-size: 12.5px; }
+  .output-box .out-err { color: var(--claret); }
+  .trace-list { margin-top: 10px; display: flex; flex-direction: column; gap: 5px; max-height: 152px; overflow-y: auto; }
+  .trace-row { display: grid; grid-template-columns: 62px 1fr auto; align-items: baseline; gap: 8px; font: 500 11.5px/1.4 var(--mono); padding: 5px 8px; border-radius: 7px; background: var(--subtle); color: var(--ink-2); }
+  .trace-row .tr-stage { font-weight: 700; color: var(--teal); }
+  .trace-row .tr-stage.warn { color: var(--amber); }
+  .trace-row .tr-moves { color: var(--ink); word-break: break-word; }
+  .trace-row .tr-meta { color: var(--muted); white-space: nowrap; }
+  .net-wrap { display: flex; justify-content: center; margin-bottom: 10px; padding: 10px; border-radius: 9px; background: var(--bg); border: 1px solid var(--line); }
+  .net-grid { display: grid; grid-template-columns: repeat(4, auto); grid-template-rows: repeat(3, auto); gap: 5px; }
+  .net-face { display: grid; grid-template-columns: repeat(3, 14px); grid-template-rows: repeat(3, 14px); gap: 2px; padding: 3px; border-radius: 4px; background: #1b1816; }
+  .net-cell { width: 14px; height: 14px; border-radius: 2px; display: flex; align-items: center; justify-content: center; font: 700 8px/1 var(--mono); color: rgba(20, 16, 14, 0.72); }
+
+  /* ===== Minesweeper Specific Styles ===== */
+  .mines-frame {
+    position: relative; width: 100%; padding: 12px 14px 14px 10px;
+    background: var(--board-bg); border-radius: 16px; border: 1px solid var(--line-strong);
+    box-shadow: var(--shadow-board); user-select: none;
+  }
+  .mines-col-head {
+    display: grid; grid-template-columns: 20px repeat(9, 1fr); gap: 4px;
+    margin-bottom: 5px; font: 600 11px/1 var(--mono); color: var(--muted); text-align: center;
+  }
+  .mines-rows { display: grid; gap: 4px; }
+  .mines-row { display: grid; grid-template-columns: 20px repeat(9, 1fr); gap: 4px; align-items: center; }
+  .mines-rlbl { font: 600 11px/1 var(--mono); color: var(--muted); text-align: center; }
+  .mcell {
+    position: relative; aspect-ratio: 1 / 1; border: 1px solid var(--line-strong);
+    border-radius: 7px; padding: 0; display: flex; align-items: center; justify-content: center;
+    font: 800 16px/1 var(--mono); transition: transform .08s, background .14s, border-color .14s, box-shadow .14s;
+  }
+  .mcell.hidden {
+    background: var(--panel);
+    box-shadow: 0 2px 3px rgba(30, 20, 14, 0.12), inset 0 1px 0 rgba(255, 255, 255, 0.35);
+  }
+  :root[data-theme="dark"] .mcell.hidden {
+    background: #302823;
+    box-shadow: 0 2px 4px rgba(0, 0, 0, 0.38), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  }
+  .mcell.hidden:hover:not(:disabled) { border-color: var(--teal); transform: translateY(-0.5px); }
+  .mcell.hidden.flagged { background: var(--amber-soft); border-color: var(--amber); }
+  .mcell.open {
+    background: var(--slot-bg); border-color: color-mix(in srgb, var(--line) 75%, transparent);
+    box-shadow: inset 0 1px 2px rgba(40, 28, 20, 0.07); cursor: default;
+  }
+  .mcell.last-ai {
+    border-color: var(--teal) !important;
+    box-shadow: 0 0 0 2.5px var(--teal-glow) !important;
+    z-index: 2;
+  }
+  .mcell.boom { background: var(--claret) !important; border-color: var(--claret) !important; color: #fff !important; }
+  .mcell.mine-reveal { background: color-mix(in srgb, var(--claret) 18%, var(--slot-bg)); border-color: color-mix(in srgb, var(--claret) 45%, var(--line)); }
+  .mcell .m-coord {
+    position: absolute; font: 600 9.5px/1 var(--mono); color: var(--muted);
+    opacity: 0; pointer-events: none; transition: opacity .15s;
+  }
+  .show-coords .mcell.hidden:not(.flagged) .m-coord { opacity: 0.72; }
+  .mn-1 { color: #2264d1; } .mn-2 { color: #1f8a4c; } .mn-3 { color: #cc3a3a; }
+  .mn-4 { color: #364196; } .mn-5 { color: #8c2238; } .mn-6 { color: #0d7680; }
+  .mn-7 { color: #2e2926; } .mn-8 { color: #7a7068; }
+  :root[data-theme="dark"] .mn-1 { color: #67a4ff; }
+  :root[data-theme="dark"] .mn-2 { color: #54c982; }
+  :root[data-theme="dark"] .mn-3 { color: #f27474; }
+  :root[data-theme="dark"] .mn-4 { color: #909cf5; }
+  :root[data-theme="dark"] .mn-5 { color: #e87290; }
+  :root[data-theme="dark"] .mn-6 { color: #4ec8d2; }
+  :root[data-theme="dark"] .mn-7 { color: #e2d8d0; }
+
+  .mines-latest-box {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    padding: 10px 12px; border-radius: 10px; background: var(--bg); border: 1px solid var(--line);
+  }
+  .mines-pick {
+    display: inline-flex; align-items: center; gap: 9px; min-width: 0;
+  }
+  .mines-pick-coord {
+    display: inline-flex; align-items: center; justify-content: center;
+    min-width: 44px; height: 34px; padding: 0 10px; border-radius: 8px;
+    background: var(--teal); color: var(--on-teal);
+    font: 800 16px/1 var(--mono); letter-spacing: -0.02em;
+  }
+  .mines-pick-coord.idle { background: var(--subtle); color: var(--muted); }
+  .mines-pick-coord.boom { background: var(--claret); color: #fff; }
+  .mines-pick-detail { font-size: 13px; font-weight: 600; color: var(--ink); line-height: 1.3; }
+  .mines-pick-sub { font: 500 11.5px var(--mono); color: var(--muted); margin-top: 2px; }
+
+  /* ===== Othello Specific Styles ===== */
+  .metric.on { border-color: var(--teal); box-shadow: 0 0 0 2px var(--teal-glow), var(--shadow-card); }
+  .metric.on .val { color: var(--teal); }
+  .oth-frame {
+    position: relative; width: 100%; padding: 12px 14px 14px 10px;
+    background: var(--board-bg); border-radius: 16px; border: 1px solid var(--line-strong);
+    box-shadow: var(--shadow-board); user-select: none;
+  }
+  .oth-col-head {
+    display: grid; grid-template-columns: 20px repeat(8, 1fr); gap: 3px;
+    margin-bottom: 5px; font: 600 11px/1 var(--mono); color: var(--muted); text-align: center;
+  }
+  .oth-board { display: grid; gap: 3px; }
+  .oth-row { display: grid; grid-template-columns: 20px repeat(8, 1fr); gap: 3px; align-items: center; }
+  .ocell {
+    position: relative; aspect-ratio: 1 / 1; padding: 0; border: 1px solid #23603f; border-radius: 5px;
+    background: #2f7a55; display: flex; align-items: center; justify-content: center; cursor: default;
+    box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.18);
+  }
+  :root[data-theme="dark"] .ocell { background: #235c40; border-color: #1a4630; }
+  .ocell.legal { cursor: pointer; }
+  .ocell.legal:hover { background: #3a8c63; }
+  .ocell .hint { width: 26%; height: 26%; border-radius: 50%; background: rgba(255, 255, 255, 0.38); }
+  .ocell .disc {
+    width: 80%; height: 80%; border-radius: 50%;
+    box-shadow: 0 2px 4px rgba(0, 0, 0, 0.35), inset 0 -2px 3px rgba(0, 0, 0, 0.18);
+    transition: background .18s;
+  }
+  .ocell .disc.black { background: radial-gradient(circle at 35% 30%, #4a4440, #15110f 62%); }
+  .ocell .disc.white { background: radial-gradient(circle at 35% 30%, #ffffff, #e4ddd4 68%); }
+  .ocell.last-ai { box-shadow: inset 0 0 0 2.5px var(--teal), 0 0 0 2px var(--teal-glow); z-index: 2; }
+  .ocell.last { box-shadow: inset 0 0 0 2.5px var(--amber); z-index: 2; }
+  .mines-pick-coord.human { background: var(--amber); color: #fff; }
+  .h-chip.pass { background: transparent; color: var(--muted); font-style: italic; }
+  .oth-cands-head { font-size: 11.5px; color: var(--muted); margin: 10px 0 6px; }
+  .oth-cands { display: grid; gap: 5px; min-height: 20px; }
+  .oth-cand .prob-track, .oth-cand .prob-bar { display: block; }
+  .oth-cand { display: grid; grid-template-columns: 34px 1fr 52px; align-items: center; gap: 10px; font-size: 13px; }
+  .oth-cand .oc-sq { font: 700 13px var(--mono); color: var(--ink-2); }
+  .oth-cand .oc-pct { text-align: right; font: 600 12.5px var(--mono); font-variant-numeric: tabular-nums; color: var(--muted); }
+  .oth-cand.chosen .oc-sq, .oth-cand.chosen .oc-pct { color: var(--teal); }
+  .oth-cand.chosen .prob-bar { background: var(--teal); }
+
+  /* Footer */
+  footer {
+    margin-top: 34px;
+    padding-top: 22px;
+    border-top: 1px solid var(--line);
+    display: grid;
+    grid-template-columns: 1.15fr 1fr;
+    gap: 24px;
+    font-size: 13px;
+    color: var(--muted);
+  }
+  footer h3 { margin: 0 0 8px; font-size: 13.5px; font-weight: 700; color: var(--ink); }
+  footer p { margin: 0 0 8px; line-height: 1.6; }
+
+  .bench-table {
+    width: 100%; border-collapse: collapse; font-size: 12.5px; font-variant-numeric: tabular-nums;
+    background: var(--panel); border: 1px solid var(--line); border-radius: 10px; overflow: hidden;
+  }
+  .bench-table th, .bench-table td { padding: 7px 10px; text-align: right; border-bottom: 1px solid var(--line); }
+  .bench-table td:first-child { text-align: left; font-weight: 700; color: var(--ink); }
+  .bench-table th:first-child { text-align: left; color: var(--muted); }
+  .bench-table th { font-family: var(--sans); font-weight: 600; color: var(--muted); background: var(--subtle); }
+  .bench-table tr:last-child td { border-bottom: 0; }
+
+  /* Responsive */
+  @media (max-width: 860px) {
+    .game-switcher { grid-template-columns: repeat(2, 1fr); }
+    .studio { grid-template-columns: 1fr; justify-items: center; }
+    .sidebar { width: 100%; max-width: 480px; }
+    footer { grid-template-columns: 1fr; }
+  }
+  @media (hover: none) and (pointer: coarse) {
+    .shortcuts-hint { display: none; }
+  }
+  @media (max-width: 640px) {
+    .game-switcher { grid-template-columns: 1fr; gap: 8px; }
+  }
+  @media (max-width: 480px) {
+    :root {
+      --stage-w: min(425px, calc(100vw - 24px));
+      --cell: min(76px, calc((100vw - 92px) / 4));
+      --gap: 8px;
+      --pad: 10px;
+    }
+    .page { padding: 14px 12px 36px; }
+    .metrics-strip, .metrics-strip.cols-2048 { grid-template-columns: repeat(2, 1fr); }
+    .controls-bar { grid-template-columns: 1fr 1fr; }
+    .controls-bar .btn-reset { grid-column: span 2; }
+    .stage-grid { grid-template-columns: repeat(2, 1fr); }
+    .manual-bar { flex-direction: column; align-items: stretch; }
+    .face-btns { justify-content: space-between; }
+    .mcell { font-size: 13px; border-radius: 5px; }
+    .t-2, .t-4, .t-8 { font-size: 26px; }
+    .t-16, .t-32, .t-64 { font-size: 24px; }
+    .t-128, .t-256, .t-512 { font-size: 21px; }
+    .t-1024, .t-2048, .t-4096, .t-super { font-size: 17px; }
+  }
+</style>
+</head>
+<body>
+<div class="page">
+  <header>
+    <div class="brand">
+      <svg class="brand-mark" viewBox="0 0 64 64" aria-hidden="true">
+        <rect width="64" height="64" rx="14" fill="#1a1715"/>
+        <rect x="9" y="9" width="9.5" height="9.5" rx="2.6" fill="#f5e4d3"/>
+        <rect x="20.5" y="9" width="9.5" height="9.5" rx="2.6" fill="#dc764b"/>
+        <rect x="9" y="20.5" width="9.5" height="9.5" rx="2.6" fill="#d9a03b"/>
+        <rect x="20.5" y="20.5" width="9.5" height="9.5" rx="2.6" fill="#0d7680"/>
+        <polygon points="44.5,9 54.5,14.5 44.5,20 34.5,14.5" fill="#f2c938"/>
+        <polygon points="34.5,14.5 44.5,20 44.5,30 34.5,24.5" fill="#1f9d55"/>
+        <polygon points="54.5,14.5 44.5,20 44.5,30 54.5,24.5" fill="#d63638"/>
+        <path d="M44.5,9 L54.5,14.5 L54.5,24.5 L44.5,30 L34.5,24.5 L34.5,14.5 Z M44.5,20 L44.5,30 M44.5,20 L34.5,14.5 M44.5,20 L54.5,14.5" fill="none" stroke="#1a1715" stroke-width="1.3" stroke-linejoin="round"/>
+        <rect x="9" y="34" width="21" height="21" rx="5.5" fill="#9e2541"/>
+        <circle cx="19.5" cy="44.5" r="4.8" fill="#fff6e0"/>
+        <path d="M19.5,37.2 L19.5,51.8 M12.2,44.5 L26.8,44.5 M14.4,39.4 L24.6,49.6 M24.6,39.4 L14.4,49.6" stroke="#fff6e0" stroke-width="1.9" stroke-linecap="round"/>
+        <rect x="34" y="34" width="21" height="21" rx="5.5" fill="#2f7a55"/>
+        <path d="M44.5,34 V55 M34,44.5 H55" stroke="#1f5a3d" stroke-width="1.1"/>
+        <circle cx="39.5" cy="39.5" r="3.6" fill="#f4efe8"/>
+        <circle cx="49.5" cy="49.5" r="3.6" fill="#f4efe8"/>
+        <circle cx="49.5" cy="39.5" r="3.6" fill="#15110f"/>
+        <circle cx="39.5" cy="49.5" r="3.6" fill="#15110f"/>
+      </svg>
+      <div>
+        <h1 data-i18n="title">Pinwheel Game</h1>
+        <p class="sub" data-i18n="subtitle">同一个 50M 小语言模型，纯本地 WebAssembly 实时切换畅玩多款游戏</p>
+      </div>
+    </div>
+
+    <div class="top-right">
+      <nav class="nav-links">
+        <a href="../" data-i18n="nav_flow">数据流</a>
+        <a href="../tree/" data-i18n="nav_tree">实验树</a>
+        <a href="../demo/" data-i18n="nav_qa">阅读问答</a>
+        <a href="https://github.com/pancerZH/pinwheel-llm" target="_blank" rel="noopener">GitHub</a>
+      </nav>
+      <div class="toggles">
+        <div class="pill-switch" role="group" aria-label="Language">
+          <button id="lang-zh" class="active">中文</button>
+          <button id="lang-en">EN</button>
+        </div>
+        <div class="pill-switch" role="group" aria-label="Theme">
+          <button id="theme-light" data-i18n="light">浅色</button>
+          <button id="theme-dark" data-i18n="dark">深色</button>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <nav class="game-switcher" id="game-switcher" aria-label="Games"></nav>
+
+  <main class="studio">
+    <section class="stage-host" id="stage-host"></section>
+
+    <aside class="sidebar">
+      <!-- Shared Model Card (one 50M model powers every game without reloading!) -->
+      <div class="card">
+        <div class="card-head">
+          <h2 data-i18n="model_title">共享 50M 模型权重（切换游戏无需重载）</h2>
+          <span class="meta" id="runtime-badge">WebGPU / WASM</span>
+        </div>
+
+        <div class="model-grid" id="model-grid">
+          <label class="model-opt selected" data-model="q4_0">
+            <input type="radio" name="model" value="q4_0" checked>
+            <div class="m-top">
+              <span class="m-name">q4_0</span>
+              <span class="m-size">31.5 MB</span>
+            </div>
+            <div class="m-desc" data-i18n="q4_desc">更快更小，默认推荐</div>
+            <div class="m-stat" data-i18n="q4_stat">10e 五任务同一权重</div>
+          </label>
+
+          <label class="model-opt" data-model="q8_0">
+            <input type="radio" name="model" value="q8_0">
+            <div class="m-top">
+              <span class="m-name">q8_0</span>
+              <span class="m-size">54.2 MB</span>
+            </div>
+            <div class="m-desc" data-i18n="q8_desc">8 位量化，几乎无损</div>
+            <div class="m-stat" data-i18n="q8_stat">10e 五任务同一权重</div>
+          </label>
+        </div>
+
+        <div class="status-line">
+          <span><span class="status-dot" id="status-dot"></span><span id="status-text" data-i18n="status_idle">首次点击任意游戏的「自动玩」或「走一步」时按需下载并缓存在浏览器</span></span>
+        </div>
+        <div class="progress-track" id="progress-track">
+          <div class="progress-fill" id="progress-fill"></div>
+        </div>
+      </div>
+
+      <div id="telemetry-host"></div>
+      <div id="inspector-host"></div>
+    </aside>
+  </main>
+
+  <footer>
+    <div>
+      <h3 data-i18n="about_title">关于这个 50M 五元共存模型</h3>
+      <p data-i18n="about_p1">
+        底座是 <a href="https://github.com/pancerZH/pinwheel-llm">pinwheel-llm</a> 从零预训练的 50.7M 参数 Llama 式英文语言模型（10 层、宽 640、QK-Norm、tied embeddings），再通过多流联合微调（<code>10e-quint-canon-120k</code>）同时学习 468 万条 2048 前瞻决策、30 万盘 8 阶段 CFOP 魔方、16 万局 9×9 扫雷（261 万步精确约束与概率决策）、12 万局 8×8 黑白棋（477 万步，深度 6 搜索加 12 空精确残局的老师，棋盘统一转到规范朝向）以及英文预训练复习语料。<b>上方切换不同游戏始终调用浏览器内存中的同一份 50M 权重</b>，无需重新加载，且全部推理均在本地 GPU/CPU 上经 WebAssembly（<a href="https://github.com/ngxson/wllama">wllama</a> / llama.cpp）完成，不上传任何数据。
+      </p>
+      <p data-i18n="about_p2">
+        权重下载：<a href="models/pinwheel-50m-game-q4_0.gguf">q4_0 (31.5 MB)</a> ·
+        <a href="models/pinwheel-50m-game-q8_0.gguf">q8_0 (54.2 MB)</a>（Apache-2.0）。
+        预训练数据：FineWeb-Edu、Cosmopedia v2、FineMath（ODC-By 1.0）；四款游戏数据均由本仓库模拟器与老师合成。wllama 与 coi-serviceworker 协议见 <a href="LICENSES.txt">LICENSES.txt</a>。
+      </p>
+    </div>
+
+    <div>
+      <h3 data-i18n="bench_title">五任务共存实测（10e-quint-canon-120k, bf16）</h3>
+      <table class="bench-table">
+        <thead>
+          <tr>
+            <th data-i18n="th_task">任务</th>
+            <th data-i18n="th_metric">核心指标</th>
+            <th data-i18n="th_ref">参考对照</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>2048</td>
+            <td data-i18n="b_2048">91.5% · 均分 55.1k</td>
+            <td data-i18n="b_2048_ref">4096 55.3% (1,200 局)</td>
+          </tr>
+          <tr>
+            <td data-i18n="t_cube">3D 魔方</td>
+            <td data-i18n="b_cube">100.0% 一锤定音</td>
+            <td data-i18n="b_cube_ref">1,000/1,000 · 60.1 步</td>
+          </tr>
+          <tr>
+            <td data-i18n="t_mines">9×9 扫雷</td>
+            <td data-i18n="b_mines">93.0% 胜率</td>
+            <td data-i18n="b_mines_ref">精确老师上限 95.3%</td>
+          </tr>
+          <tr>
+            <td data-i18n="t_othello">黑白棋</td>
+            <td data-i18n="b_othello">对 ab4 40.3%</td>
+            <td data-i18n="b_othello_ref">对 ab2 76.5% · 472 局</td>
+          </tr>
+          <tr>
+            <td data-i18n="t_lang">英语语言</td>
+            <td>BPB 1.1387</td>
+            <td data-i18n="b_lang_ref">HellaSwag 28.1% · 零串台</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </footer>
+</div>
+
+<script type="module">
+import { Wllama } from './wllama/wllama.js';
+import { create2048Game } from './game-2048.js';
+import { createCubeGame } from './game-cube.js';
+import { createMinesGame } from './game-mines.js';
+import { createOthelloGame } from './game-othello.js';
+
+const N_CTX = 256;
+const MODEL_VER = '10e-quint';
+
+const SHELL_I18N = {
+  zh: {
+    title: 'Pinwheel Game',
+    subtitle: '同一个 50M 小语言模型，纯本地 WebAssembly 实时切换畅玩多款游戏',
+    nav_flow: '数据流', nav_tree: '实验树', nav_qa: '阅读问答',
+    light: '浅色', dark: '深色',
+    model_title: '共享 50M 模型权重（切换游戏无需重载）',
+    q4_desc: '更快更小，默认推荐',
+    q4_stat: '10e 五任务同一权重',
+    q8_desc: '8 位量化，几乎无损',
+    q8_stat: '10e 五任务同一权重',
+    status_idle: '首次点击任意游戏的「自动玩」或「走一步」时按需下载并缓存在浏览器',
+    about_title: '关于这个 50M 五元共存模型',
+    about_p1: '底座是 <a href="https://github.com/pancerZH/pinwheel-llm">pinwheel-llm</a> 从零预训练的 50.7M 参数 Llama 式英文语言模型（10 层、宽 640、QK-Norm、tied embeddings），再通过多流联合微调（<code>10e-quint-canon-120k</code>）同时学习 468 万条 2048 前瞻决策、30 万盘 8 阶段 CFOP 魔方、16 万局 9×9 扫雷（261 万步精确约束与概率决策）、12 万局 8×8 黑白棋（477 万步，深度 6 搜索加 12 空精确残局的老师，棋盘统一转到规范朝向）以及英文预训练复习语料。<b>上方切换不同游戏始终调用浏览器内存中的同一份 50M 权重</b>，无需重新加载，且全部推理均在本地 GPU/CPU 上经 WebAssembly（<a href="https://github.com/ngxson/wllama">wllama</a> / llama.cpp）完成，不上传任何数据。',
+    about_p2: '权重下载：<a href="models/pinwheel-50m-game-q4_0.gguf">q4_0 (31.5 MB)</a> · <a href="models/pinwheel-50m-game-q8_0.gguf">q8_0 (54.2 MB)</a>（Apache-2.0）。预训练数据：FineWeb-Edu、Cosmopedia v2、FineMath（ODC-By 1.0）；四款游戏数据均由本仓库模拟器与老师合成。wllama 与 coi-serviceworker 协议见 <a href="LICENSES.txt">LICENSES.txt</a>。',
+    bench_title: '五任务共存实测（10e-quint-canon-120k, bf16）',
+    th_task: '任务', th_metric: '核心指标', th_ref: '参考对照',
+    b_2048: '91.5% · 均分 55.1k', b_2048_ref: '4096 55.3% (1,200 局)',
+    t_cube: '3D 魔方', b_cube: '100.0% 一锤定音', b_cube_ref: '1,000/1,000 · 60.1 步',
+    t_mines: '9×9 扫雷', b_mines: '93.0% 胜率', b_mines_ref: '精确老师上限 95.3%',
+    t_othello: '黑白棋', b_othello: '对 ab4 40.3%', b_othello_ref: '对 ab2 76.5% · 472 局',
+    t_lang: '英语语言', b_lang_ref: 'HellaSwag 28.1% · 零串台',
+    downloading: (m, pct) => `正在下载 ${m}：${pct}%`,
+    loading_wasm: (m) => `正在初始化 ${m}…`,
+    fallback_cpu: (m) => `WebGPU 初始化失败，正在回退 WASM CPU 加载 ${m}…`,
+    loaded_gpu: (m, sec) => `${m} 已就绪（WebGPU · 加载 ${sec}s · 所有游戏共用）`,
+    loaded_cpu: (m, sec, th) => `${m} 已就绪（WASM CPU · 加载 ${sec}s · ${th} 线程 · 所有游戏共用）`,
+    loaded_cpu_fallback: (m, sec, th) => `${m} 已就绪（已回退 WASM CPU · 加载 ${sec}s · ${th} 线程）`,
+    threads_fmt: (n) => `${n} 线程`,
+  },
+  en: {
+    title: 'Pinwheel Game',
+    subtitle: 'One 50M language model playing multiple games locally in WebAssembly',
+    nav_flow: 'Data Flow', nav_tree: 'Tree', nav_qa: 'Reader QA',
+    light: 'Light', dark: 'Dark',
+    model_title: 'Shared 50M Weights (Zero Reload Across Games)',
+    q4_desc: 'Smaller & faster (recommended)',
+    q4_stat: '10e 5-task unified checkpoint',
+    q8_desc: '8-bit quantized, nearly lossless',
+    q8_stat: '10e 5-task unified checkpoint',
+    status_idle: 'Downloaded on demand on first play in any game, then shared across all tabs',
+    about_title: 'About This 50M 5-Task Model',
+    about_p1: 'Built on a 50.7M Llama-style English LM trained from scratch in <a href="https://github.com/pancerZH/pinwheel-llm">pinwheel-llm</a> (10 layers, width 640, QK-Norm, tied embeddings), then jointly fine-tuned (<code>10e-quint-canon-120k</code>) on 4.68M 2048 lookahead decisions, 300k 8-stage CFOP cubes, 160k 9×9 Minesweeper games (2.61M exact CSP/probability steps), 120k 8×8 Othello games (4.77M moves from a depth-6 search teacher with exact endgames from 12 empties, boards in a canonical orientation), and English pretraining replay. <b>Switching games above reuses the exact same 50M weights already loaded in memory</b>, running 100% locally via WebAssembly (<a href="https://github.com/ngxson/wllama">wllama</a> / llama.cpp).',
+    about_p2: 'Weights: <a href="models/pinwheel-50m-game-q4_0.gguf">q4_0 (31.5 MB)</a> · <a href="models/pinwheel-50m-game-q8_0.gguf">q8_0 (54.2 MB)</a> (Apache-2.0). Pretrained on FineWeb-Edu, Cosmopedia v2, FineMath (ODC-By 1.0); all four game datasets generated by our simulators and teachers. Third-party licenses in <a href="LICENSES.txt">LICENSES.txt</a>.',
+    bench_title: '5-Task Coexistence Eval (10e-quint-canon-120k, bf16)',
+    th_task: 'Task', th_metric: 'Key Metric', th_ref: 'Reference',
+    b_2048: '91.5% · 55.1k mean', b_2048_ref: '4096 55.3% (1,200 games)',
+    t_cube: '3D Cube', b_cube: '100.0% 1-shot', b_cube_ref: '1,000/1,000 · 60.1 HTM',
+    t_mines: '9×9 Mines', b_mines: '93.0% win rate', b_mines_ref: 'Exact teacher 95.3%',
+    t_othello: 'Othello', b_othello: '40.3% vs ab4', b_othello_ref: '76.5% vs ab2 · 472 games',
+    t_lang: 'English LM', b_lang_ref: 'HellaSwag 28.1% · 0 leak',
+    downloading: (m, pct) => `Downloading ${m}: ${pct}%`,
+    loading_wasm: (m) => `Initializing ${m}…`,
+    fallback_cpu: (m) => `WebGPU failed, falling back to WASM CPU for ${m}…`,
+    loaded_gpu: (m, sec) => `${m} ready (WebGPU · ${sec}s · shared across games)`,
+    loaded_cpu: (m, sec, th) => `${m} ready (WASM CPU · ${sec}s · ${th} thread${th === 1 ? '' : 's'} · shared)`,
+    loaded_cpu_fallback: (m, sec, th) => `${m} ready (WASM CPU fallback · ${sec}s · ${th} thread${th === 1 ? '' : 's'})`,
+    threads_fmt: (n) => `${n} thread${n === 1 ? '' : 's'}`,
+  },
+};
+
+const $ = (id) => document.getElementById(id);
+let lang = localStorage.getItem('pinwheel_game_lang') || localStorage.getItem('pinwheel_cube_lang') || localStorage.getItem('pinwheel_2048_lang') || 'zh';
+let theme = localStorage.getItem('pinwheel_game_theme') || localStorage.getItem('pinwheel_cube_theme') || localStorage.getItem('pinwheel_2048_theme') ||
+  (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+
+// ---------- Shared Wllama Runtime (single model instance for all games) ----------
+let wllama = null;
+let loadedModel = null;
+let lastLoadInfo = null;
+let loadingPromise = null;
+let activeBusy = false;
+
+function selectedModel() {
+  return document.querySelector('input[name="model"]:checked').value;
+}
+
+function setStatus(state, text) {
+  const dot = $('status-dot');
+  dot.className = 'status-dot' + (state ? ' ' + state : '');
+  $('status-text').textContent = text;
+}
+
+function getRuntimeLabel() {
+  if (!lastLoadInfo) return '';
+  const dict = SHELL_I18N[lang];
+  return lastLoadInfo.backend === 'webgpu'
+    ? `${lastLoadInfo.model} · WebGPU`
+    : `${lastLoadInfo.model} · WASM CPU · ${dict.threads_fmt(lastLoadInfo.threads)}`;
+}
+
+function renderRuntimeStatus(info) {
+  const dict = SHELL_I18N[lang];
+  if (info.backend === 'webgpu') {
+    setStatus('ready', dict.loaded_gpu(info.model, info.sec));
+    $('runtime-badge').textContent = 'WebGPU';
+  } else {
+    setStatus('ready', info.fallback
+      ? dict.loaded_cpu_fallback(info.model, info.sec, info.threads)
+      : dict.loaded_cpu(info.model, info.sec, info.threads));
+    $('runtime-badge').textContent = `WASM CPU · ${dict.threads_fmt(info.threads)}`;
+  }
+  games.forEach((g) => g.onRuntimeChange?.(getRuntimeLabel()));
+}
+
+async function canTryWebGPU() {
+  if (!navigator.gpu || !WebAssembly.Suspending) return false;
+  try {
+    const adapter = await navigator.gpu.requestAdapter();
+    return !!adapter;
+  } catch {
+    return false;
+  }
+}
+
+async function loadWithBackend(model, useGPU, onProgress) {
+  if (wllama) {
+    try { await wllama.exit(); } catch {}
+    wllama = null;
+  }
+  let usedWebGPU = false;
+  const opts = useGPU
+    ? {
+        suppressNativeLog: false,
+        logger: {
+          debug: (...a) => { if (/WebGPU model buffer size|using device WebGPU/i.test(a.join(' '))) usedWebGPU = true; },
+          log: () => {},
+          warn: () => {},
+          error: (...a) => console.error(...a),
+        },
+      }
+    : { suppressNativeLog: true };
+  wllama = new Wllama({ default: './wllama/wllama.wasm' }, opts);
+  await wllama.loadModelFromUrl(`./models/pinwheel-50m-game-${model}.gguf?v=${MODEL_VER}`, {
+    n_ctx: N_CTX,
+    n_batch: N_CTX,
+    n_gpu_layers: useGPU ? 99 : 0,
+    warmup: true,
+    progressCallback: onProgress,
+  });
+  return usedWebGPU;
+}
+
+async function ensureModel(model = selectedModel()) {
+  if (loadedModel === model && wllama) return wllama;
+  if (loadingPromise) return loadingPromise;
+  loadingPromise = (async () => {
+    const dict = SHELL_I18N[lang];
+    const track = $('progress-track');
+    const fill = $('progress-fill');
+    track.classList.add('show');
+    fill.style.width = '0%';
+    setStatus('busy', dict.loading_wasm(model));
+    try {
+      loadedModel = null;
+      const t0 = performance.now();
+      const onProgress = ({ loaded, total }) => {
+        if (total > 0) {
+          const pct = Math.min(100, Math.round(100 * loaded / total));
+          fill.style.width = `${pct}%`;
+          setStatus('busy', pct < 100 ? SHELL_I18N[lang].downloading(model, pct) : SHELL_I18N[lang].loading_wasm(model));
+        }
+      };
+      let backend = 'cpu';
+      let fallback = false;
+      if (await canTryWebGPU()) {
+        try {
+          const usedWebGPU = await loadWithBackend(model, true, onProgress);
+          backend = usedWebGPU ? 'webgpu' : 'cpu';
+          if (!usedWebGPU) fallback = true;
+        } catch (gpuErr) {
+          console.warn('WebGPU init failed, falling back to WASM CPU:', gpuErr);
+          fallback = true;
+          setStatus('busy', SHELL_I18N[lang].fallback_cpu(model));
+          await loadWithBackend(model, false, onProgress);
+        }
+      } else {
+        await loadWithBackend(model, false, onProgress);
+      }
+      loadedModel = model;
+      const sec = ((performance.now() - t0) / 1000).toFixed(1);
+      const th = wllama.getNumThreads();
+      lastLoadInfo = { model, sec, threads: th, backend, fallback };
+      renderRuntimeStatus(lastLoadInfo);
+      return wllama;
+    } catch (e) {
+      loadedModel = null;
+      setStatus('err', String(e.message || e));
+      throw e;
+    } finally {
+      track.classList.remove('show');
+      loadingPromise = null;
+    }
+  })();
+  return loadingPromise;
+}
+
+const host = {
+  getLang: () => lang,
+  getTheme: () => theme,
+  getRuntimeLabel,
+  ensureModel: () => ensureModel(selectedModel()),
+  async complete(opts) {
+    const engine = await ensureModel(selectedModel());
+    return engine.createCompletion(opts);
+  },
+  setBusy: (b) => { activeBusy = b; },
+};
+
+// ---------- Game Registry (add new games here!) ----------
+const games = [
+  create2048Game(host),
+  createCubeGame(host),
+  createMinesGame(host),
+  createOthelloGame(host),
+];
+const gameById = Object.fromEntries(games.map((g) => [g.id, g]));
+const panes = {};
+let activeGame = null;
+
+function buildTabs() {
+  const bar = $('game-switcher');
+  const btns = games.map((g) => {
+    const btn = document.createElement('button');
+    btn.className = 'game-tab';
+    btn.dataset.game = g.id;
+    btn.innerHTML = `
+      <span class="gt-icon">${g.iconSvg}</span>
+      <span class="gt-info">
+        <div class="gt-title"></div>
+        <div class="gt-sub"></div>
+      </span>`;
+    btn.onclick = () => switchGame(g.id, true);
+    return btn;
+  });
+  bar.replaceChildren(...btns);
+}
+
+function renderTabLabels() {
+  document.querySelectorAll('.game-tab').forEach((btn) => {
+    const g = gameById[btn.dataset.game];
+    const meta = g.meta[lang];
+    btn.querySelector('.gt-title').textContent = meta.title;
+    btn.querySelector('.gt-sub').textContent = meta.sub;
+  });
+}
+
+function mountAllGames() {
+  for (const g of games) {
+    const stagePane = document.createElement('div');
+    stagePane.className = 'slot-pane';
+    const telePane = document.createElement('div');
+    telePane.className = 'slot-pane';
+    const insPane = document.createElement('div');
+    insPane.className = 'slot-pane';
+    $('stage-host').appendChild(stagePane);
+    $('telemetry-host').appendChild(telePane);
+    $('inspector-host').appendChild(insPane);
+    g.mount(stagePane, telePane, insPane);
+    panes[g.id] = { stagePane, telePane, insPane };
+  }
+}
+
+function switchGame(id, updateHash = false) {
+  if (!gameById[id]) id = games[0].id;
+  if (activeGame && activeGame.id === id) return;
+  if (activeGame) {
+    activeGame.onDeactivate?.();
+    const prev = panes[activeGame.id];
+    prev.stagePane.classList.remove('active');
+    prev.telePane.classList.remove('active');
+    prev.insPane.classList.remove('active');
+  }
+  activeGame = gameById[id];
+  const cur = panes[id];
+  cur.stagePane.classList.add('active');
+  cur.telePane.classList.add('active');
+  cur.insPane.classList.add('active');
+  document.querySelectorAll('.game-tab').forEach((b) => b.classList.toggle('active', b.dataset.game === id));
+  localStorage.setItem('pinwheel_game_active', id);
+  if (updateHash && location.hash !== `#${id}`) {
+    history.replaceState(null, '', `#${id}`);
+  }
+  activeGame.onActivate?.();
+}
+
+function applyTheme(t) {
+  theme = t;
+  document.documentElement.dataset.theme = t;
+  localStorage.setItem('pinwheel_game_theme', t);
+  $('theme-light').classList.toggle('active', t === 'light');
+  $('theme-dark').classList.toggle('active', t === 'dark');
+  games.forEach((g) => g.onThemeChange?.(t));
+}
+
+function applyLang(l) {
+  lang = l;
+  document.documentElement.lang = l === 'zh' ? 'zh-CN' : 'en';
+  localStorage.setItem('pinwheel_game_lang', l);
+  $('lang-zh').classList.toggle('active', l === 'zh');
+  $('lang-en').classList.toggle('active', l === 'en');
+  const dict = SHELL_I18N[l];
+  document.querySelectorAll('[data-i18n]').forEach((el) => {
+    const k = el.dataset.i18n;
+    if (typeof dict[k] === 'string') el.innerHTML = dict[k];
+  });
+  renderTabLabels();
+  if (lastLoadInfo && loadedModel === selectedModel()) {
+    renderRuntimeStatus(lastLoadInfo);
+  }
+  games.forEach((g) => g.onLangChange?.(l));
+}
+
+$('lang-zh').onclick = () => applyLang('zh');
+$('lang-en').onclick = () => applyLang('en');
+$('theme-light').onclick = () => applyTheme('light');
+$('theme-dark').onclick = () => applyTheme('dark');
+
+document.querySelectorAll('input[name="model"]').forEach((radio) => {
+  radio.addEventListener('change', () => {
+    const val = radio.value;
+    document.querySelectorAll('.model-opt').forEach((c) => c.classList.toggle('selected', c.dataset.model === val));
+    if (loadedModel && loadedModel !== val && !activeBusy) {
+      setStatus('', SHELL_I18N[lang].status_idle);
+    }
+  });
+});
+
+window.addEventListener('keydown', (e) => {
+  if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA') return;
+  activeGame?.onKeyDown?.(e);
+});
+
+window.addEventListener('hashchange', () => {
+  const h = location.hash.replace(/^#/, '');
+  if (gameById[h]) switchGame(h, false);
+});
+
+// Expose hooks for automated verification
+window.__pinwheelGame = {
+  switchGame,
+  getActive: () => activeGame?.id,
+  getLoadedModel: () => loadedModel,
+  games: Object.fromEntries(games.map((g) => [g.id, g.debug || {}])),
+};
+
+// Boot
+buildTabs();
+mountAllGames();
+applyTheme(theme);
+applyLang(lang);
+const initHash = location.hash.replace(/^#/, '');
+const initId = gameById[initHash] ? initHash : (localStorage.getItem('pinwheel_game_active') || 'cube');
+switchGame(initId, false);
+</script>
+</body>
+</html>
