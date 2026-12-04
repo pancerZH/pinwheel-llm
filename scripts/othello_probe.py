@@ -10,7 +10,13 @@ Othello).
 Intervention (their Sec. 4): at the answer position, add alpha times each layer's legal-move probe direction to the
 residual stream of the layers from --steer_from on, to make the model's top move look illegal, or an illegal empty
 square look legal, and measure the change in the model's log-probability of that square (col then row: 9 forward
-passes give all 64), next to random directions of the same size. alpha is in units of the stream's RMS norm.
+passes give all 64), next to random directions of the same size, and the change at another empty square chosen at
+random (a direction that only shifts probability around would move both alike). alpha is in units of the stream's
+RMS norm.
+
+Unlike Othello-GPT, which sees only moves, our model is given the board as text: a probe can read the board state
+because the input spells it out. The base model that never saw Othello (--controls) tells reading apart from
+learning: it has the same input.
 
     uv run --group interp python scripts/othello_probe.py ckpt/10b-quint-canon.pt --controls ckpt/4b-anneal-m2-10b.pt
 """
@@ -116,8 +122,11 @@ def main():
     train_items = list(itertools.islice(iter_set(args.train_set), args.n_train + args.n_val))
     test_items = list(itertools.islice(iter_set(args.test_set), args.n_test))
     tr_tok, te_tok = prompts(tok, train_items), prompts(tok, test_items)
-    tr_state, tr_legal = labels(boards(train_items))
-    te_state, te_legal = labels(boards(test_items))
+    tr_boards, te_boards = boards(train_items), boards(test_items)
+    tr_state, tr_legal = labels(tr_boards)
+    te_state, te_legal = labels(te_boards)
+    seen = torch.tensor([b in set(tr_boards[: args.n_train]) for b in te_boards])  # position in the probe's training
+    print(f"test boards also in the probe's training set: {int(seen.sum())}/{len(seen)}")
     n = args.n_train
     report = {"majority": {"state": majority(tr_state[:n], te_state).mean().item(),
                            "legal_acc": majority(tr_legal[:n], te_legal).mean().item()}}
@@ -137,13 +146,17 @@ def main():
             dv = lambda t: t.to(args.device)
             fit = lambda y, k: train_probe(dv(xtr[:n, layer]), dv(y[:n]), k, dv(xtr[n:, layer]), dv(y[n:]))
             ps, pl = fit(tr_state, 3), fit(tr_legal, 2)
+            hit = (ps.predict(dv(xte[:, layer])) == dv(te_state)).float().cpu()  # (N, 64)
             row = {"layer": layer, "state": accuracy(ps, dv(xte[:, layer]), dv(te_state)).mean().item(),
+                   "state_unseen": hit[~seen].mean().item() if (~seen).any() else None,
                    "legal_acc": accuracy(pl, dv(xte[:, layer]), dv(te_legal)).mean().item(),
                    "legal_f1": f1(pl, dv(xte[:, layer]), dv(te_legal)).mean().item()}
             rows.append(row)
             if name == "model":
                 probes[layer] = pl
-            print(f"[{name}] resid->L{layer:02d}: state acc {row['state']:.3f} | legal acc {row['legal_acc']:.3f} "
+            print(f"[{name}] resid->L{layer:02d}: state acc {row['state']:.3f} (unseen boards "
+                  f"{row['state_unseen'] if row['state_unseen'] is None else round(row['state_unseen'], 3)}) | "
+                  f"legal acc {row['legal_acc']:.3f} "
                   f"F1 {row['legal_f1']:.3f}", flush=True)
         report[name] = rows
 
@@ -161,13 +174,21 @@ def main():
         options = torch.nonzero(~legal[i] & (state[i] == 0)).flatten()
         illegal.append(options[torch.randint(0, len(options), (1,), generator=g)])
     illegal = torch.cat(illegal)
+    others = {}
+    for name, sq in (("top", top), ("illegal", illegal)):  # another empty square per board, for specificity
+        pick = []
+        for i in range(len(x)):
+            options = torch.nonzero((state[i] == 0) & (torch.arange(64, device=state.device) != sq[i])).flatten()
+            pick.append(options[torch.randint(0, len(options), (1,), generator=g)])
+        others[name] = torch.cat(pick)
     rms = {l: (collect(p, x[:64].cpu(), 64, args.device)[:, l].pow(2).sum(-1).mean().sqrt().item())
            for l in range(cfg.n_layer + 1)}
     rows_i = torch.arange(len(x), device=args.device)
     report["steer"] = []
     for start in map(int, args.steer_from.split(",")):
         for alpha in map(float, args.alphas.split(",")):
-            for target, sq, cls in (("top move -> illegal", top, 0), ("illegal empty -> legal", illegal, 1)):
+            for target, sq, cls, other in (("top move -> illegal", top, 0, others["top"]),
+                                           ("illegal empty -> legal", illegal, 1, others["illegal"])):
                 res = {}
                 for kind in ("probe", "random"):
                     steer = []
@@ -181,11 +202,13 @@ def main():
                                       alpha * rms[l] * d))
                     new = square_logprobs(p, x, col_ids, row_ids, steer)
                     delta = (new[rows_i, sq] - base[rows_i, sq]).mean().item()
+                    delta_other = (new[rows_i, other] - base[rows_i, other]).mean().item()
                     moved = (new.argmax(-1) != base.argmax(-1)).float().mean().item()
-                    res[kind] = {"dlogp": delta, "argmax_changed": moved}
+                    res[kind] = {"dlogp": delta, "dlogp_other": delta_other, "argmax_changed": moved}
                 line = (f"steer L{start}+ alpha {alpha:.2f} {target:24s}: probe dlogP {res['probe']['dlogp']:+7.3f} "
-                        f"(argmax moved {res['probe']['argmax_changed']:.2f}) | random dlogP "
-                        f"{res['random']['dlogp']:+7.3f} ({res['random']['argmax_changed']:.2f})")
+                        f"(other square {res['probe']['dlogp_other']:+7.3f}, argmax moved "
+                        f"{res['probe']['argmax_changed']:.2f}) | random dlogP {res['random']['dlogp']:+7.3f} "
+                        f"(other {res['random']['dlogp_other']:+7.3f}, {res['random']['argmax_changed']:.2f})")
                 print(line, flush=True)
                 report["steer"].append({"from": start, "alpha": alpha, "target": target, **res})
     if args.out:
