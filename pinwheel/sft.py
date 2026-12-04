@@ -74,6 +74,8 @@ class SFTConfig:
     project_apply: bool = True  # false: only measure and log the conflict (cosine), leave the gradients as they are
     bidir_prefix: int = 0  # > 0: the model becomes a prefix LM over the first this many positions, which must be
     # exactly every prompt (pinwheel.model.GPTConfig.bidir_prefix; stage 11c)
+    bidir_prompt: bool = False  # a prefix LM over each example's own prompt, through <|assistant|> (GPTConfig.bidir_until);
+    # replay text stays causal
     move_choice: bool = False  # 2048 moves: the loss is a 4-way softmax over the move tokens' logits (what play compares),
     # with no pull on the rest of the vocabulary and none on <|end|>
 
@@ -305,6 +307,9 @@ def main():
     mcfg = GPTConfig(**base["model_config"])
     if cfg.bidir_prefix:
         mcfg = replace(mcfg, bidir_prefix=cfg.bidir_prefix)
+    if cfg.bidir_prompt:
+        tj = json.loads((Path(base["train_config"]["data_dir"]).parent / "tokenizer.json").read_text())
+        mcfg = replace(mcfg, bidir_until=next(a["id"] for a in tj["added_tokens"] if a["content"] == "<|assistant|>"))
     model = GPT(mcfg).to(device)
     init_weights(model, base["model"], cfg.init, cfg.seed)
     if cfg.adapter:

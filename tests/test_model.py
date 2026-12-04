@@ -226,3 +226,39 @@ def test_bidir_prefix_kv_cache_matches_full_forward():
     steps = [model(x[:, :8], caches=caches)]
     steps += [model(x[:, t : t + 1], caches=caches) for t in range(8, 16)]
     torch.testing.assert_close(torch.cat(steps, dim=1), model(x), atol=1e-5, rtol=1e-4)
+
+
+def test_bidir_until_is_a_prefix_lm_over_each_rows_own_prompt():
+    torch.manual_seed(0)
+    mark = 7
+    model = GPT(GPTConfig(**{**TINY.__dict__, "bidir_until": mark})).eval()
+    x = torch.randint(10, TINY.vocab_size, (3, 16))
+    x[0, 5] = mark  # prefix of 6
+    x[1, 9] = mark  # prefix of 10; row 2 has none: causal
+    torch.testing.assert_close(model.prefix_lengths(x), torch.tensor([6, 10, 0]))
+    ref = {}
+    for r, n in ((0, 6), (1, 10)):
+        fixed = GPT(GPTConfig(**{**TINY.__dict__, "bidir_prefix": n})).eval()
+        fixed.load_state_dict(model.state_dict())
+        ref[r] = fixed(x[r:r + 1])[0]
+    causal = GPT(TINY).eval()
+    causal.load_state_dict(model.state_dict())
+    out = model(x)
+    torch.testing.assert_close(out[0], ref[0], atol=1e-5, rtol=1e-4)
+    torch.testing.assert_close(out[1], ref[1], atol=1e-5, rtol=1e-4)
+    torch.testing.assert_close(out[2], causal(x[2:3])[0], atol=1e-5, rtol=1e-4)
+
+
+def test_bidir_until_generation_matches_full_forward():
+    torch.manual_seed(0)
+    mark = 7
+    model = GPT(GPTConfig(**{**TINY.__dict__, "bidir_until": mark})).eval()
+    prompts = [torch.randint(10, TINY.vocab_size, (n,)).tolist() for n in (6, 9)]
+    for p in prompts:
+        p[-1] = mark
+    tokens, logits = decode_logits(model, model.generate_ragged(prompts, 5, temperature=0, prefill_rows=1))
+    for r, p in enumerate(prompts):
+        seq = torch.tensor([p + tokens[r].tolist()[:-1]])
+        full = model(seq)[0, len(p):]  # the decode steps after the prefill
+        for step, f in zip(logits, full):
+            torch.testing.assert_close(step[r], f, atol=1e-5, rtol=1e-4)

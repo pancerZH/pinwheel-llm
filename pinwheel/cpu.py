@@ -64,6 +64,10 @@ def write_f32(ckpt_path, out, name=None, license=None):
     w.add_rope_freq_base(cfg["rope_base"])
     w.add_layer_norm_rms_eps(1e-6)
     w.add_file_type(gguf.LlamaFileType.ALL_F32)
+    if cfg.get("bidir_prefix") or cfg.get("bidir_until", -1) >= 0:
+        # A prefix LM (stage 11c): llama.cpp then runs a whole batch non-causally, so the prompt must go in as one batch
+        # (n_ubatch >= its length) and every later token one at a time, which sees the whole cache either way.
+        w.add_causal_attention(False)
 
     tj = json.loads((Path(ckpt["train_config"]["data_dir"]).parent / "tokenizer.json").read_text())
     vocab = tj["model"]["vocab"]

@@ -43,6 +43,8 @@ class GPTConfig:
     n_coda: int = 1  # with n_loop > 1: layers after the loop, run once
     mtp: int = 0  # multi-token prediction modules (see the module docstring)
     bidir_prefix: int = 0  # the first this many positions attend to each other both ways (a prefix LM); 0: all causal
+    bidir_until: int = -1  # >= 0: a prefix LM whose prefix is each row's own, through its first token of this id (the
+    # SFT prompt's <|assistant|>); rows without it (pretraining text) stay causal
 
 
 def rope_tables(head_dim, max_len, base):
@@ -94,7 +96,6 @@ class Attention(nn.Module):
         super().__init__()
         self.n_head, self.n_kv_head = cfg.n_head, cfg.n_kv_head
         self.head_dim = cfg.d_model // cfg.n_head
-        self.bidir_prefix = cfg.bidir_prefix
         self.wq = nn.Linear(cfg.d_model, cfg.n_head * self.head_dim, bias=False)
         self.wk = nn.Linear(cfg.d_model, cfg.n_kv_head * self.head_dim, bias=False)
         self.wv = nn.Linear(cfg.d_model, cfg.n_kv_head * self.head_dim, bias=False)
@@ -103,7 +104,8 @@ class Attention(nn.Module):
         self.q_norm = nn.RMSNorm(self.head_dim, eps=1e-6) if cfg.qk_norm else None
         self.k_norm = nn.RMSNorm(self.head_dim, eps=1e-6) if cfg.qk_norm else None
 
-    def forward(self, x, cos, sin, cache=None):
+    def forward(self, x, cos, sin, cache=None, prefix=None):
+        """prefix: (B,) prefix-LM lengths, or None for causal."""
         B, T, _ = x.shape
         q = self.wq(x).view(B, T, self.n_head, self.head_dim).transpose(1, 2)
         k = self.wk(x).view(B, T, self.n_kv_head, self.head_dim).transpose(1, 2)
@@ -121,11 +123,12 @@ class Attention(nn.Module):
             q = q.reshape(B, self.n_kv_head, -1, self.head_dim)
             y = F.scaled_dot_product_attention(q, k, v, attn_mask=cache.mask[..., : k.size(2)])
             y = y.reshape(B, self.n_head, T, self.head_dim)
-        elif self.bidir_prefix and T > 1:
-            # Prefix LM: causal, except that positions inside the prefix also see the later ones there.
+        elif prefix is not None and T > 1:
+            # Prefix LM: causal, except that positions inside a row's prefix also see the later ones there.
             S = k.size(2)
             qp, kp = torch.arange(S - T, S, device=x.device)[:, None], torch.arange(S, device=x.device)
-            mask = (kp <= qp) | ((kp < self.bidir_prefix) & (qp < self.bidir_prefix))
+            inside = prefix[:, None, None, None]
+            mask = (kp <= qp) | ((kp < inside) & (qp < inside))  # (B, 1, T, S)
             rep = self.n_head // self.n_kv_head
             y = F.scaled_dot_product_attention(q, k.repeat_interleave(rep, 1), v.repeat_interleave(rep, 1), attn_mask=mask)
         else:
@@ -169,8 +172,8 @@ class Block(nn.Module):
         self.mlp_norm = make_norm(cfg)
         self.mlp = GeluMLP(cfg) if cfg.arch == "gpt2" else SwiGLU(cfg)
 
-    def forward(self, x, cos, sin, cache=None):
-        x = x + self.attn(self.attn_norm(x), cos, sin, cache)
+    def forward(self, x, cos, sin, cache=None, prefix=None):
+        x = x + self.attn(self.attn_norm(x), cos, sin, cache, prefix)
         return x + self.mlp(self.mlp_norm(x))
 
 
@@ -277,15 +280,26 @@ class GPT(nn.Module):
             cos = sin = None
             x = x + self.pos_emb(torch.arange(pos, pos + T, device=idx.device) if positions is None else positions)
         order = self.order if n_loop is None else self.loop_order(n_loop)
+        prefix = self.prefix_lengths(idx) if T > 1 and pos == 0 else None  # later tokens see the whole cache anyway
         states = []
         for i, (b, loop) in enumerate(order):
             if loop is not None:
                 x = x + self.loop_emb[loop]
-            x = self.blocks[b](x, cos, sin, caches[i] if caches else None)
+            x = self.blocks[b](x, cos, sin, caches[i] if caches else None, prefix)
             states.append(x)
         if self.side is not None:
             x = x + self.side(states)
         return x, cos, sin
+
+    def prefix_lengths(self, idx):
+        """Each row's prefix-LM length (B,), or None for a causal model."""
+        cfg = self.cfg
+        if cfg.bidir_until >= 0:
+            hit = idx == cfg.bidir_until
+            return torch.where(hit.any(1), hit.int().argmax(1) + 1, 0)
+        if cfg.bidir_prefix:
+            return torch.full((idx.size(0),), cfg.bidir_prefix, device=idx.device)
+        return None
 
     def hidden(self, idx):
         """The final normalized hidden states (B, T, d_model); the logits are these times the embedding."""
