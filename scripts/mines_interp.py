@@ -100,3 +100,57 @@ def cell_logp(model, x, row_ids, col_ids, hooks_layer=None):
     if hooks_layer is None:
         return lp
     return lp, hs[0], hs[1].view(B, 9, -1)
+
+
+def ready_times(lab):
+    """For each cell the single-cell rules settle (safe or mine), the earliest text position by which everything its
+    proof reads has been written: a rule at clue u reads u's 3x3 block, plus the cells it relies on being known
+    mines or safe. Minimised over proofs, iterating to a fixed point. A safe cell s with time <= s could be settled
+    on its own token; later than s, only after it (like an Othello line whose later end is its sealing disc)."""
+    vis = lab["vis"]
+    known = {c: "mine" for c in lab["mines"]} | {c: "safe" for c in lab["single"]}
+    T = {}
+    block = {u: max([u, *mines.NEIGHBORS[u]]) for u in range(81) if vis[u] > 0}
+    changed = True
+    while changed:
+        changed = False
+        for u, bu in block.items():
+            hid = [nb for nb in mines.NEIGHBORS[u] if vis[nb] == -1]
+            mines_ = [nb for nb in hid if known.get(nb) == "mine" and nb in T]
+            safes = [nb for nb in hid if known.get(nb) == "safe" and nb in T]
+            rest = [nb for nb in hid if nb not in mines_ and nb not in safes]
+            if not rest:
+                continue
+            if len(mines_) == vis[u]:  # every other hidden neighbour is safe
+                t = max([bu, *(T[m] for m in mines_)])
+                new = [nb for nb in rest if known.get(nb) == "safe"]
+            elif len(mines_) + len(rest) == vis[u]:  # every unsettled hidden neighbour is a mine
+                t = max([bu, *(T[m] for m in mines_), *(T[s] for s in safes)])
+                new = [nb for nb in rest if known.get(nb) == "mine"]
+            else:
+                continue
+            for nb in new:
+                if t < T.get(nb, 10 ** 9):
+                    T[nb] = t
+                    changed = True
+        # cells already timed can also be re-proved earlier: rerun the rules allowing them in `rest`
+        for u, bu in block.items():
+            hid = [nb for nb in mines.NEIGHBORS[u] if vis[nb] == -1]
+            for nb in hid:
+                if nb not in known:
+                    continue
+                others = [o for o in hid if o != nb]
+                om = [o for o in others if known.get(o) == "mine" and o in T]
+                os_ = [o for o in others if known.get(o) == "safe" and o in T]
+                if len(om) + len(os_) < len(others):
+                    continue
+                if known[nb] == "safe" and len(om) == vis[u]:
+                    t = max([bu, *(T[m] for m in om)])
+                elif known[nb] == "mine" and len(om) + 1 == vis[u]:
+                    t = max([bu, *(T[m] for m in om), *(T[s] for s in os_)])
+                else:
+                    continue
+                if t < T.get(nb, 10 ** 9):
+                    T[nb] = t
+                    changed = True
+    return T
