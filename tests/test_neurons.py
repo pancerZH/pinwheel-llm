@@ -3,8 +3,8 @@ import torch
 import torch.nn.functional as F
 
 from pinwheel.model import GPT, GPTConfig
-from pinwheel.neurons import (ablation_delta, attribution, deactivate, jaccard, mean_loss, random_like, scaled,
-                              top_fraction)
+from pinwheel.neurons import (ablation_delta, attribution, deactivate, exact_relevance, jaccard, mean_loss,
+                              random_like, scaled, top_fraction)
 
 V = 40
 
@@ -84,6 +84,15 @@ def test_taylor_estimate_tracks_exact_ablation():
     # Zeroing is a step of -1 in the scale: the first-order change is -attribution.
     r = torch.corrcoef(torch.stack([-attr.flatten(), exact.flatten()]))[0, 1]
     assert r > 0.95
+
+
+def test_exact_relevance_is_single_neuron_ablation():
+    model, batches = model_and_batches()
+    rel = exact_relevance(model, batches, chunk=5)  # chunks that do not divide d_ff
+    for layer, j in ((0, 0), (0, 47), (1, 13), (1, 30)):
+        mask = torch.zeros(2, 48, dtype=torch.bool)
+        mask[layer, j] = True
+        assert rel[layer, j].item() == pytest.approx(ablation_delta(model, batches, mask), abs=1e-6)
 
 
 def test_selection_and_overlap():

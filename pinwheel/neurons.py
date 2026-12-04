@@ -2,16 +2,20 @@
 of LLMs via Detecting and Exploring Task-Specific Neurons".
 
 A neuron is one channel of a layer's SwiGLU intermediate activation (silu(x W_gate) * (x W_up), the input of W_down):
-d_ff per layer. Its attribution to a task is the sum over the task's tokens of dL/dω · ω, with L the mean loss over
-the task's target tokens: the first-order (Taylor) estimate of how much L changes when the neuron is zeroed on that
-data (their Eq. 3; Eq. 2 is the exact change, `ablation_delta`). It is computed as the derivative of L with respect to
-a scale on the neuron's output at 1, which is that sum exactly. Relevance is its absolute value; a task's neurons are
-the top k% by relevance over the whole model (the paper uses k = 10 and does not say whether per layer or global).
+d_ff per layer. The paper's relevance (Eq. 2) is |ΔL|, the change of the task's loss L (here the mean over its target
+tokens) when the neuron is zeroed on the task's data: `exact_relevance` computes it for every neuron. Their Eq. 3
+approximates it to first order (Taylor), ΔL ≈ -dL/dω · ω summed over the tokens, assuming the higher-order terms
+vanish: `attribution` gives dL/dω · ω, the derivative of L with respect to a scale on the neuron's output at 1. That
+assumption fails on a few neurons that matter most: in 10e one layer-2 neuron has attribution -0.0045 (zeroing it
+would help) while zeroing it costs +0.38 nats on language; the loss is flat near scale 1 and steep near 0. A task's
+neurons are the top k% by relevance over the whole model (the paper uses k = 10 and does not say whether per layer or
+global).
 """
 
 from contextlib import contextmanager
 
 import torch
+import torch.nn.functional as F
 
 from pinwheel.sft import answer_nll
 
@@ -64,6 +68,53 @@ def attribution(model, batches, autocast=None):
         for p, r in zip(model.parameters(), needs):
             p.requires_grad_(r)
     return grad / n
+
+
+@torch.no_grad()
+def exact_relevance(model, batches, chunk=32):
+    """ΔL (n_layer, d_ff) of zeroing each neuron alone, in fp32: the mean loss over all target tokens with that neuron
+    zeroed minus without. One forward caches every layer's neurons and output; zeroing neuron j of layer l subtracts
+    ω_j · W_down[:, j] from that output (W_down has no bias), and only the layers after l run again, `chunk` neurons
+    at a time, each in its own copy of the batch."""
+    assert model.side is None and model.pos_emb is None and [b for b, _ in model.order] == list(range(len(model.blocks)))
+    assert all(loop is None for _, loop in model.order)
+    n_layer, d_ff = len(model.blocks), model.blocks[0].mlp.w_down.in_features
+    dev = model.tok_emb.weight.device
+    out = torch.zeros(n_layer, d_ff, dtype=torch.float64)
+    n = 0
+
+    def loss_rows(h, y, R):
+        """Summed target-token loss of each of R copies, from the final residual stream h (R * B, T, D)."""
+        keep = y != -100
+        h = model.norm(h).view(R, *y.shape, -1)
+        return torch.stack([F.cross_entropy(F.linear(h[r][keep], model.tok_emb.weight).float(), y[keep],
+                                            reduction="sum").double() for r in range(R)])
+
+    for x, y in batches:
+        B, T = x.shape
+        cos, sin = model.cos[:T], model.sin[:T]
+        h, acts, outs = model.tok_emb(x), [], []
+        for block in model.blocks:
+            got = {}
+            hook = block.mlp.w_down.register_forward_pre_hook(lambda m, args: got.update(w=args[0]))
+            try:
+                h = block(h, cos, sin)
+            finally:
+                hook.remove()
+            acts.append(got["w"])
+            outs.append(h)
+        base = loss_rows(h, y, 1)[0]
+        for layer in range(n_layer):
+            W = model.blocks[layer].mlp.w_down.weight  # (D, d_ff)
+            for j0 in range(0, d_ff, chunk):
+                js = slice(j0, min(j0 + chunk, d_ff))
+                R = js.stop - js.start
+                h = (outs[layer][None] - torch.einsum("btr,dr->rbtd", acts[layer][..., js], W[:, js])).flatten(0, 1)
+                for block in model.blocks[layer + 1 :]:
+                    h = block(h, cos, sin)
+                out[layer, js] += (loss_rows(h, y, R) - base).cpu()
+        n += int((y != -100).sum())
+    return out / n
 
 
 def ablation_delta(model, batches, mask, autocast=None):
