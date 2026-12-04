@@ -1,0 +1,67 @@
+name: Deploy GitHub Pages
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout model manifest
+        uses: actions/checkout@v7
+        with:
+          sparse-checkout: demo
+
+      - name: Checkout gh-pages static site
+        uses: actions/checkout@v7
+        with:
+          ref: gh-pages
+          path: _site
+
+      - name: Download GGUF models from GitHub Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, subprocess
+          from pathlib import Path
+
+          manifest = json.loads(Path("demo/pages-models.json").read_text())
+          site = Path("_site")
+          for rel_dest, spec in manifest.items():
+              dest = site / rel_dest
+              dest.parent.mkdir(parents=True, exist_ok=True)
+              subprocess.run(
+                  ["gh", "release", "download", spec["tag"], "-p", spec["asset"], "-O", str(dest), "--clobber"],
+                  check=True,
+              )
+              got = hashlib.sha256(dest.read_bytes()).hexdigest()
+              if got != spec["sha256"]:
+                  raise SystemExit(f"SHA-256 mismatch for {rel_dest}: got {got}, expected {spec['sha256']}")
+              print(f"OK {rel_dest} ({dest.stat().st_size / 1e6:.1f} MB) <- {spec['tag']}/{spec['asset']}")
+          PY
+          rm -rf _site/.git
+
+      - name: Configure Pages
+        uses: actions/configure-pages@v6
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: _site
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v5
