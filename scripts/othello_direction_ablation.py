@@ -14,6 +14,10 @@ gate for seals in d, more than for the other directions, and more than layer-mat
 
     uv run python scripts/othello_direction_ablation.py ckpt/10e-quint-canon-120k.pt \
         --neurons runs/interp/cell-legality-10e.pt --out runs/interp/dir-ablation-10e.json
+
+With --side seal, the neurons come from othello_seal_side.py and are ablated at the own discs' tokens instead: a
+disc sealing up-left of itself makes a square legal through its down-right line, so the mass is read for the
+opposite directions, the lines that end on the disc.
 """
 
 import argparse
@@ -33,6 +37,7 @@ from othello_seal_patch import cell_pos, find_pairs, tokens
 from pinwheel.qa import iter_set
 
 VISIBLE = ("up-left", "up", "up-right", "left")
+OPPOSITE = {"up-left": "down-right", "up": "down", "up-right": "down-left", "left": "right"}
 
 
 class Ablate:
@@ -64,11 +69,12 @@ class Ablate:
             h.remove()
 
 
-def empty_mask(bb, T, device):
+def empty_mask(bb, T, device, own=False):
+    """The empty cells' token positions (own: the own discs')."""
     m = torch.zeros(len(bb), T, dtype=torch.bool)
     for i, (me, opp) in enumerate(bb):
         for s in range(64):
-            if not (me | opp) >> s & 1:
+            if (me >> s & 1 if own else not (me | opp) >> s & 1):
                 m[i, cell_pos(s)] = True
     return m.to(device)
 
@@ -89,7 +95,8 @@ def square_lp(model, x, col_ids, row_ids):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("ckpt")
-    ap.add_argument("--neurons", required=True, help="the .pt of othello_cell_legality.py")
+    ap.add_argument("--neurons", required=True, help="the .pt of othello_cell_legality.py (or othello_seal_side.py)")
+    ap.add_argument("--side", default="cell", choices=("cell", "seal"))
     ap.add_argument("--train_set", default="othello-canon-train-60k")
     ap.add_argument("--test_set", default="othello-canon-dev")
     ap.add_argument("--k", default="10,30,100")
@@ -111,7 +118,8 @@ def main():
     # Neuron means over empty cells, from training boards.
     items = rng.sample(list(iter_set(args.train_set)), 500)
     x = prompts(tok, items).to(args.device)
-    em = empty_mask(boards(items), x.size(1), args.device)
+    own = args.side == "seal"
+    em = empty_mask(boards(items), x.size(1), args.device, own)
     sums, hooks = torch.zeros(L, F, device=args.device), []
     for l, b in enumerate(model.blocks):
         hooks.append(b.mlp.w_down.register_forward_pre_hook(
@@ -126,7 +134,7 @@ def main():
     test = rng.sample(list(iter_set(args.test_set)), args.n_boards)
     bb = boards(test)
     xt = prompts(tok, test).to(args.device)
-    emt = empty_mask(bb, xt.size(1), args.device)
+    emt = empty_mask(bb, xt.size(1), args.device, own)
     only = torch.zeros(len(bb), 64, 8, dtype=torch.bool)
     trap = torch.zeros(len(bb), 64, dtype=torch.bool)
     for i, (me, opp) in enumerate(bb):
@@ -139,8 +147,8 @@ def main():
     t = torch.tensor([q["t"] for q in pairs])
     xa = tokens(tok, [q["A"] for q in pairs], col_ids, t)[:, :-1].to(args.device)
     xb = tokens(tok, [q["B"] for q in pairs], col_ids, t)[:, :-1].to(args.device)
-    ema, emb = empty_mask([q["A"] for q in pairs], xa.size(1), args.device), \
-        empty_mask([q["B"] for q in pairs], xb.size(1), args.device)
+    ema, emb = empty_mask([q["A"] for q in pairs], xa.size(1), args.device, own), \
+        empty_mask([q["B"] for q in pairs], xb.size(1), args.device, own)
 
     def measure(ab):
         lp = []
@@ -167,7 +175,8 @@ def main():
     report = {"ckpt": args.ckpt, "runs": {}}
     with Ablate(model, means) as ab:
         base = report["runs"]["none"] = measure(ab)
-        cols = list(VISIBLE) + ["down", "right", "trap"]
+        cols = (list(VISIBLE) + ["down", "right", "trap"] if not own
+                else list(OPPOSITE.values()) + ["up-left", "left", "trap"])
         print("--- Probability mass on squares legal only through each direction, and on traps (per board) |"
               " seal gate dlogP(T) A->B by seal direction ---")
         print(f"  {'ablation':22s}" + "".join(f"{c:>9s}" for c in cols) + " |"
