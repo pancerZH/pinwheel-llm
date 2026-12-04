@@ -48,6 +48,8 @@ def test_pairs_isolate_the_sealing_disc(n_opp):
         assert max(abs(dr), abs(dc)) == 1
         assert [*line, seal] == [(r + k * dr) * 8 + c + k * dc for k in range(1, n_opp + 2)]
         assert q["dir"] == ("vertical" if dc == 0 else "horizontal" if dr == 0 else "diagonal")
+        assert q["step"] == {(-1, 0): "up", (1, 0): "down", (0, -1): "left", (0, 1): "right", (-1, -1): "up-left",
+                             (-1, 1): "up-right", (1, -1): "down-left", (1, 1): "down-right"}[(dr, dc)]
         assert me ^ me_c == 1 << q["null"] and not on_a_line(q["null"], t)
         assert all(is_canonical(*b) for b in (q["A"], q["B"], q["C"]))
 

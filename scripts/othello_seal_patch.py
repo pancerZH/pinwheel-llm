@@ -59,6 +59,11 @@ def direction(dr, dc):
     return "vertical" if dc == 0 else "horizontal" if dr == 0 else "diagonal"
 
 
+def step_name(dr, dc):
+    """Where the seal lies from T: up = towards row 1, left = towards column a."""
+    return ({-1: "up", 1: "down"}.get(dr, "") + "-" * (dr != 0 and dc != 0) + {-1: "left", 1: "right"}.get(dc, ""))
+
+
 def find_pair(me, opp, rng, n_opp=2):
     """One (T, seal, line, null) on this board, or None; see the module docstring. The line has n_opp opponent
     discs between T and the seal."""
@@ -82,7 +87,7 @@ def find_pair(me, opp, rng, n_opp=2):
             for s in nulls:
                 me_c = me & ~(1 << s)
                 if legal_moves(me_c, opp) >> t & 1 and is_canonical(me_c, opp):
-                    return {"t": t, "seal": seal, "line": line, "null": s, "dir": direction(dr, dc),
+                    return {"t": t, "seal": seal, "line": line, "null": s, "dir": direction(dr, dc), "step": step_name(dr, dc),
                             "A": (me, opp), "B": (me_b, opp), "C": (me_c, opp)}
     return None
 
@@ -131,6 +136,7 @@ def main():
     ap.add_argument("--batch_size", type=int, default=100)
     ap.add_argument("--n_opp", type=int, default=2, help="opponent discs between T and the seal")
     ap.add_argument("--components", default="", help="only the components whose name matches this regex")
+    ap.add_argument("--gate_only", action="store_true", help="only the behaviour gate, no patching")
     ap.add_argument("--device", default="cpu")
     ap.add_argument("--out", default="")
     args = ap.parse_args()
@@ -164,6 +170,26 @@ def main():
         print(f"gate A->{k}: dlogP(T) {d.mean():+.2f} {[round(v, 2) for v in gate[k]['ci95']]}, "
               f"falls in {gate[k]['share_below']:.2f} of pairs; by direction "
               + ", ".join(f"{dd} {g['mean']:+.2f}" for dd, g in gate[k]["by_dir"].items()), flush=True)
+    # By where the seal lies from T, with T's log-probability on A: a square the model already rates very low
+    # has less room to fall.
+    steps = sorted({q["step"] for q in pairs})
+    print("  by seal direction: n, log P(T) on A (median), dlogP(T) A->B [95% CI], A->C")
+    gate["by_step"] = {}
+    for st in steps:
+        sel = torch.tensor([q["step"] == st for q in pairs])
+        a_lp = lp["A"][rows, t][sel]
+        dB, dC = ((lp[k][rows, t] - lp["A"][rows, t])[sel] for k in "BC")
+        gate["by_step"][st] = {"n": int(sel.sum()), "logp_A_median": a_lp.median().item(), "dB": dB.mean().item(),
+                               "dB_ci95": boot_ci(dB), "dC": dC.mean().item()}
+        g = gate["by_step"][st]
+        print(f"    {st:10s} {g['n']:4d}  {g['logp_A_median']:+6.2f}  {g['dB']:+6.2f} "
+              f"[{g['dB_ci95'][0]:+.2f}, {g['dB_ci95'][1]:+.2f}]  {g['dC']:+6.2f}", flush=True)
+    if args.gate_only:
+        if args.out:
+            Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+            Path(args.out).write_text(json.dumps({"ckpt": args.ckpt, "pairs": N, "n_opp": args.n_opp,
+                                                  "gate": gate}, indent=1))
+        return
 
     # Components, as (name, [(site, layer, head, role)]) with per-row positions filled in per batch.
     roles = ["seal", "line", "target", "answer", "column"]
