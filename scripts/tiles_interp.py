@@ -21,6 +21,7 @@ On held-out positions where all four moves are legal (one fixed token layout):
 """
 
 import argparse
+import itertools
 import json
 import random
 import sys
@@ -92,10 +93,11 @@ def layout(tok, items):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("ckpt")
+    ap.add_argument("--train_set", default="tiles-train-fresh-after")
     ap.add_argument("--set", default="tiles-dev-after")
     ap.add_argument("--n_train", type=int, default=3000)
-    ap.add_argument("--n_test", type=int, default=1500)
-    ap.add_argument("--n_sym", type=int, default=1500)
+    ap.add_argument("--n_test", type=int, default=1200)
+    ap.add_argument("--n_sym", type=int, default=1400)
     ap.add_argument("--batch_size", type=int, default=100)
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     ap.add_argument("--out", default="")
@@ -104,10 +106,12 @@ def main():
     model, cfg, tok = load_ckpt(args.ckpt, args.device)
     L = len(model.blocks)
     move_ids = [tok.token_to_id("Ġ" + m) for m in tiles.MOVES]
-    pool = [it for it in iter_set(args.set) if all(v is not None for v in it["values"])]
+    legal4 = lambda it: all(v is not None for v in it["values"])
     rng = random.Random(16)
+    train = rng.sample([it for it in itertools.islice(iter_set(args.train_set), 200_000) if legal4(it)], args.n_train)
+    pool = [it for it in iter_set(args.set) if legal4(it)]  # about 2700 held-out positions
     rng.shuffle(pool)
-    train, test = pool[:args.n_train], pool[args.n_train:args.n_train + args.n_test]
+    test, sym_pool = pool[:args.n_test], pool[args.n_test:args.n_test + args.n_sym]
     x_tr, blocks = layout(tok, train)
     x_te, _ = layout(tok, test)
     y_tr = torch.tensor([tiles.MOVES.index(it["answers"][0]) for it in train])
@@ -190,7 +194,7 @@ def main():
 
     # orientation: each position in 8 orientations, values permuted with the moves
     sym_items, meta = [], []
-    for j, it in enumerate(pool[args.n_train + args.n_test:args.n_train + args.n_test + args.n_sym]):
+    for j, it in enumerate(sym_pool):
         b = int(it["board"])
         vals = dict(zip(tiles.MOVES, it["values"]))
         for s in SYMS:
