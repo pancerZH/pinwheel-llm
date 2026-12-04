@@ -218,6 +218,23 @@ def bootstrap(res, draws=1000, k=2.0, seed=0):
     return out
 
 
+def significance(res, alpha=0.05, draws=10_000, seed=0):
+    """Per metric, whether each component's effect differs from zero: a paired sign-flip permutation test over the
+    prompts (patched minus corrupted per row; under "patching does nothing" each row's difference is as likely
+    negated), Bonferroni over components. The k-SD rule flags outliers among components even when no component
+    does anything (about 5% of them for k = 2), so a detection should also pass this."""
+    out = {}
+    g = torch.Generator().manual_seed(seed)
+    for m, pt in res["patched"].items():
+        d = pt.double() - res["corrupt"][m].double()  # (components, rows)
+        signs = torch.randint(0, 2, (d.size(1), draws), generator=g).double() * 2 - 1
+        null = (d @ signs).abs() / d.size(1)  # (components, draws)
+        obs = d.mean(1).abs()
+        p = ((null >= obs[:, None] - 1e-12).sum(1) + 1).double() / (draws + 1)
+        out[m] = {"p": p.tolist(), "significant": (p * len(p) < alpha).tolist()}
+    return out
+
+
 def detect(values, k=2.0):
     """Indices of components whose effect is more than k SD above / below the mean effect."""
     v = torch.tensor(values, dtype=torch.float64)

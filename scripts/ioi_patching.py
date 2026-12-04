@@ -3,7 +3,9 @@
 Head patching (each head's output at all positions, clean into corrupted, 500 prompts from the IOI templates of
 Wang et al. 2023, mixed ABBA/BABA), with STR and GN corruption of S2 (their Table 5) and of S1 + IO (their
 Table 4), scored by logit difference, probability and KL; a head is detected at 2 SD from the mean effect.
-Prints our detections next to the paper's and the run baselines next to their Appendix B numbers.
+Prints our detections next to the paper's and the run baselines next to their Appendix B numbers, how often each
+detection holds over resampled prompts, and whether its effect differs from zero at all (the 2-SD rule picks
+outliers among the heads even when none matters).
 
     uv run --group interp python scripts/ioi_patching.py [--n 500] [--device cpu]
 """
@@ -18,7 +20,7 @@ import torch
 from tokenizers import Tokenizer
 from transformers import GPT2LMHeadModel
 
-from pinwheel.patching import Patcher, Run, bootstrap, detect, gaussian_noise, heads, sweep
+from pinwheel.patching import Patcher, Run, bootstrap, detect, gaussian_noise, heads, significance, sweep
 
 # Wang et al. (2023), Appendix A: the BABA templates; ABBA swaps the first two names.
 TEMPLATES = [
@@ -171,8 +173,8 @@ def main():
             cell = {"clean": {k: v.mean().item() for k, v in cl.items()},
                     "corrupt": {k: v.mean().item() for k, v in co.items()},
                     "effects": res["effects"], "detected": {}}
-            boot = bootstrap(res)
-            cell["bootstrap"] = boot
+            boot, sig = bootstrap(res), significance(res)
+            cell["bootstrap"], cell["significance"] = boot, sig
             index = {label(i, p.n_head): i for i in range(len(comps))}
             for metric in ("ld", "prob", "kl"):
                 pos_i, neg_i = detect(res["effects"][metric])
@@ -188,6 +190,9 @@ def main():
                         + ("" if agree == "same" else f"   paper +{sorted(paper[0], key=index.get)} "
                                                       f"-{sorted(paper[1], key=index.get)}")
                         + f"\n         detected in resamples: + {rate(0, 'above')} | - {rate(1, 'below')}")
+                weak = sorted((h for h in ours[0] | ours[1] if not sig[metric]["significant"][index[h]]), key=index.get)
+                line += ("\n         every detection differs from 0 (sign-flip test, Bonferroni)" if not weak else
+                         f"\n         NOT different from 0 (sign-flip test, Bonferroni): {weak}")
                 print(line, flush=True)
                 report.append(line)
             results[f"{target} {method}"] = cell

@@ -10,7 +10,7 @@ transformers = pytest.importorskip("transformers")
 
 from pinwheel.model import GPT, GPTConfig  # noqa: E402
 from pinwheel.patching import (GPT2, PINWHEEL, Patcher, Run, bootstrap, detect, effects, gaussian_noise,  # noqa: E402
-                               heads, measure, sweep, window)
+                               heads, measure, significance, sweep, window)
 
 V, T, B = 48, 9, 5
 
@@ -234,6 +234,29 @@ def test_bootstrap():
     for i in range(len(res["effects"]["ld"])):
         e = effects({k: v[i] for k, v in res["patched"].items()}, res["clean"], res["corrupt"])
         assert e == pytest.approx({k: v[i] for k, v in res["effects"].items()})
+
+
+def test_two_sd_rule_flags_noise_and_significance_does_not():
+    """100 components that do nothing (per-row effects are pure noise around 0) and one that does: the 2-SD rule
+    still flags some of the null ones, the paired significance test keeps only the real one."""
+    g = torch.Generator().manual_seed(0)
+    n, c = 400, 100
+    corrupt = {"prob": torch.rand(n, generator=g)}
+    patched = corrupt["prob"] + 0.05 * torch.randn(c, n, generator=g)
+    patched[7] += 0.2
+    res = {"patched": {"prob": patched}, "corrupt": corrupt, "clean": {"prob": corrupt["prob"] + 1}}
+    eff = (patched - corrupt["prob"]).mean(1).tolist()
+    above, below = detect(eff)
+    assert 7 in above
+    sig = significance(res)["prob"]["significant"]
+    assert [i for i, s in enumerate(sig) if s] == [7]
+    # with less data a null component's noise mean reaches 2 SD among the others
+    small = {"patched": {"prob": patched[:, :8]}, "corrupt": {"prob": corrupt["prob"][:8]}}
+    small_eff = (patched[:, :8] - corrupt["prob"][:8]).mean(1)
+    small_eff[7] = 0  # leave only the null ones
+    flagged = sum(map(len, detect(small_eff.tolist())))
+    assert flagged >= 1
+    assert not any(s for i, s in enumerate(significance(small)["prob"]["significant"]) if i != 7)
 
 
 @pytest.mark.parametrize("make", MODELS)
