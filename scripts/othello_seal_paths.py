@@ -109,6 +109,7 @@ def main():
     ap.add_argument("--n", type=int, default=400)
     ap.add_argument("--heads", default=DEFAULT_HEADS, help="heads to path-patch, as L<layer>.<head>")
     ap.add_argument("--attn_layers", default="7,8,9", help="layers whose attention patterns are reported")
+    ap.add_argument("--dir", default="", help="only pairs whose line runs this way: vertical, horizontal or diagonal")
     ap.add_argument("--batch_size", type=int, default=100)
     ap.add_argument("--device", default="cpu")
     ap.add_argument("--out", default="")
@@ -119,10 +120,12 @@ def main():
     col_ids = [tok.token_to_id("Ġ" + c) for c in COLS]
     row_ids = torch.tensor([tok.token_to_id(r) for r in ROWS])
     pairs = find_pairs(iter_set(args.set), args.n)
+    if args.dir:
+        pairs = [q for q in pairs if q["dir"] == args.dir]
     N = len(pairs)
     t = torch.tensor([q["t"] for q in pairs])
     heads = [tuple(map(int, s[1:].split("."))) for s in args.heads.split(",")]
-    print(f"{N} pairs, one per unseen game; heads {args.heads}", flush=True)
+    print(f"{N} {args.dir} pairs, one per unseen game; heads {args.heads}".replace("  ", " "), flush=True)
 
     def row_logp(logits, tt):
         return torch.log_softmax(logits.float(), -1).cpu()[torch.arange(len(tt)), row_ids[tt // 8]]
@@ -206,7 +209,7 @@ def main():
                                          for c in cells))
     if args.out:
         Path(args.out).parent.mkdir(parents=True, exist_ok=True)
-        Path(args.out).write_text(json.dumps({"ckpt": args.ckpt, "pairs": N, "heads": args.heads,
+        Path(args.out).write_text(json.dumps({"ckpt": args.ckpt, "pairs": N, "dir": args.dir, "heads": args.heads,
                                               "attention": attn, **res}, indent=1))
 
 
