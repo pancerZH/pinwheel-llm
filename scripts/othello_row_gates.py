@@ -35,6 +35,8 @@ def main():
     ap.add_argument("--n_boards", type=int, default=1000)
     ap.add_argument("--layer", type=int, default=9)
     ap.add_argument("--min_dla", type=float, default=1.0, help="main-row direct effect that makes a neuron a row writer")
+    ap.add_argument("--step", default="row", choices=("row", "column"),
+                    help="column: the answer position, the 8 column tokens, a column holding any legal cell")
     ap.add_argument("--batch_size", type=int, default=50)
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     ap.add_argument("--out", default="")
@@ -43,6 +45,14 @@ def main():
     model, cfg, tok = load_ckpt(args.ckpt, args.device)
     col_ids = [tok.token_to_id("Ġ" + c) for c in COLS]
     row_ids = torch.tensor([tok.token_to_id(r) for r in ROWS], device=args.device)
+    if args.step == "column":  # the same analysis one step earlier: "rows" are now the 8 columns
+        row_ids = torch.tensor(col_ids, device=args.device)
+
+    def inputs(x):
+        if args.step == "column":
+            return x
+        B = len(x)
+        return torch.cat([x.repeat_interleave(8, 0), torch.tensor(col_ids, device=args.device).repeat(B)[:, None]], 1)
     items = random.Random(4).sample(list(iter_set(args.set)), args.n_boards)
     bb = boards(items)
     x_all = prompts(tok, items)
@@ -53,12 +63,15 @@ def main():
         for i in range(0, len(items), args.batch_size):
             x = x_all[i:i + args.batch_size].to(args.device)
             B = len(x)
-            xc = torch.cat([x.repeat_interleave(8, 0), torch.tensor(col_ids, device=args.device).repeat(B)[:, None]], 1)
+            xc = inputs(x)
             lps.append(torch.log_softmax(model(xc)[:, -1].float(), -1)[:, row_ids].cpu())
             for me, opp in bb[i:i + args.batch_size]:
                 lm = legal_moves(me, opp)
-                for c in range(8):
-                    legal.append([bool(lm >> (r * 8 + c) & 1) for r in range(8)])
+                if args.step == "column":
+                    legal.append([any(lm >> (r * 8 + c) & 1 for r in range(8)) for c in range(8)])
+                else:
+                    for c in range(8):
+                        legal.append([bool(lm >> (r * 8 + c) & 1) for r in range(8)])
     hook.remove()
     h, lp, legal = torch.cat(hs), torch.cat(lps), torch.tensor(legal)  # (N, F), (N, 8), (N, 8)
     g = model.norm.weight.detach().float()
@@ -90,7 +103,7 @@ def main():
         corr = torch.corrcoef(torch.stack([tot, lp[:, r]]))[0, 1].item() if v else float("nan")
         report[f"row{r + 1}"] = {"writers": len(v), "gates_auroc_ge_0.8": len(gates), "summed_auroc": au_tot,
                                  "corr_with_row_logp": corr}
-        print(f"  row {r + 1}: {len(v):3d} writers, {len(gates):3d} with AUROC >= 0.8; summed contribution AUROC "
+        print(f"  {args.step} {r + 1}: {len(v):3d} writers, {len(gates):3d} with AUROC >= 0.8; summed contribution AUROC "
               f"{au_tot:.3f}, correlation with log P(row) {corr:.2f}; largest: "
               + ", ".join(f"L{args.layer}.{n} {au:.2f} ({m:.1f})" for n, au, m in v[:6]), flush=True)
     # Causal: per row, the gates (writers with AUROC >= 0.9) set at the column token to their mean over prompts where
@@ -106,8 +119,7 @@ def main():
                 for i in range(0, len(items), args.batch_size):
                     x = x_all[i:i + args.batch_size].to(args.device)
                     B = len(x)
-                    xc = torch.cat([x.repeat_interleave(8, 0),
-                                    torch.tensor(col_ids, device=args.device).repeat(B)[:, None]], 1)
+                    xc = inputs(x)
                     out.append(torch.softmax(model(xc)[:, -1].float(), -1)[:, row_ids].cpu())
         finally:
             if hk:
@@ -133,7 +145,7 @@ def main():
             res[mode] = {"illegal": p[~legal[:, r], r].mean().item(), "legal": p[legal[:, r], r].mean().item()}
         res["base"] = {"illegal": base_p[~legal[:, r], r].mean().item(), "legal": base_p[legal[:, r], r].mean().item()}
         report["causal"][f"row{r + 1}"] = res
-        print(f"  row {r + 1} ({', '.join(f'L{args.layer}.{n}' for n in gates)}): base {res['base']['illegal']:.3f} |"
+        print(f"  {args.step} {r + 1} ({', '.join(f'L{args.layer}.{n}' for n in gates)}): base {res['base']['illegal']:.3f} |"
               f" {res['base']['legal']:.3f}   open {res['open']['illegal']:.3f} | {res['open']['legal']:.3f}"
               f"   closed {res['closed']['illegal']:.3f} | {res['closed']['legal']:.3f}", flush=True)
     if args.out:
