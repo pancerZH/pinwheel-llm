@@ -137,6 +137,7 @@ def main():
     ap.add_argument("--n_opp", type=int, default=2, help="opponent discs between T and the seal")
     ap.add_argument("--components", default="", help="only the components whose name matches this regex")
     ap.add_argument("--gate_only", action="store_true", help="only the behaviour gate, no patching")
+    ap.add_argument("--dir", default="", help="only pairs whose line runs this way: vertical, horizontal or diagonal")
     ap.add_argument("--device", default="cpu")
     ap.add_argument("--out", default="")
     args = ap.parse_args()
@@ -147,6 +148,8 @@ def main():
     col_ids = [tok.token_to_id("Ġ" + c) for c in COLS]
     row_ids = torch.tensor([tok.token_to_id(r) for r in ROWS])
     pairs = find_pairs(iter_set(args.set), args.n, n_opp=args.n_opp)
+    if args.dir:
+        pairs = [q for q in pairs if q["dir"] == args.dir]
     N = len(pairs)
     dirs = sorted({q["dir"] for q in pairs})
     print(f"{N} pairs with {args.n_opp} opponent discs, one per unseen game ("
