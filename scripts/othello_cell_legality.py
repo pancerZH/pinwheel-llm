@@ -113,11 +113,16 @@ def collect(model, tok, items, device, batch_size=128):
     return torch.cat(res), torch.cat(hid), sq, adj, leg, legal
 
 
-def cohen(h, y):
-    """Standardized mean difference per column of h (N, ...) between y and not y."""
-    a, b = h[y].float(), h[~y].float()
-    sd = ((a.var(0) * (len(a) - 1) + b.var(0) * (len(b) - 1)) / (len(a) + len(b) - 2)).sqrt()
-    return (a.mean(0) - b.mean(0)) / sd.clamp(min=1e-6)
+def cohen(h, m, y):
+    """Standardized mean difference per neuron of h (N, L, F) between y and not y among the rows m, a layer at a
+    time to keep memory down."""
+    out = []
+    for l in range(h.size(1)):
+        x = h[m, l].float()
+        a, b = x[y[m]], x[~y[m]]
+        sd = ((a.var(0) * (len(a) - 1) + b.var(0) * (len(b) - 1)) / (len(a) + len(b) - 2)).sqrt()
+        out.append((a.mean(0) - b.mean(0)) / sd.clamp(min=1e-6))
+    return torch.stack(out)
 
 
 def main():
@@ -184,8 +189,8 @@ def main():
     for name in ctr:
         m_tr, y_tr = ctr[name]
         m_te, y_te = cte[name]
-        d_tr = cohen(tr[1][m_tr], y_tr[m_tr])  # (L, F)
-        d_te = cohen(te[1][m_te], y_te[m_te])
+        d_tr = cohen(tr[1], m_tr, y_tr)  # (L, F)
+        d_te = cohen(te[1], m_te, y_te)
         dmat[name] = (d_tr, d_te)
         flat = d_tr.abs().flatten()
         top = flat.topk(args.top).indices
