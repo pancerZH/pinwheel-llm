@@ -5,8 +5,11 @@
    overlap (Jaccard) of the two halves' 90%-energy masks, next to the overlap two random masks of those sizes have by
    chance. Also the overlap of the halves' exclusive masks (against the other tasks' whole-sample masks). A task whose
    halves disagree has a footprint made mostly of noise, whatever its size.
-2. Pruning curve: zero the top x% of block parameters ranked by each task's Fisher and measure every task's dev loss
-   and teacher-forced exact match, next to random masks of the same size (one set per x, shared by all tasks). A
+   Reported over all block parameters (as capacity_map4 counts them) and over the weight matrices alone: the
+   RMSNorm gains are a tiny share of the parameters but hold most of the Fisher energy.
+2. Pruning curve: zero the top x% of the weight matrices ranked by each task's Fisher (norm gains are never zeroed:
+   one zeroed gain silences a channel and breaks every task, which says nothing about capacity) and measure every
+   task's dev loss and teacher-forced exact match, next to random masks of the same size drawn from the matrices. A
    single 90%-energy mask is one point; the curve shows how fast each task's capability falls with what its own
    Fisher calls important, which can be compared between checkpoints.
 
@@ -20,8 +23,8 @@ from pathlib import Path
 
 import torch
 
-from capacity_map import (_lang_sensitivity, _sft_sensitivity, evaluate_random_controls, load_ckpt,
-                          pruning_language_batches, split_game_examples, top_energy_mask)
+from capacity_map import (_lang_sensitivity, _sft_sensitivity, load_ckpt, pruning_language_batches,
+                          split_game_examples, top_energy_mask)
 from capacity_map4 import DEV_SETS, LABELS, eval_losses
 from pinwheel.qa import load_set
 from pinwheel.sft import encode
@@ -36,6 +39,36 @@ def jaccard(a, b):
 def chance_jaccard(p, q):
     """Expected Jaccard of independent random masks covering fractions p and q."""
     return p * q / (p + q - p * q)
+
+
+def reliability(whole, half, sel, energy, what):
+    """Split-half reliability of each task's energy mask over the parameters `sel` selects; prints a table."""
+    w = {t: v[sel] for t, v in whole.items()}
+    masks = {t: top_energy_mask(v, energy) for t, v in w.items()}
+    n = sel.sum().item()
+    pct = lambda m: 100 * m.sum().item() / n
+    print(f"--- Split-half reliability of the {int(100 * energy)}%-energy masks ({n:,} {what}) ---")
+    rel = {}
+    for t in TASKS:
+        h = [v[sel] for v in half[t]]
+        h0, h1 = (top_energy_mask(v, energy) for v in h)
+        others = torch.zeros_like(masks[t])
+        for o in TASKS:
+            if o != t:
+                others |= masks[o]
+        e0, e1 = h0 & ~others, h1 & ~others
+        p0, p1 = h0.float().mean().item(), h1.float().mean().item()
+        q0, q1 = e0.float().mean().item(), e1.float().mean().item()
+        rel[t] = r = {"whole_pct": pct(masks[t]), "half_pct": [pct(h0), pct(h1)], "jaccard": jaccard(h0, h1),
+                      "chance": chance_jaccard(p0, p1), "exclusive_pct": [pct(e0), pct(e1)],
+                      "exclusive_jaccard": jaccard(e0, e1),
+                      "exclusive_chance": chance_jaccard(q0, q1) if q0 and q1 else 0,
+                      "fisher_cos": torch.nn.functional.cosine_similarity(h[0], h[1], dim=0).item()}
+        print(f"  {LABELS[t]:8s} whole {r['whole_pct']:5.1f}% | halves {r['half_pct'][0]:5.1f}% {r['half_pct'][1]:5.1f}%"
+              f" Jaccard {r['jaccard']:.3f} (chance {r['chance']:.3f}) | exclusive halves "
+              f"{r['exclusive_pct'][0]:4.2f}% {r['exclusive_pct'][1]:4.2f}% Jaccard {r['exclusive_jaccard']:.3f} "
+              f"(chance {r['exclusive_chance']:.3f}) | cosine of the halves' Fisher {r['fisher_cos']:.3f}", flush=True)
+    return rel
 
 
 def main():
@@ -69,31 +102,13 @@ def main():
         half[g] = [flat(_sft_sensitivity(model, ex, len(ex), 1, pad, args.device)[0]) for ex in fit[g]]
     whole = {t: (half[t][0] + half[t][1]) / 2 for t in TASKS}
     n = whole["lang"].numel()
-
-    masks = {t: top_energy_mask(whole[t], args.energy) for t in TASKS}
-    hmasks = {t: [top_energy_mask(v, args.energy) for v in half[t]] for t in TASKS}
-    pct = lambda m: 100 * m.sum().item() / n
-    print(f"--- Split-half reliability of the {int(100 * args.energy)}%-energy masks ({n:,} block parameters) ---")
-    rel = {}
-    for t in TASKS:
-        others = torch.zeros_like(masks[t])
-        for o in TASKS:
-            if o != t:
-                others |= masks[o]
-        h0, h1 = hmasks[t]
-        e0, e1 = h0 & ~others, h1 & ~others
-        p0, p1 = h0.float().mean().item(), h1.float().mean().item()
-        q0, q1 = e0.float().mean().item(), e1.float().mean().item()
-        rel[t] = {"whole_pct": pct(masks[t]), "half_pct": [pct(h0), pct(h1)], "jaccard": jaccard(h0, h1),
-                  "chance": chance_jaccard(p0, p1), "exclusive_pct": [pct(e0), pct(e1)],
-                  "exclusive_jaccard": jaccard(e0, e1), "exclusive_chance": chance_jaccard(q0, q1) if q0 and q1 else 0,
-                  "fisher_cos": torch.nn.functional.cosine_similarity(half[t][0], half[t][1], dim=0).item()}
-        r = rel[t]
-        print(f"  {LABELS[t]:8s} whole {r['whole_pct']:5.1f}% | halves {r['half_pct'][0]:5.1f}% {r['half_pct'][1]:5.1f}%"
-              f" Jaccard {r['jaccard']:.3f} (chance {r['chance']:.3f}) | exclusive halves "
-              f"{r['exclusive_pct'][0]:4.2f}% {r['exclusive_pct'][1]:4.2f}% Jaccard {r['exclusive_jaccard']:.3f} "
-              f"(chance {r['exclusive_chance']:.3f}) | cosine of the halves' Fisher {r['fisher_cos']:.3f}", flush=True)
-    del half, hmasks
+    # Weight matrices; the rest are the RMSNorm gains (about 0.03% of the parameters), which hold half or more of
+    # each task's Fisher energy: zeroing one silences a whole channel, whatever the task.
+    matrix = torch.cat([torch.full((model.get_parameter(k).numel(),), model.get_parameter(k).ndim >= 2)
+                        for k in names]).to(args.device)
+    rel = {"all": reliability(whole, half, torch.ones_like(matrix), args.energy, "block parameters"),
+           "matrices": reliability(whole, half, matrix, args.energy, "weight matrices, norm gains left out")}
+    del half
 
     lang_batches = pruning_language_batches(args.lang_dir, args.n_lang_seqs, args.seq_len, args.device)
     orig = copy.deepcopy({k: model.state_dict()[k] for k in names})
@@ -112,19 +127,27 @@ def main():
     games = TASKS[1:]
     fmt = lambda r: (" | ".join(f"{LABELS[t]} {r[t] - base[t]:+7.3f}" for t in TASKS) + " || EM "
                      + " ".join(f"{LABELS[g]} {100 * r[g + '_em']:5.1f}%" for g in games))
-    print("\n--- Pruning curve: zero the top x% of block parameters by one task's Fisher (dloss || teacher-forced EM;"
+    print("\n--- Pruning curve: zero the top x% of the weight matrices by one task's Fisher, norm gains kept (dloss ||"
+          " teacher-forced EM;"
           " base EM " + " ".join(f"{LABELS[g]} {100 * base[g + '_em']:.1f}%" for g in games) + ") ---")
     curve = {"base": base}
+    cand = matrix.nonzero().squeeze(1)
     for x in map(float, args.fractions.split(",")):
-        k = int(n * x / 100)
+        k = int(len(cand) * x / 100)
         curve[x] = {}
         for t in TASKS:
             mask = torch.zeros(n, dtype=torch.bool, device=args.device)
-            mask[whole[t].topk(k).indices] = True
+            mask[cand[whole[t][cand].topk(k).indices]] = True
             curve[x][t] = zero_and_eval(mask)
-            print(f"  {x:4.1f}% by {LABELS[t]:8s}: {fmt(curve[x][t])}", flush=True)
-        _, curve[x]["random"] = evaluate_random_controls(mask, zero_and_eval)
-        print(f"  {x:4.1f}% random     : {fmt(curve[x]['random'])}", flush=True)
+            print(f"  {x:5g}% by {LABELS[t]:8s}: {fmt(curve[x][t])}", flush=True)
+        controls = []
+        for seed in range(3):
+            g = torch.Generator().manual_seed(seed)
+            mask = torch.zeros(n, dtype=torch.bool, device=args.device)
+            mask[cand[torch.randperm(len(cand), generator=g)[:k].to(cand.device)]] = True
+            controls.append(zero_and_eval(mask))
+        curve[x]["random"] = {key: sum(c[key] for c in controls) / 3 for key in controls[0]}
+        print(f"  {x:5g}% random     : {fmt(curve[x]['random'])}", flush=True)
 
     if args.out:
         Path(args.out).parent.mkdir(parents=True, exist_ok=True)
