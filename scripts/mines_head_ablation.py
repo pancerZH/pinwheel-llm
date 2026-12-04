@@ -58,7 +58,7 @@ def main():
     rng = random.Random(0)
     for r in range(args.n_random):
         size = len(next(iter(groups.values())))
-        named = {h for hs in groups.values() for h in hs}
+        named = {h for hs in groups.values() if len(hs) == size for h in hs}  # not a larger whole-layer group
         choice = rng.sample([(l, h) for l in layers for h in range(cfg.n_head) if (l, h) not in named], size)
         groups[f"random {r}"] = choice
 
