@@ -1,0 +1,302 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>黑白棋合法步电路</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter+Tight:wght@500;700&family=Noto+Sans+SC:wght@400;500;700&display=swap" rel="stylesheet">
+<style>
+/* VOICE work: a research write-up for a colleague, finding first, every number causal and checked against a null
+   IDEA the Othello board itself: felt-green field, black and white discs, the move under study ringed
+   PICTURE a board with one near move and one far move, beside the four-station route from token to gate
+   COLOUR board green field, disc black and white, green marks "computed on the cell", vermilion marks "computed on the seal", grey is random
+   TYPE Inter Tight 700 for figures + Noto Sans SC for text
+   LAYOUT green band: title, conclusion, board and route side by side, figures row; then white sections each text beside its chart; phones stack */
+:root{color-scheme:light dark;--bg:light-dark(#ffffff,#0e1411);--ink:light-dark(#141a17,#e6ece8);--mute:light-dark(#5b665f,#9aa69f);--rule:light-dark(#dfe5e1,#26302b);--soft:light-dark(#f3f6f4,#151d19);--felt:#145c3c;--felt2:#0f4a30;--near:light-dark(#178a52,#4cc28a);--far:light-dark(#d9461f,#ff7a52);--rand:light-dark(#b9c1bc,#4d5852)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+html{scroll-padding-top:64px}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.65 "Noto Sans SC","Inter Tight",system-ui,sans-serif;overflow-x:clip}
+.band{padding-block:clamp(28px,4vw,60px);padding-left:max(5vw,16px);padding-right:max(5vw,16px)}
+.wrap{max-width:1180px;margin:0 auto}
+.top{background:var(--felt);color:#eef5f0}
+.top h1{font:700 clamp(30px,4.4vw,48px)/1.12 "Noto Sans SC",sans-serif;letter-spacing:-.01em;margin:0 0 14px;text-wrap:balance;max-width:20em}
+.lede{font-size:17px;max-width:46em;margin:0 0 28px;color:#d6e8dd}
+.hero{display:grid;grid-template-columns:minmax(0,5fr) minmax(0,6fr);gap:clamp(20px,3vw,44px);align-items:stretch}
+.board{background:var(--felt2);border-radius:10px;padding:14px}
+.board svg{display:block;width:100%;height:auto}
+.key{display:flex;flex-wrap:wrap;gap:8px 18px;font-size:14px;color:#d6e8dd;margin-top:10px}
+.key i{display:inline-block;width:22px;height:4px;border-radius:2px;vertical-align:middle;margin-right:6px}
+.route{list-style:none;margin:0;padding:0;position:relative}
+.route::before{content:"";position:absolute;left:15px;top:14px;bottom:14px;width:5px;border-radius:3px;background:#eef5f0}
+.route li{position:relative;padding:0 0 18px 48px}
+.route li::before{content:"";position:absolute;left:5px;top:5px;width:16px;height:16px;border-radius:50%;background:var(--felt);border:5px solid #eef5f0}
+.route b{font-size:18px}
+.route .ly{font:500 14px "Inter Tight",sans-serif;color:#a9d3ba;margin-left:8px;white-space:nowrap}
+.route p{margin:2px 0 0;color:#d6e8dd;font-size:15px}
+.route .ev{color:#fff;font-weight:500}
+.figs{display:grid;grid-template-columns:repeat(auto-fit,minmax(11em,1fr));gap:14px;margin-top:28px;border-top:1px solid #3d7c5d;padding-top:20px}
+.figs div{font-size:14px;color:#d6e8dd}
+.figs strong{display:block;font:700 clamp(26px,3vw,34px)/1.1 "Inter Tight",sans-serif;color:#fff;white-space:nowrap}
+nav.scroll{display:flex;gap:6px 20px;overflow-x:auto;padding:12px max(5vw,16px);border-bottom:1px solid var(--rule);font-size:15px;background:var(--bg)}
+nav a{color:var(--ink);text-decoration:none;white-space:nowrap;padding:8px 0}
+nav a:hover,nav a:focus-visible{color:var(--near);text-decoration:underline}
+@media(min-width:900px){nav.scroll{position:sticky;top:0;z-index:2}}
+h2{font:700 clamp(24px,2.6vw,30px)/1.2 "Noto Sans SC",sans-serif;margin:0 0 12px;text-wrap:balance}
+h3{font-size:17px;margin:0 0 10px}
+.sec{border-bottom:1px solid var(--rule)}
+.two{display:grid;grid-template-columns:minmax(0,5fr) minmax(0,6fr);gap:clamp(20px,3.5vw,52px);align-items:start}
+.two p,.two li{max-width:40em}
+.panel{background:var(--soft);border:1px solid var(--rule);border-radius:8px;padding:16px 18px}
+.note{font-size:14px;color:var(--mute);margin:10px 0 0}
+.rows{display:grid;gap:7px}
+.row{display:grid;grid-template-columns:8.5em minmax(0,1fr) 4.2em;gap:10px;align-items:center;font-size:14px}
+.row .v{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+.bar{height:16px;border-radius:2px}
+.track{position:relative;height:22px}
+.mid{position:absolute;left:50%;top:-3px;bottom:-3px;width:1px;background:var(--mute)}
+.dv{position:absolute;top:3px;height:16px;border-radius:2px}
+.dumb{position:relative;height:22px}
+.dumb .ln{position:absolute;top:10px;height:3px;background:var(--rand)}
+.dumb .a,.dumb .b{position:absolute;top:4px;width:15px;height:15px;margin-left:-7px;border-radius:50%}
+.dumb .a{background:var(--bg);border:3px solid var(--mute)}
+.dumb .b{background:var(--near)}
+.axis{display:flex;justify-content:space-between;font-size:13px;color:var(--mute);margin-left:calc(8.5em + 10px);margin-right:calc(4.2em + 10px)}
+.lg{display:flex;flex-wrap:wrap;gap:6px 16px;font-size:14px;color:var(--mute);margin-bottom:10px}
+.lg i{display:inline-block;width:12px;height:12px;border-radius:2px;margin-right:6px;vertical-align:-1px}
+.mx{display:grid;grid-template-columns:6.5em minmax(0,1fr) minmax(0,1fr);gap:6px;font-size:14px}
+.mx>div{padding:12px;border-radius:6px;background:var(--soft);border:1px solid var(--rule)}
+.mx .h{background:none;border:0;padding:4px 6px;color:var(--mute);align-self:end}
+.mx .hit{border:2px solid var(--near)}
+.mx .hit.f{border-color:var(--far)}
+.mx strong{display:block;font:700 26px/1.1 "Inter Tight",sans-serif}
+.scroll{overflow-x:auto}
+table{border-collapse:collapse;width:100%;font-size:15px}
+th,td{padding:8px 10px;border-bottom:1px solid var(--rule);text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+th{font-weight:500;color:var(--mute);font-size:14px}
+th:first-child,td:first-child{text-align:left}
+td.k{color:var(--near);font-weight:700}
+ul.tight{padding-left:1.2em;margin:8px 0}
+ul.tight li{margin:4px 0}
+code{font-size:14px;overflow-wrap:anywhere}
+footer{color:var(--mute);font-size:14px}
+@media(max-width:860px){.hero,.two{grid-template-columns:minmax(0,1fr)}}
+@media(max-width:600px){table{font-size:13px}th,td{padding:6px 4px}.row{grid-template-columns:6.5em minmax(0,1fr) 3.6em;font-size:13px}.axis{margin-left:calc(6.5em + 10px);margin-right:calc(3.6em + 10px)}.mx{grid-template-columns:4.5em minmax(0,1fr) minmax(0,1fr)}.mx strong{font-size:22px}}
+</style>
+</head>
+<body>
+<header class="band top"><div class="wrap">
+<h1>黑白棋模型在看不见的地方算合法性，再由预训练里现成的数字神经元放行</h1>
+<p class="lede">pinwheel 的 10e 模型（10 层，d 640）答"下一步可以下在哪"时，用一条四站的电路完成。每一站都有因果检验，每个效应都对照了随机方向或随机神经元，并在独立训练的 10b 上复现。</p>
+<div class="hero">
+ <figure class="board" style="margin:0">
+  <svg id="bd" viewBox="0 0 352 352" role="img" aria-label="棋盘示例：f6 的合法线朝左上，算在 f6 自己的 token 上；c3 的合法线朝下，算在封口子 c5 的 token 上"></svg>
+  <div class="key"><span><i style="background:#4cc28a"></i>近端：线朝上/左，算在空格 T 上</span><span><i style="background:#ff7a52"></i>远端：线朝下/右，算在封口子 S 上</span></div>
+ </figure>
+ <ol class="route">
+  <li><b>邻居头</b><span class="ly">L0–L1</span><p>按固定 token 偏移 1、10、11、12 看棋盘上的八个邻居，靠 RoPE 最高频的维 0/32。<span class="ev">清零这 4 个增益：方向神经元剩约 1/10。</span></p></li>
+  <li><b>方向神经元</b><span class="ly">L1–L6</span><p>每个方向各有一批"线末端"检测器，与夹住几颗子无关。因果掩码让每条线只能在它<strong>文本里较晚的那一端</strong>算出来。<span class="ev">消融对应方向：合法概率降 13–21%。</span></p></li>
+  <li><b>两组读出头</b><span class="ly">L7–L9</span><p>读空格的头 {L9.6, L7.2, L7.3} 只在出行时搬运近端结果；读封口子的头 {L9.5, L9.7, L7.8, L8.1} 在两步都搬运远端结果。<span class="ev">L9.5 看合法格是看陷阱格的 30 倍。</span></p></li>
+  <li><b>行门与列门</b><span class="ly">L9</span><p>每行 1–2 个、每列 1 个神经元，默认压低自己那个数字/字母，合法才放行。<span class="ev">19 个门在没见过棋盘的底座里就已是这个 token 的前 5% 写入者，多数前 1%。</span></p></li>
+ </ol>
+</div>
+<div class="figs">
+ <div><strong>0.995 → 0.34</strong>消融 L7–L9 全部头，合法格概率质量</div>
+ <div><strong>+2.7 vs +0.9</strong>沿合法性方向推动一格，log P(行) 对随机方向</div>
+ <div><strong>19 / 19</strong>门神经元在底座里已同号，训练后输出放大 3.5–15 倍</div>
+ <div><strong>0.92–1.00</strong>行门判别"这格合法"的 AUROC</div>
+</div>
+</div></header>
+
+<nav class="scroll" aria-label="章节"><a href="#behaviour">行为</a><a href="#neurons">方向神经元</a><a href="#readers">读出头</a><a href="#gates">L9 门</a><a href="#chain">端到端</a><a href="#turn">翻转棋盘</a><a href="#limits">冗余与局限</a></nav>
+
+<section class="band sec" id="behaviour"><div class="wrap two">
+ <div>
+  <h2>错误几乎都出在远端方向</h2>
+  <p>模型几乎不下非法棋：陷阱格（贴着对方子、但不合法的空格）平均只拿到万分之几的概率。仍然出错时，错误集中在线朝下、朝左下的陷阱上。</p>
+  <p>原因在第 2 站。朝下的线要在"本应封口的那颗子"上判定，可陷阱的线没有封口，那里什么也不写，模型只能靠默认值压它。朝上的陷阱是近端里最差的，对应"上"方向的神经元最弱、出现最晚。</p>
+  <p class="note">每类陷阱只有一个相邻对方子方向；2000 盘留出局面，10e。</p>
+ </div>
+ <div class="panel">
+  <h3>陷阱格的平均概率（每万次），按那条线的方向</h3>
+  <div class="lg"><span><i style="background:var(--near)"></i>近端方向</span><span><i style="background:var(--far)"></i>远端方向</span></div>
+  <div class="rows" id="trap"></div>
+ </div>
+</div></section>
+
+<section class="band sec" id="neurons"><div class="wrap two">
+ <div>
+  <h2>合法性算在线较晚的那一端</h2>
+  <p>提示里棋盘逐行写出，格 s 在第 15 + 11·⌊s/8⌋ + s mod 8 个 token。注意力只能往前看，所以一条线上的信息只能汇到它在文本里<strong>最后出现</strong>的那颗棋子或空格上。</p>
+  <ul class="tight">
+   <li>线朝上、朝左：空格在后，合法性写在空格自己的 token 上，线性探针 AUROC ≈ 1。</li>
+   <li>线朝下、朝右：封口的己方子在后，"我封住了一条合法线"写在那颗子的 token 上。</li>
+  </ul>
+  <p>没见过棋盘的底座 m2 只在"左"方向上能读出来，因为同一行本来就是连续文本。其余方向都是训练出来的。</p>
+ </div>
+ <div class="panel">
+  <h3>两侧消融都是方向特异的</h3>
+  <div class="scroll"><table>
+   <thead><tr><th>消融的神经元</th><th>受影响的合法概率</th><th>随机神经元</th></tr></thead>
+   <tbody>
+    <tr><td>格侧 · 左上（10e）</td><td class="k">0.091 → 0.078</td><td>不变</td></tr>
+    <tr><td>封口侧 · 左上→右下（10e）</td><td class="k">0.060 → 0.052</td><td>不变</td></tr>
+    <tr><td>封口侧 · 左上→右下（10b）</td><td class="k">0.059 → 0.047</td><td>不变</td></tr>
+    <tr><td>封口侧 · 左→右（10e）</td><td class="k">0.075 → 0.059</td><td>不变</td></tr>
+   </tbody>
+  </table></div>
+  <h3 style="margin-top:18px">去掉 RoPE 最高频维，邻居就找不到了</h3>
+  <div class="scroll"><table>
+   <thead><tr><th>格 token 上的探针</th><th>原始</th><th>清零维 0/32</th></tr></thead>
+   <tbody>
+    <tr><td>左上方向合法</td><td>1.000</td><td class="k">0.88–0.94</td></tr>
+    <tr><td>上方向合法（L6）</td><td>0.986</td><td class="k">0.954</td></tr>
+    <tr><td>该格合法（L6）</td><td>0.963</td><td class="k">0.942</td></tr>
+    <tr><td>L1–L3 左上方向神经元数</td><td>79 / 78 / 71</td><td class="k">26 / 8 / 7</td></tr>
+   </tbody>
+  </table></div>
+ </div>
+</div></section>
+
+<section class="band sec" id="readers"><div class="wrap two">
+ <div>
+  <h2>两组头各搬一端，互不替代</h2>
+  <p>把一组头的输出换成均值，只拿"近端合法格"（只靠朝上/左的线合法）和"远端合法格"（只靠朝下/右的线）分开算概率质量。读空格的头一拿掉，近端掉、远端反而涨；读封口子的头正好相反。两个模型的头编号不同，分工一样。</p>
+  <p>读空格的头只在出行那一步起作用（近端 −0.148，出列时 0）；读封口子的头两步都在用（远端出列 −0.048、出行 −0.039）。</p>
+  <h3 style="margin-top:22px">推动实验：双分离</h3>
+  <div class="mx" id="mx"></div>
+  <p class="note">L4 沿"该格合法"或"该子封住合法线"探针往下推 α=2，Δlog P(T) 超出随机方向的部分；小字为推动 / 随机。</p>
+ </div>
+ <div class="panel">
+  <h3>联合消融一组头，合法概率质量的变化</h3>
+  <div class="lg"><span><i style="background:var(--near)"></i>近端合法格（基线 0.61）</span><span><i style="background:var(--far)"></i>远端合法格（基线 0.32）</span></div>
+  <div id="heads"></div>
+  <div class="axis"><span>−0.16</span><span>0</span><span>+0.16</span></div>
+  <p class="note">10b 的读封口子组为 {L9.1, L9.8, L9.9, L6.5, L8.7}。同样大小的随机头组 ≈ 0。单个头最多 −0.01。</p>
+ </div>
+</div></section>
+
+<section class="band sec" id="gates"><div class="wrap two">
+ <div>
+  <h2>L9 的门是借来的：预训练里写数字和字母的神经元</h2>
+  <p>出行那一步，每行有 1–2 个门神经元（例如 L9.503 管第 5 行），在列 token 上默认把这一行压下去，只有这格合法时才松开。强制开关能让概率差出数倍：</p>
+  <ul class="tight">
+   <li>第 6 行：强制开门，非法格 0.022 → 0.219；强制关门，合法格 0.613 → 0.127。</li>
+   <li>第 1 行：非法 0.056 → 0.250；合法 0.665 → 0.340。</li>
+   <li>列门：关掉 a 列的门，a 列 0.364 → 0.049；开门对非法列帮助很小。</li>
+  </ul>
+  <p>在从没见过棋盘的底座 m2 里，这 19 个神经元已经是 L9 中写入自己那个 token 最强的 0.1–5%，正负号全部一致。它们在普通文本上预测"下一个是 1"的能力很弱（AUROC 多在 0.5–0.6，"1"/"2" 为 0.79），所以黑白棋训练征用的是它们的<strong>输出方向</strong>，再给它们接上合法性输入、把输出放大 3.5–15 倍（中位约 6 倍）。</p>
+ </div>
+ <div class="panel">
+  <h3>门神经元对自己 token 的直接效应 |DLA|：底座 → 10e</h3>
+  <div class="lg"><span><i style="background:var(--bg);border:2px solid var(--mute)"></i>m2（未见棋盘）</span><span><i style="background:var(--near)"></i>10e</span></div>
+  <div class="rows" id="dumb"></div>
+  <div class="axis"><span>0</span><span>2.5</span><span>5</span></div>
+ </div>
+</div></section>
+
+<section class="band sec" id="chain"><div class="wrap two">
+ <div>
+  <h2>从一个格子推到一行的概率，链条是通的</h2>
+  <p>在一个陷阱格自己的 token 上，沿"该格合法"的探针方向往上推一点（α=1），看出行时这行的门和这行的概率。门打开了合法与陷阱差距的四成以上，概率随之上升，两者都是随机方向的约 3 倍。在格子表征里改一个"合法"标记，就能穿过读出头和门，变成那一行的概率。</p>
+  <p class="note">门变化单位为对行 logit 的贡献；未推动时合法格的门 −5.8，陷阱格 −192.6。</p>
+ </div>
+ <div class="panel scroll">
+  <table>
+   <thead><tr><th>模型 · 推动层</th><th>行门变化</th><th>占差距</th><th>随机</th><th>Δlog P(行)</th><th>随机</th></tr></thead>
+   <tbody id="chainrows"></tbody>
+  </table>
+ </div>
+</div></section>
+
+<section class="band sec" id="turn"><div class="wrap two">
+ <div>
+  <h2>把棋盘翻过来，错误跟着文本顺序走</h2>
+  <p>同一批局面换个朝向再问模型，概率映射回原来的格子。黑白棋规则和开局在这些对称下不变，变的只是每条线在文本里哪一端更晚。如果错误来自"远端线只能在封口子上判定"，那么陷阱变成近端就该少错，变成远端就该多错，远近不变的方向不该动。</p>
+  <p>主对角翻转离训练分布最近（合法质量 0.994 → 0.989），结果最干净：原来错得第二多的左下陷阱，翻成右上后误差降到四分之一；右上陷阱翻成左下后涨了 8 倍；其余 6 个方向几乎不动。10b 一样。</p>
+  <p>转 180° 时模型整体变差（0.966），因为 canon 训练数据都在规范朝向，旋转后的盘它没见过。但远近次序照样翻了：原来的近端陷阱变成远端后，误差是原远端变近端的 2.3 倍。</p>
+  <p class="note">合法格的平均概率还混着"哪步更好"的偏好，结果不一致，不当证据。</p>
+ </div>
+ <div class="panel scroll">
+  <h3>陷阱格平均概率（每万次），原盘 → 变换后</h3>
+  <table>
+   <thead><tr><th>变换 · 线的远近</th><th>10e</th><th>10b</th></tr></thead>
+   <tbody>
+    <tr><td>主对角 · 远→近（左下）</td><td class="k">12 → 3</td><td class="k">17 → 3</td></tr>
+    <tr><td>主对角 · 近→远（右上）</td><td class="k">2 → 17</td><td class="k">4 → 15</td></tr>
+    <tr><td>主对角 · 近→近（对照）</td><td>3 → 5</td><td>3 → 4</td></tr>
+    <tr><td>主对角 · 远→远（对照）</td><td>7 → 10</td><td>9 → 17</td></tr>
+    <tr><td>转 180° · 远→近</td><td>9 → 16</td><td>12 → 15</td></tr>
+    <tr><td>转 180° · 近→远</td><td class="k">3 → 37</td><td class="k">3 → 44</td></tr>
+   </tbody>
+  </table>
+  <p class="note">2000 盘留出局面，每类陷阱只有一个相邻对方子方向。</p>
+ </div>
+</div></section>
+
+<section class="band sec" id="limits"><div class="wrap two">
+ <div>
+  <h2>结论成立，但电路冗余很大</h2>
+  <ul class="tight">
+   <li>单个头、单个神经元的作用都很小：任何一个头最多 −0.01；行神经元前 30 个一起修补只解释 28%。</li>
+   <li>出行时单独拿掉 L7、L8 或 L9 任一层的头都只降约 0.01，三层一起拿掉降 0.53：层间互为备份。</li>
+   <li>已识别的读出头只占行门输入的 23–26%，其余来自更分散的头和 MLP。</li>
+   <li>"竖线弱"一半是实验设计的副作用：拿掉封口子后空出的格子恰在同一列。另一半是"上"方向神经元确实更弱。</li>
+   <li>右上→左下方向没有足够强的封口侧神经元，这一方向的消融做不出来。</li>
+  </ul>
+ </div>
+ <div class="panel">
+  <h3>对照与复现</h3>
+  <ul class="tight">
+   <li>每个推动都配 3 个随机方向，同样范数；每个消融配同样大小的随机神经元或随机头。</li>
+   <li>独立训练的 10b 复现了：行门编号、读头分工、双分离、端到端推动。</li>
+   <li>一个收集均值的钩子曾把激活写回模型，已修复并重跑，数字基本不变。</li>
+  </ul>
+  <p class="note">脚本在 <a href="https://github.com/pancerZH/pinwheel-llm/tree/main/scripts">pinwheel-llm</a> 的 <code>scripts/othello_*.py</code>；数字取自 2026-12-03 至 12-04 的运行。</p>
+ </div>
+</div></section>
+
+<footer class="band"><div class="wrap">模型：10e（quint-canon，120k 步）、10b（quint-canon）、底座 m2（4b-anneal）。10 层，d 640，d_ff 1728，10 个头。</div></footer>
+
+<script>
+{
+const trap=[["左上",1.6,0],["上",7.4,0],["右上",2.0,0],["左",2.3,0],["右",1.5,1],["左下",12.1,1],["下",16.9,1],["右下",4.9,1]];
+const tm=18;
+document.getElementById('trap').innerHTML=trap.map(([n,v,f])=>`<div class="row"><span>${n}</span><div class="bar" style="width:${v/tm*100}%;background:var(${f?'--far':'--near'})"></div><span class="v">${v.toFixed(1)}</span></div>`).join('');
+
+const heads=[["10e 读空格",-0.146,0.049],["10e 读封口子",0.076,-0.088],["10b 读空格",-0.151,0.054],["10b 读封口子",0.060,-0.088]];
+const sc=0.16,pos=v=>50+v/sc*50;
+const dv=(v,c)=>{const a=pos(Math.min(0,v)),b=pos(Math.max(0,v));return `<div class="dv" style="left:${a}%;width:${b-a}%;background:var(${c})"></div>`};
+const fmt=v=>(v>0?'+':'−')+Math.abs(v).toFixed(3);
+document.getElementById('heads').innerHTML=heads.map(([n,a,b])=>`<div class="rows" style="margin-bottom:12px"><div class="row"><span>${n}</span><div class="track"><div class="mid"></div>${dv(a,'--near')}</div><span class="v">${fmt(a)}</span></div><div class="row"><span></span><div class="track"><div class="mid"></div>${dv(b,'--far')}</div><span class="v">${fmt(b)}</span></div></div>`).join('');
+
+const mx=[["近端 T",[-4.69,-2.63],[0.09,0.09]],["远端 T",[-0.94,-0.88],[-2.13,-0.88]]];
+const s2=v=>(v>0?'+':v<0?'−':'')+Math.abs(v).toFixed(2);
+document.getElementById('mx').innerHTML='<div class="h"></div><div class="h">推动空格 T</div><div class="h">推动封口子 S</div>'+mx.map(([n,c,s],i)=>`<div class="h">${n}</div>`+[c,s].map((p,j)=>`<div class="${i===j?'hit'+(i?' f':''):''}"><strong>${s2(p[0]-p[1])}</strong>${s2(p[0])} / ${s2(p[1])}</div>`).join('')).join('');
+
+const gates=[["行 1",1017,1.02,4.14],["行 2",351,-0.46,-1.94],["行 3",484,0.41,2.26],["行 3",1720,0.35,2.55],["行 4",898,0.48,2.14],["行 4",212,-0.14,-2.17],["行 5",503,-0.99,-3.65],["行 6",586,-0.45,-3.93],["行 7",1422,0.44,2.60],["行 8",268,-0.25,-2.91],["行 8",1404,0.32,2.24],["列 a",1166,-1.24,-4.34],["列 b",1541,-0.49,-3.91],["列 c",1483,-0.32,-1.96],["列 d",1358,-0.38,-2.65],["列 e",1222,-0.36,-3.67],["列 f",1411,0.99,4.76],["列 g",974,-0.37,-3.08],["列 h",1078,0.54,3.47]];
+const gm=5;
+document.getElementById('dumb').innerHTML=gates.map(([n,id,a,b])=>{const x=Math.abs(a)/gm*100,y=Math.abs(b)/gm*100;return `<div class="row"><span>${n} · ${id}</span><div class="dumb"><div class="ln" style="left:${x}%;width:${y-x}%"></div><div class="a" style="left:${x}%"></div><div class="b" style="left:${y}%"></div></div><span class="v">${b>0?'+':'−'} ×${(b/a).toFixed(1)}</span></div>`}).join('');
+
+const chain=[["10e · L4",79.0,0.42,26.4,2.73,0.85],["10e · L6",70.8,0.38,13.7,2.39,0.35],["10b · L4",77.1,0.47,23.2,2.79,0.81]];
+document.getElementById('chainrows').innerHTML=chain.map(([n,g,f,gr,l,lr])=>`<tr><td>${n}</td><td class="k">+${g.toFixed(1)}</td><td>${f.toFixed(2)}</td><td>+${gr.toFixed(1)}</td><td class="k">+${l.toFixed(2)}</td><td>+${lr.toFixed(2)}</td></tr>`).join('');
+
+/* board: own = black, opponent = white; T near f6 sealed by d4 up-left; T far c3 sealed by c5 below */
+const C=40,O=24,cx=c=>O+c*C+C/2,cy=r=>O+r*C+C/2,col=ch=>"abcdefgh".indexOf(ch);
+const discs=[["d4",1],["e5",0],["c4",0],["c5",1],["e4",0],["d5",1],["f4",1],["e3",0]];
+let g=`<rect x="${O}" y="${O}" width="${8*C}" height="${8*C}" fill="#1b7a4f"/>`;
+for(let i=0;i<=8;i++)g+=`<line x1="${O+i*C}" y1="${O}" x2="${O+i*C}" y2="${O+8*C}" stroke="#0d3f28" stroke-width="1.5"/><line x1="${O}" y1="${O+i*C}" x2="${O+8*C}" y2="${O+i*C}" stroke="#0d3f28" stroke-width="1.5"/>`;
+for(let i=0;i<8;i++)g+=`<text x="${cx(i)}" y="16" fill="#cfe6d8" font-size="13" text-anchor="middle">${"abcdefgh"[i]}</text><text x="10" y="${cy(i)+5}" fill="#cfe6d8" font-size="13" text-anchor="middle">${i+1}</text>`;
+const at=s=>[cx(col(s[0])),cy(+s[1]-1)];
+const line=(a,b,c)=>{const[p,q]=at(a),[r,s]=at(b);return `<line x1="${p}" y1="${q}" x2="${r}" y2="${s}" stroke="${c}" stroke-width="6" stroke-linecap="round" opacity=".9"/>`};
+g+=line("f6","d4","#4cc28a")+line("c3","c5","#ff7a52");
+for(const[s,b]of discs){const[x,y]=at(s);g+=`<circle cx="${x+1.5}" cy="${y+2}" r="15" fill="#0a2c1c" opacity=".5"/><circle cx="${x}" cy="${y}" r="15" fill="${b?'#151515':'#f4f4ef'}" stroke="${b?'#3a3a3a':'#c9c9c2'}" stroke-width="1.5"/>`}
+const ring=(s,c)=>{const[x,y]=at(s);return `<circle cx="${x}" cy="${y}" r="18" fill="none" stroke="${c}" stroke-width="3.5"/>`};
+const lab=(s,t,c)=>{const[x,y]=at(s);return `<text x="${x}" y="${y+6}" fill="${c}" font-size="17" font-weight="700" text-anchor="middle">${t}</text>`};
+g+=ring("f6","#4cc28a")+lab("f6","T","#eafff2")+ring("c3","#ff7a52")+lab("c3","T","#fff0ea")+ring("c5","#ff7a52")+lab("c5","S","#ffb59f");
+document.getElementById('bd').innerHTML=g;
+}
+</script>
+</body>
+</html>
