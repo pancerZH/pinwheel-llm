@@ -47,10 +47,10 @@ def cmd_site(args):
         env = {**os.environ, "GIT_INDEX_FILE": str(Path(tmp) / "index")}
         run(["git", "read-tree", base], env=env)
 
-        # Drop any .gguf files that might still exist in base, plus replaced prefixes.
+        # Drop any .gguf files that might still exist in base, plus replaced/removed prefixes.
         tracked = run(["git", "ls-files"], env=env, capture=True).splitlines()
         replace_dirs = [pair.split("=", 1) for pair in args.replace_dir]
-        prefixes = [dst.rstrip("/") + "/" for dst, _ in replace_dirs]
+        prefixes = [dst.rstrip("/") + "/" for dst, _ in replace_dirs] + [d.rstrip("/") + "/" for d in args.remove_dir]
         to_remove = [p for p in tracked if p.endswith(".gguf") or any(p.startswith(pre) for pre in prefixes)]
         if to_remove:
             run(["git", "update-index", "--force-remove", "--", *to_remove], env=env)
@@ -126,6 +126,7 @@ def main():
     s = sub.add_parser("site", help="update gh-pages without .gguf files")
     s.add_argument("--base", default="origin/gh-pages", help="git ref to start from")
     s.add_argument("--replace-dir", action="append", default=[], metavar="DST=SRC")
+    s.add_argument("--remove-dir", action="append", default=[], metavar="DIR")
     s.add_argument("--put", action="append", default=[], metavar="DST=SRC")
     s.add_argument("--orphan", action="store_true", help="squash gh-pages to a single root commit")
     s.add_argument("-m", "--message", required=True)

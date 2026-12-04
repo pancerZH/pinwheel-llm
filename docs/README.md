@@ -25,4 +25,4 @@ Detailed experiment results, ablations, and codebase notes for `pinwheel-llm`.
 - [Data-flow walkthrough](https://pancerzh.github.io/pinwheel-llm/) — tensors from real checkpoints across one training step
 - [Experiment tree](https://pancerzh.github.io/pinwheel-llm/tree/) — every run, its parent, val BPB delta, and verdict
 - [In-browser Reading-QA demo](https://pancerzh.github.io/pinwheel-llm/demo/) — quantized 50M QA model on CPU via WebAssembly
-- [In-browser 2048 demo](https://pancerzh.github.io/pinwheel-llm/2048/) — quantized 50M lookahead + replay model playing 2048 live
+- [In-browser Games hub](https://pancerzh.github.io/pinwheel-llm/game/) — one shared 50M model playing 2048, 3D Cube, 9×9 Minesweeper, and 8×8 Othello live via WebAssembly
