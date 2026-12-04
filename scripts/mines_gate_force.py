@@ -6,7 +6,9 @@ othello_row_gates.py did on Othello: each token's Othello gates are set at the l
 label holds (open) or not (closed), and P(token) is read where it holds and where not. Letter step: label "this
 row holds a proven-safe cell". Digit step (after the teacher's row letter): label "this cell is proven safe", the
 other side being hidden cells not proven safe. Control: the same forcing on as many layer 9 neurons that write the
-same token at least half as strongly but do not track the label (AUROC within 0.45-0.55).
+same token at least half as strongly but do not track the label (AUROC within 0.45-0.55). The token's logit centred
+over the 9 letters or digits is reported too: Minesweeper answers are often near certain, where a logit shift barely
+moves P.
 
     uv run python scripts/mines_gate_force.py ckpt/10e-quint-canon-120k.pt --out runs/interp/mines-gate-force-10e.json
 """
@@ -64,21 +66,23 @@ def main():
         try:
             with torch.no_grad():
                 for i in range(0, N, args.batch_size):
-                    out.append(torch.softmax(model(x[i:i + args.batch_size].to(args.device))[:, -1].float(), -1)[:, ids].cpu())
+                    lg = model(x[i:i + args.batch_size].to(args.device))[:, -1].float()
+                    out.append(torch.cat([torch.softmax(lg, -1)[:, ids], lg[:, ids] - lg[:, ids].mean(1, keepdim=True)], 1).cpu())
         finally:
             for hk in hooks:
                 hk.remove()
-        return torch.cat(out), torch.cat(hs)
+        o = torch.cat(out)
+        return o[:, :len(ids)], o[:, len(ids):], torch.cat(hs)
 
     report = {"ckpt": args.ckpt, "n": N}
     for step, x, ids, names, gates, pos, neg in (
             ("letter", x_all, row_ids, ROWS, COL_GATES, sv.any(2), ~sv.any(2)),
             ("digit", x_digit, col_ids, DIGITS, ROW_GATES, sv[torch.arange(N), trow], hv[torch.arange(N), trow] & ~sv[torch.arange(N), trow])):
-        base, h = probs(x, ids)
+        base, base_lg, h = probs(x, ids)
         dla = (E[torch.tensor(ids, device=args.device)] @ (g[:, None] * W)).cpu()
         dla = dla - dla.mean(0)
         print(f"\n--- {step} step: forcing Othello's gates (and matched non-tracking writers of the same token) open or"
-              " closed: mean P(token) where the label holds | where not ---")
+              " closed: mean P(token) where the label holds | where not; and the token's logit centred over the 9 ---")
         out = {}
         for tname, ns in gates.items():
             k = names.index(tname)
@@ -102,9 +106,11 @@ def main():
                         z = a[0].clone()
                         z[:, -1, idx] = val
                         return (z,)
-                    p, _ = probs(x, ids, over)
-                    res[f"{which} {mode}"] = {"pos": p[y & m, k].mean().item(), "neg": p[~y & m, k].mean().item()}
-            res["base"] = {"pos": base[y & m, k].mean().item(), "neg": base[~y & m, k].mean().item()}
+                    p, lg, _ = probs(x, ids, over)
+                    res[f"{which} {mode}"] = {"pos": p[y & m, k].mean().item(), "neg": p[~y & m, k].mean().item(),
+                                              "logit_pos": lg[y & m, k].mean().item(), "logit_neg": lg[~y & m, k].mean().item()}
+            res["base"] = {"pos": base[y & m, k].mean().item(), "neg": base[~y & m, k].mean().item(),
+                           "logit_pos": base_lg[y & m, k].mean().item(), "logit_neg": base_lg[~y & m, k].mean().item()}
             # the gates' summed contribution to the token's logit where the label holds and where not
             contrib = (h[:, torch.tensor(ns)] * dla[k, torch.tensor(ns)]).sum(1)
             res["contribution"] = {"pos": contrib[y & m].mean().item(), "neg": contrib[~y & m].mean().item()}
@@ -113,6 +119,11 @@ def main():
             print(f"  {tname} ({', '.join(f'L9.{n}' for n in ns)}): contribution {res['contribution']['pos']:+6.2f} |"
                   f" {res['contribution']['neg']:+6.2f}   P base {f('base')}   open {f('gates open')}   closed"
                   f" {f('gates closed')}    null open {f('null open')}   closed {f('null closed')}", flush=True)
+            g_ = lambda key, side: res[key][f"logit_{side}"] - res["base"][f"logit_{side}"] if key in res else float("nan")
+            print(f"      centred logit: base {res['base']['logit_pos']:+.2f} | {res['base']['logit_neg']:+.2f};"
+                  f" closing moves the first by {g_('gates closed', 'pos'):+.2f}, opening the second by"
+                  f" {g_('gates open', 'neg'):+.2f} (null {g_('null closed', 'pos'):+.2f}, {g_('null open', 'neg'):+.2f})",
+                  flush=True)
         report[step] = out
     if args.out:
         Path(args.out).parent.mkdir(parents=True, exist_ok=True)
