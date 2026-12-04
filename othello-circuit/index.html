@@ -109,7 +109,7 @@ footer{color:var(--mute);font-size:14px}
 </div>
 </div></header>
 
-<nav class="scroll" aria-label="章节"><a href="#behaviour">行为</a><a href="#neurons">方向神经元</a><a href="#readers">读出头</a><a href="#gates">L9 门</a><a href="#chain">端到端</a><a href="#turn">翻转棋盘</a><a href="#limits">冗余与局限</a></nav>
+<nav class="scroll" aria-label="章节"><a href="#behaviour">行为</a><a href="#neurons">方向神经元</a><a href="#readers">读出头</a><a href="#gates">L9 门</a><a href="#chain">端到端</a><a href="#turn">翻转棋盘</a><a href="#mines">扫雷</a><a href="#limits">冗余与局限</a></nav>
 
 <section class="band sec" id="behaviour"><div class="wrap two">
  <div>
@@ -232,6 +232,37 @@ footer{color:var(--mute);font-size:14px}
    </tbody>
   </table>
   <p class="note">2000 盘留出局面，每类陷阱只有一个相邻对方子方向。</p>
+ </div>
+</div></section>
+
+<section class="band sec" id="mines"><div class="wrap two">
+ <div>
+  <h2>换到扫雷：同一条规律，另一套读出头</h2>
+  <p>同一个模型也会玩 9×9 扫雷，答案同样是"字母 + 数字"两个 token，只是字母变成行、数字变成列。老师总开阅读顺序里第一个能被单格规则证明安全的格子。一格的证明要读周围数字的 3×3 块，以及之前推出的雷；这些信息在文本里全部写完的位置，就是这格安全性能被算出的最早位置。</p>
+  <ul class="tight">
+   <li><strong>算在信息写完处。</strong>证明在格子之前写完的（近端），格子自己的 token 上读得清清楚楚，每层有几十到上百个专门神经元；写完在后面的（远端），除第 0 层外每层只有个位数。</li>
+   <li><strong>远端存放在证明完成处。</strong>数字块末尾那个 token 上能读出"有远端安全格的证明在这里完成"，L7.5 在两个模型里都专门去读这些位置，就像黑白棋读封口子。</li>
+   <li><strong>错误跟着走。</strong>扫雷训练没有规范朝向，可以把同一局面转成 8 个朝向、在盘内比较：老师格变成远端时，落在不安全格上的概率高出一个数量级，约九成局面如此。</li>
+   <li><strong>出口部分共用。</strong>黑白棋的 L9 门在扫雷里同号、关掉也会压低对应数字，但扫雷答案的余量有 8–18 个 logit，门只占一到一成半；主要计算各走各的。</li>
+  </ul>
+  <p class="note">读出头的消融在 10e 上分得开（关掉读远端的头只伤远端），在 10b 上没超过随机头组，冗余比黑白棋更大。</p>
+ </div>
+ <div class="panel scroll">
+  <h3>扫雷的关键数字</h3>
+  <table>
+   <thead><tr><th>测量</th><th>10e</th><th>10b</th></tr></thead>
+   <tbody>
+    <tr><td>格 token 探针 AUROC，近端 / 远端</td><td class="k">0.99 / 0.95</td><td class="k">0.99 / 0.95</td></tr>
+    <tr><td>专门神经元每层，近端 / 远端</td><td>35–102 / 0–6（L0 为 20）</td><td>9–94 / 0–3（L0 为 23）</td></tr>
+    <tr><td>"证明在此完成"探针 AUROC</td><td class="k">0.98</td><td class="k">0.98</td></tr>
+    <tr><td>L7.5 读完成处 / 读其他块末</td><td>8.5 倍</td><td>12 倍</td></tr>
+    <tr><td>换朝向后不安全概率（每万次），近端 → 远端</td><td class="k">5 → 105</td><td class="k">14 → 105</td></tr>
+    <tr><td>远端更差的局面</td><td>90%</td><td>92%</td></tr>
+    <tr><td>关掉黑白棋的数字门，logit 变化（对照）</td><td>多数 −1.1 到 −2.2（对照 0 到 −0.2）</td><td>多数 −0.8 到 −1.7</td></tr>
+    <tr><td>消融 L7–L9 全部头，log P(老师格)</td><td>−4.9 / −4.5</td><td>−5.7 / −5.1</td></tr>
+   </tbody>
+  </table>
+  <p class="note">单格规则可解的留出局面，1500–2000 盘；换朝向只用旋转后的 7 个朝向配对，因为原朝向在老师按阅读顺序开格的路径上。</p>
  </div>
 </div></section>
 
