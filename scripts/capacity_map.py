@@ -120,7 +120,8 @@ def _sft_sensitivity(model, examples, n_items: int, micro_batch: int, pad: int, 
     return scores, total_nll / total_toks
 
 
-def _lang_sensitivity(model, data_dir: str, n_seqs: int, seq_len: int, micro_batch: int, device: str, grads=None):
+def _lang_sensitivity(model, data_dir: str, n_seqs: int, seq_len: int, micro_batch: int, device: str, grads=None,
+                      start_token: int = 0):
     """Accumulate mean (g * w)^2 over FineWeb-Edu val.bin windows, and return (scores_dict, mean_loss)."""
     td = TokenData(data_dir)
     scores = {name: torch.zeros_like(p, dtype=torch.float32) for name, p in model.named_parameters()}
@@ -128,7 +129,7 @@ def _lang_sensitivity(model, data_dir: str, n_seqs: int, seq_len: int, micro_bat
 
     total_loss = 0.0
     n_batches = 0
-    for x, y, _ in td.val_batches(micro_batch, seq_len, n_seqs * seq_len, device):
+    for x, y, _ in td.val_batches(micro_batch, seq_len, n_seqs * seq_len, device, start_token=start_token):
         model.zero_grad(set_to_none=True)
         with autocast:
             loss = model(x, y)
