@@ -16,7 +16,9 @@ RMS norm.
 
 Unlike Othello-GPT, which sees only moves, our model is given the board as text: a probe can read the board state
 because the input spells it out. The base model that never saw Othello (--controls) tells reading apart from
-learning: it has the same input.
+learning: it has the same input. Legality likewise: a linear probe on the board itself (one-hot cells) gets legal F1
+0.78 and the rule "empty and next to an opponent disc" 0.70, more than probes at the answer position of 10e or of
+the base model (about 0.65), so those baselines are printed too.
 
     uv run --group interp python scripts/othello_probe.py ckpt/10b-quint-canon.pt --controls ckpt/4b-anneal-m2-10b.pt
 """
@@ -131,6 +133,20 @@ def main():
     report = {"majority": {"state": majority(tr_state[:n], te_state).mean().item(),
                            "legal_acc": majority(tr_legal[:n], te_legal).mean().item()}}
     print(f"majority baseline: state {report['majority']['state']:.3f} legal {report['majority']['legal_acc']:.3f}")
+    # What legality a linear probe gets from the board itself, and from "empty and next to an opponent disc": a
+    # probe on the model that does no better has shown only that the model holds the board, not that it computes
+    # legal moves.
+    onehot = lambda st: torch.nn.functional.one_hot(st, 3).flatten(1).float()
+    pb = train_probe(onehot(tr_state[:n]), tr_legal[:n], 2, onehot(tr_state[n:]), tr_legal[n:])
+    grid = torch.nn.functional.pad((te_state.view(-1, 1, 8, 8) == 2).float(), (1, 1, 1, 1))
+    near = (torch.nn.functional.conv2d(grid, torch.ones(1, 1, 3, 3)).view(-1, 64) > 0) & (te_state == 0)
+    tp, fp, fn = (near & (te_legal == 1)).sum(0), (near & (te_legal == 0)).sum(0), (~near & (te_legal == 1)).sum(0)
+    report["board_probe"] = {"legal_acc": accuracy(pb, onehot(te_state), te_legal).mean().item(),
+                             "legal_f1": f1(pb, onehot(te_state), te_legal).mean().item(),
+                             "adjacency_rule_f1": (2 * tp / (2 * tp + fp + fn).clamp(min=1)).float().mean().item()}
+    print(f"legality from the board itself: linear probe acc {report['board_probe']['legal_acc']:.3f} F1 "
+          f"{report['board_probe']['legal_f1']:.3f}; rule 'empty next to an opponent disc' F1 "
+          f"{report['board_probe']['adjacency_rule_f1']:.3f}")
 
     random_model = GPT(cfg).to(args.device).eval()
     subjects = [("model", model), ("random-init", random_model)]
