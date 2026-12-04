@@ -4,7 +4,7 @@ For each head of --layers, its output at the last position (the answer position 
 token on the row step) is replaced by its mean there over the boards; measured on held-out boards: the probability
 mass on legal squares, and on legal squares by where their legality is computed (only through lines running up or
 left, i.e. on the cell's own token; only through lines running down or right, i.e. on the sealing disc), from 9
-forward passes per board.
+forward passes per board. With --groups, each group of heads (e.g. "L9.6,L7.2;L9.5,L8.1") is ablated jointly instead.
 
     uv run python scripts/othello_head_ablation.py ckpt/10e-quint-canon-120k.pt --out runs/interp/head-ablation-10e.json
 """
@@ -33,6 +33,7 @@ def main():
     ap.add_argument("--set", default="othello-canon-dev")
     ap.add_argument("--n_boards", type=int, default=500)
     ap.add_argument("--layers", default="5,6,7,8,9")
+    ap.add_argument("--groups", default="", help="semicolon-separated groups of heads to ablate together")
     ap.add_argument("--batch_size", type=int, default=100)
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     ap.add_argument("--out", default="")
@@ -42,7 +43,8 @@ def main():
     col_ids = [tok.token_to_id("Ġ" + c) for c in COLS]
     row_ids = [tok.token_to_id(r) for r in ROWS]
     d = cfg.d_model // cfg.n_head
-    layers = [int(l) for l in args.layers.split(",")]
+    groups = [[tuple(map(int, hd[1:].split("."))) for hd in g.split(",")] for g in args.groups.split(";") if g]
+    layers = sorted({l for g in groups for l, _ in g}) if groups else [int(l) for l in args.layers.split(",")]
     items = random.Random(7).sample(list(iter_set(args.set)), args.n_boards)
     bb = boards(items)
     x_all = prompts(tok, items)
@@ -72,35 +74,42 @@ def main():
         h.remove()
     means = {l: v / cnt[0] for l, v in means.items()}
 
-    def measure(l=None, h=None):
-        hk = None
-        if l is not None:
-            def pre(m, a):
+    def measure(heads=()):
+        hks = []
+        for l in sorted({l for l, _ in heads}):
+            hs = [h for ll, h in heads if ll == l]
+
+            def pre(m, a, l=l, hs=hs):
                 y = a[0].clone()
-                y[:, -1, h * d:(h + 1) * d] = means[l][h * d:(h + 1) * d].to(y.dtype)
+                for h in hs:
+                    y[:, -1, h * d:(h + 1) * d] = means[l][h * d:(h + 1) * d].to(y.dtype)
                 return (y,)
-            hk = model.blocks[l].attn.wo.register_forward_pre_hook(pre)
+            hks.append(model.blocks[l].attn.wo.register_forward_pre_hook(pre))
         try:
             with torch.no_grad():
                 p = torch.cat([square_lp(model, x_all[i:i + args.batch_size].to(args.device), col_ids, row_ids).cpu()
                                for i in range(0, len(items), args.batch_size)]).exp()
         finally:
-            if hk:
+            for hk in hks:
                 hk.remove()
         return {"legal": (p * legal).sum(1).mean().item(), "near": (p * near).sum(1).mean().item(),
                 "far": (p * far).sum(1).mean().item()}
 
     base = measure()
     report = {"ckpt": args.ckpt, "base": base, "heads": {}}
-    for l in layers:
-        for h in range(cfg.n_head):
-            report["heads"][f"L{l}.{h}"] = measure(l, h)
+    if groups:
+        for g, spec in zip(groups, args.groups.split(";")):
+            report["heads"][spec] = measure(g)
+    else:
+        for l in layers:
+            for h in range(cfg.n_head):
+                report["heads"][f"L{l}.{h}"] = measure([(l, h)])
     print(f"--- Probability mass on legal squares (all | legal only through lines to earlier tokens | only through"
           f" lines to later tokens); base {base['legal']:.3f} | {base['near']:.3f} | {base['far']:.3f}."
           f" Heads mean-ablated at the last position, largest drops ---")
     ranked = sorted(report["heads"].items(), key=lambda kv: kv[1]["legal"])
     for name, r in ranked[:15]:
-        print(f"  {name:6s} {r['legal'] - base['legal']:+.3f} | {r['near'] - base['near']:+.3f} |"
+        print(f"  {name:12s} {r['legal'] - base['legal']:+.3f} | {r['near'] - base['near']:+.3f} |"
               f" {r['far'] - base['far']:+.3f}", flush=True)
     if args.out:
         Path(args.out).parent.mkdir(parents=True, exist_ok=True)
