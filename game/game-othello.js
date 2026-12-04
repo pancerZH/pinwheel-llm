@@ -328,10 +328,13 @@ export function createOthelloGame(host) {
   }
 
   // Raw log-probs of the allowed tokens at the end of prompt. top_logprobs come from the unbiased logits; logit_bias
-  // only keeps the sampled token legal, which is what a fallback without logprobs relies on.
-  async function allowedLogprobs(prompt, ids) {
+  // only keeps the sampled token legal, which is what a fallback without logprobs relies on. reuse: the prompt extends
+  // the one just run by a token, so only that token is computed; a model that reads its prompt both ways (attention
+  // non-causal within a batch) needs it, else that token would be read as part of the prompt. A new board is always run
+  // whole: a cached prefix of another board's prompt was computed seeing that board.
+  async function allowedLogprobs(prompt, ids, reuse = false) {
     const bias = Object.fromEntries(ids.map((id) => [id, 100]));
-    const base = { prompt, max_tokens: 1, temperature: 0, top_k: 1, logit_bias: bias, cache_prompt: false };
+    const base = { prompt, max_tokens: 1, temperature: 0, top_k: 1, logit_bias: bias, cache_prompt: reuse };
     let r;
     try {
       r = await host.complete({ ...base, logprobs: TOP_N });
@@ -363,12 +366,14 @@ export function createOthelloGame(host) {
       .sort((a, b) => first.lp.get(COL_IDS[b]) - first.lp.get(COL_IDS[a]));
     const cands = [];
     let best = -Infinity;
+    const colPromptN = [];
     for (const c of cols) {
       const colLp = first.lp.get(COL_IDS[c]);
       if (colLp <= best) break;
       const sqs = byCol.get(c);
-      const second = await allowedLogprobs(`${prompt} ${COLS[c]}`, sqs.map((sq) => ROW_IDS[sq >> 3]));
+      const second = await allowedLogprobs(`${prompt} ${COLS[c]}`, sqs.map((sq) => ROW_IDS[sq >> 3]), true);
       calls += 1;
+      colPromptN.push(second.r.timings?.prompt_n ?? -1);
       for (const sq of sqs) {
         const rowLp = second.lp.get(ROW_IDS[sq >> 3]);
         if (rowLp === undefined) continue;
@@ -384,7 +389,7 @@ export function createOthelloGame(host) {
     return {
       sq: SYM_INV_SQ[t][pick],
       cands: cands.map((c) => ({ sq: SYM_INV_SQ[t][c.sq], lp: c.lp })),
-      ms, calls, promptTokens,
+      ms, calls, promptTokens, colPromptN,
     };
   }
 
