@@ -106,7 +106,7 @@ def main():
     model, cfg, tok = load_ckpt(args.ckpt, args.device)
     L = len(model.blocks)
     move_ids = [tok.token_to_id("Ġ" + m) for m in tiles.MOVES]
-    legal4 = lambda it: all(v is not None for v in it["values"])
+    legal4 = lambda it: ": -" not in it["context"]  # every move changes the board
     rng = random.Random(16)
     train = rng.sample([it for it in itertools.islice(iter_set(args.train_set), 200_000) if legal4(it)], args.n_train)
     pool = [it for it in iter_set(args.set) if legal4(it)]  # about 2700 held-out positions
