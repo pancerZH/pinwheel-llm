@@ -133,11 +133,18 @@ def main():
     ap.add_argument("--n_train", type=int, default=4000)
     ap.add_argument("--n_test", type=int, default=1000)
     ap.add_argument("--top", type=int, default=8)
+    ap.add_argument("--zero_rope", action="store_true",
+                    help="zero the q_norm and k_norm gains of rotary dims 0 and 32 in layers 0 and 1 first")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     ap.add_argument("--out", default="")
     args = ap.parse_args()
 
     model, cfg, tok = load_ckpt(args.ckpt, args.device)
+    if args.zero_rope:  # the highest-frequency rotary pair, which the layer 0-1 neighbour heads need
+        with torch.no_grad():
+            for l in (0, 1):
+                for qk in ("q_norm", "k_norm"):
+                    getattr(model.blocks[l].attn, qk).weight[[0, 32]] = 0.0
     rng = random.Random(0)
     train = rng.sample(list(iter_set(args.train_set)), args.n_train)
     test = rng.sample(list(iter_set(args.test_set)), args.n_test)
