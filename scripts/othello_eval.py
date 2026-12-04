@@ -113,8 +113,14 @@ def make_openings(n: int, open_plies: int, seen: set[tuple[int, int]]) -> list[t
     return openings
 
 
+def context(me: int, opp: int, show_legal: bool, fmt: str) -> str:
+    """The prompt's board text: marked or raw, or one of othello.PROMPT_FORMATS (raw boards only)."""
+    return othello.board_text(me, opp, show_legal=show_legal) if fmt == "plain" else othello.prompt_text(me, opp, fmt)
+
+
 @torch.inference_mode()
-def legal_logprobs(model, tok, boards: list[tuple[int, int]], show_legal: bool, batch_size: int) -> list[dict[int, float]]:
+def legal_logprobs(model, tok, boards: list[tuple[int, int]], show_legal: bool, batch_size: int,
+                   fmt: str = "plain") -> list[dict[int, float]]:
     """For each board, the joint log-prob of the column and row tokens of every legal move."""
     col_ids = [answer_ids(tok, f"{c}1")[0] for c in othello.COLS]
     row_ids = [answer_ids(tok, f"a{r}")[1] for r in othello.ROWS]
@@ -125,7 +131,7 @@ def legal_logprobs(model, tok, boards: list[tuple[int, int]], show_legal: bool, 
     seqs, owners = [], []
     legal = [othello.mask_to_sqs(othello.legal_moves(me, opp)) for me, opp in boards]
     for i, (me, opp) in enumerate(boards):
-        prompt = prompt_ids(tok, othello.board_text(me, opp, show_legal=show_legal), othello.QUESTION)
+        prompt = prompt_ids(tok, context(me, opp, show_legal, fmt), othello.QUESTION)
         for c in sorted({sq & 7 for sq in legal[i]}):
             seqs.append(prompt + [col_ids[c]])
             owners.append((i, c))
@@ -155,7 +161,8 @@ def best_scored(scores: dict[int, float]) -> int:
     return max(sorted(scores, key=othello.sq_name), key=scores.get)
 
 
-def model_player(model, tok, show_legal: bool, decode: str, batch_size: int, canon: bool = False, sym: bool = False):
+def model_player(model, tok, show_legal: bool, decode: str, batch_size: int, canon: bool = False, sym: bool = False,
+                 fmt: str = "plain"):
     """A player: list of (me, opp) boards -> list of chosen squares (None if the answer is not a coordinate).
 
     canon: the model was trained on canonical boards, so it reads each board in its canonical orientation and its
@@ -163,8 +170,7 @@ def model_player(model, tok, show_legal: bool, decode: str, batch_size: int, can
     """
 
     def free(boards):
-        prompts = [prompt_ids(tok, othello.board_text(me, opp, show_legal=show_legal), othello.QUESTION)
-                   for me, opp in boards]
+        prompts = [prompt_ids(tok, context(me, opp, show_legal, fmt), othello.QUESTION) for me, opp in boards]
         preds = greedy_answers(model, tok, prompts, batch_size=batch_size, max_new_tokens=MAX_NEW_TOKENS)
         return [othello.parse_move(p) for p in preds]
 
@@ -173,7 +179,7 @@ def model_player(model, tok, show_legal: bool, decode: str, batch_size: int, can
         totals = [dict.fromkeys(othello.mask_to_sqs(othello.legal_moves(me, opp)), 0.0) for me, opp in boards]
         for t in frames:
             turned = [(othello.transform(me, t), othello.transform(opp, t)) for me, opp in boards]
-            for total, scores in zip(totals, legal_logprobs(model, tok, turned, show_legal, batch_size)):
+            for total, scores in zip(totals, legal_logprobs(model, tok, turned, show_legal, batch_size, fmt)):
                 for sq, lp in scores.items():
                     total[othello.SYM_INV_SQ[t][sq]] += lp
         return [best_scored(total) for total in totals]
@@ -397,6 +403,8 @@ def main():
     ap.add_argument("--decode", choices=("free", "masked"), default="free",
                     help="free generation (illegal = loss) or the best legal move by log-prob")
     ap.add_argument("--canon", action="store_true", help="the model reads boards in canonical orientation (canon data)")
+    ap.add_argument("--format", default="plain", choices=othello.PROMPT_FORMATS,
+                    help="prompt format of the stage 11 format test (with --raw)")
     ap.add_argument("--sym", action="store_true", help="with --decode masked: sum log-probs over 4 board orientations")
     ap.add_argument("--games", type=int, default=472, help="games per ladder opponent (even: openings x 2 colors)")
     ap.add_argument("--open_plies", type=int, default=8, help="random plies before each ladder game")
@@ -416,6 +424,8 @@ def main():
         ap.error("provide a checkpoint path or --compare A B")
     if args.sym and (args.decode != "masked" or args.canon):
         ap.error("--sym needs --decode masked and no --canon")
+    if args.format != "plain" and not args.raw:
+        ap.error("--format needs --raw")
 
     t0 = time.time()
     show_legal = not args.raw
@@ -425,9 +435,9 @@ def main():
         mode = args.ckpt
     else:
         model, tok = load_model(args.ckpt, args.device)
-        player = model_player(model, tok, show_legal, args.decode, args.batch_size, args.canon, args.sym)
+        player = model_player(model, tok, show_legal, args.decode, args.batch_size, args.canon, args.sym, args.format)
         board = "canonical" if args.canon else ("marked *" if show_legal else "raw")
-        mode = f"{board}, {args.decode} decoding{' + 4-way symmetry' if args.sym else ''}"
+        mode = f"{board}{'' if args.format == 'plain' else ' + ' + args.format}, {args.decode} decoding{' + 4-way symmetry' if args.sym else ''}"
     seen = load_train_boards(args.train_file)
     openings = make_openings(args.games // 2, args.open_plies, seen)
     opponents = [x.strip() for x in args.opponents.split(",") if x.strip()]
@@ -465,6 +475,7 @@ def main():
         "show_legal": show_legal,
         "decode": args.decode,
         "canon": args.canon,
+        "format": args.format,
         "sym": args.sym,
         "open_plies": args.open_plies,
         "train_file": args.train_file,

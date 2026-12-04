@@ -202,6 +202,31 @@ def board_text(me: int, opp: int, show_legal: bool = True) -> str:
     return "\n".join(lines)
 
 
+PROMPT_FORMATS = ("plain", "double", "moves", "flips")
+
+
+def prompt_text(me: int, opp: int, fmt: str = "plain") -> str:
+    """The raw board, and for the stage 11 format test more after it.
+
+    plain: the board alone. double: the board written twice, so that in the second copy every cell's token comes after
+    the whole board and can see all eight directions (under the causal mask a line's legality is otherwise computable
+    only at its later end in the text). moves: then the legal moves in reading order. flips: then each legal move with
+    the discs it turns, a one-step lookahead as compact as the board allows (the board after a move follows from it).
+    """
+    board = board_text(me, opp, show_legal=False)
+    if fmt == "plain":
+        return board
+    if fmt == "double":
+        return f"{board}\n{board}"
+    legal = mask_to_sqs(legal_moves(me, opp))
+    if fmt == "moves":
+        return f"{board}\nMoves: {' '.join(sq_name(sq) for sq in legal)}"
+    if fmt == "flips":
+        lines = [f"{sq_name(sq)}: {' '.join(sq_name(f) for f in mask_to_sqs(flips(me, opp, sq)))}" for sq in legal]
+        return board + "\n" + "\n".join(lines)
+    raise ValueError(f"unknown prompt format {fmt!r}")
+
+
 class OthelloEngine:
     """Reusable C alpha-beta + exact endgame solver (one instance per worker process)."""
 
