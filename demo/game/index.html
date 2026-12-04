@@ -974,7 +974,7 @@
               <span class="m-size">31.5 MB</span>
             </div>
             <div class="m-desc" data-i18n="q4_desc">更快更小，默认推荐</div>
-            <div class="m-stat" data-i18n="q4_stat">9c 四任务同一权重</div>
+            <div class="m-stat" data-i18n="q4_stat">10e 五任务同一权重</div>
           </label>
 
           <label class="model-opt" data-model="q8_0">
@@ -984,7 +984,7 @@
               <span class="m-size">54.2 MB</span>
             </div>
             <div class="m-desc" data-i18n="q8_desc">8 位量化，几乎无损</div>
-            <div class="m-stat" data-i18n="q8_stat">9c 四任务同一权重</div>
+            <div class="m-stat" data-i18n="q8_stat">10e 五任务同一权重</div>
           </label>
         </div>
 
@@ -1003,19 +1003,19 @@
 
   <footer>
     <div>
-      <h3 data-i18n="about_title">关于这个 50M 四元共存模型</h3>
+      <h3 data-i18n="about_title">关于这个 50M 五元共存模型</h3>
       <p data-i18n="about_p1">
-        底座是 <a href="https://github.com/pancerZH/pinwheel-llm">pinwheel-llm</a> 从零预训练的 50.7M 参数 Llama 式英文语言模型（10 层、宽 640、QK-Norm、tied embeddings），再通过多流联合微调（<code>9c-quad-fresh</code>）同时学习 468 万条 2048 前瞻决策、30 万盘 8 阶段 CFOP 魔方、16 万局 9×9 扫雷（261 万步精确约束与概率决策）以及英文预训练复习语料。<b>上方切换不同游戏始终调用浏览器内存中的同一份 50M 权重</b>，无需重新加载，且全部推理均在本地 GPU/CPU 上经 WebAssembly（<a href="https://github.com/ngxson/wllama">wllama</a> / llama.cpp）完成，不上传任何数据。
+        底座是 <a href="https://github.com/pancerZH/pinwheel-llm">pinwheel-llm</a> 从零预训练的 50.7M 参数 Llama 式英文语言模型（10 层、宽 640、QK-Norm、tied embeddings），再通过多流联合微调（<code>10e-quint-canon-120k</code>）同时学习 468 万条 2048 前瞻决策、30 万盘 8 阶段 CFOP 魔方、16 万局 9×9 扫雷（261 万步精确约束与概率决策）、12 万局 8×8 黑白棋（477 万步，深度 6 搜索加 12 空精确残局的老师，棋盘统一转到规范朝向）以及英文预训练复习语料。<b>上方切换不同游戏始终调用浏览器内存中的同一份 50M 权重</b>，无需重新加载，且全部推理均在本地 GPU/CPU 上经 WebAssembly（<a href="https://github.com/ngxson/wllama">wllama</a> / llama.cpp）完成，不上传任何数据。
       </p>
       <p data-i18n="about_p2">
         权重下载：<a href="models/pinwheel-50m-game-q4_0.gguf">q4_0 (31.5 MB)</a> ·
         <a href="models/pinwheel-50m-game-q8_0.gguf">q8_0 (54.2 MB)</a>（Apache-2.0）。
-        预训练数据：FineWeb-Edu、Cosmopedia v2、FineMath（ODC-By 1.0）；三款游戏数据均由本仓库模拟器与老师合成。wllama 与 coi-serviceworker 协议见 <a href="LICENSES.txt">LICENSES.txt</a>。
+        预训练数据：FineWeb-Edu、Cosmopedia v2、FineMath（ODC-By 1.0）；四款游戏数据均由本仓库模拟器与老师合成。wllama 与 coi-serviceworker 协议见 <a href="LICENSES.txt">LICENSES.txt</a>。
       </p>
     </div>
 
     <div>
-      <h3 data-i18n="bench_title">四任务共存实测（9c-quad-fresh, bf16）</h3>
+      <h3 data-i18n="bench_title">五任务共存实测（10e-quint-canon-120k, bf16）</h3>
       <table class="bench-table">
         <thead>
           <tr>
@@ -1027,7 +1027,7 @@
         <tbody>
           <tr>
             <td>2048</td>
-            <td data-i18n="b_2048">90.2% · 均分 54.4k</td>
+            <td data-i18n="b_2048">91.5% · 均分 55.1k</td>
             <td data-i18n="b_2048_ref">4096 55.3% (1,200 局)</td>
           </tr>
           <tr>
@@ -1037,13 +1037,18 @@
           </tr>
           <tr>
             <td data-i18n="t_mines">9×9 扫雷</td>
-            <td data-i18n="b_mines">93.1% 胜率</td>
+            <td data-i18n="b_mines">93.0% 胜率</td>
             <td data-i18n="b_mines_ref">精确老师上限 95.3%</td>
           </tr>
           <tr>
+            <td data-i18n="t_othello">黑白棋</td>
+            <td data-i18n="b_othello">对 ab4 40.3%</td>
+            <td data-i18n="b_othello_ref">对 ab2 76.5% · 472 局</td>
+          </tr>
+          <tr>
             <td data-i18n="t_lang">英语语言</td>
-            <td>BPB 1.1277</td>
-            <td data-i18n="b_lang_ref">HellaSwag 28.3% · 零串台</td>
+            <td>BPB 1.1387</td>
+            <td data-i18n="b_lang_ref">HellaSwag 28.1% · 零串台</td>
           </tr>
         </tbody>
       </table>
@@ -1059,7 +1064,7 @@ import { createMinesGame } from './game-mines.js';
 import { createOthelloGame } from './game-othello.js';
 
 const N_CTX = 256;
-const MODEL_VER = '9c-quad';
+const MODEL_VER = '10e-quint';
 
 const SHELL_I18N = {
   zh: {
@@ -1069,19 +1074,20 @@ const SHELL_I18N = {
     light: '浅色', dark: '深色',
     model_title: '共享 50M 模型权重（切换游戏无需重载）',
     q4_desc: '更快更小，默认推荐',
-    q4_stat: '9c 四任务同一权重',
+    q4_stat: '10e 五任务同一权重',
     q8_desc: '8 位量化，几乎无损',
-    q8_stat: '9c 四任务同一权重',
+    q8_stat: '10e 五任务同一权重',
     status_idle: '首次点击任意游戏的「自动玩」或「走一步」时按需下载并缓存在浏览器',
-    about_title: '关于这个 50M 四元共存模型',
-    about_p1: '底座是 <a href="https://github.com/pancerZH/pinwheel-llm">pinwheel-llm</a> 从零预训练的 50.7M 参数 Llama 式英文语言模型（10 层、宽 640、QK-Norm、tied embeddings），再通过多流联合微调（<code>9c-quad-fresh</code>）同时学习 468 万条 2048 前瞻决策、30 万盘 8 阶段 CFOP 魔方、16 万局 9×9 扫雷（261 万步精确约束与概率决策）以及英文预训练复习语料。<b>上方切换不同游戏始终调用浏览器内存中的同一份 50M 权重</b>，无需重新加载，且全部推理均在本地 GPU/CPU 上经 WebAssembly（<a href="https://github.com/ngxson/wllama">wllama</a> / llama.cpp）完成，不上传任何数据。',
-    about_p2: '权重下载：<a href="models/pinwheel-50m-game-q4_0.gguf">q4_0 (31.5 MB)</a> · <a href="models/pinwheel-50m-game-q8_0.gguf">q8_0 (54.2 MB)</a>（Apache-2.0）。预训练数据：FineWeb-Edu、Cosmopedia v2、FineMath（ODC-By 1.0）；三款游戏数据均由本仓库模拟器与老师合成。wllama 与 coi-serviceworker 协议见 <a href="LICENSES.txt">LICENSES.txt</a>。',
-    bench_title: '四任务共存实测（9c-quad-fresh, bf16）',
+    about_title: '关于这个 50M 五元共存模型',
+    about_p1: '底座是 <a href="https://github.com/pancerZH/pinwheel-llm">pinwheel-llm</a> 从零预训练的 50.7M 参数 Llama 式英文语言模型（10 层、宽 640、QK-Norm、tied embeddings），再通过多流联合微调（<code>10e-quint-canon-120k</code>）同时学习 468 万条 2048 前瞻决策、30 万盘 8 阶段 CFOP 魔方、16 万局 9×9 扫雷（261 万步精确约束与概率决策）、12 万局 8×8 黑白棋（477 万步，深度 6 搜索加 12 空精确残局的老师，棋盘统一转到规范朝向）以及英文预训练复习语料。<b>上方切换不同游戏始终调用浏览器内存中的同一份 50M 权重</b>，无需重新加载，且全部推理均在本地 GPU/CPU 上经 WebAssembly（<a href="https://github.com/ngxson/wllama">wllama</a> / llama.cpp）完成，不上传任何数据。',
+    about_p2: '权重下载：<a href="models/pinwheel-50m-game-q4_0.gguf">q4_0 (31.5 MB)</a> · <a href="models/pinwheel-50m-game-q8_0.gguf">q8_0 (54.2 MB)</a>（Apache-2.0）。预训练数据：FineWeb-Edu、Cosmopedia v2、FineMath（ODC-By 1.0）；四款游戏数据均由本仓库模拟器与老师合成。wllama 与 coi-serviceworker 协议见 <a href="LICENSES.txt">LICENSES.txt</a>。',
+    bench_title: '五任务共存实测（10e-quint-canon-120k, bf16）',
     th_task: '任务', th_metric: '核心指标', th_ref: '参考对照',
-    b_2048: '90.2% · 均分 54.4k', b_2048_ref: '4096 55.3% (1,200 局)',
+    b_2048: '91.5% · 均分 55.1k', b_2048_ref: '4096 55.3% (1,200 局)',
     t_cube: '3D 魔方', b_cube: '100.0% 一锤定音', b_cube_ref: '1,000/1,000 · 60.1 步',
-    t_mines: '9×9 扫雷', b_mines: '93.1% 胜率', b_mines_ref: '精确老师上限 95.3%',
-    t_lang: '英语语言', b_lang_ref: 'HellaSwag 28.3% · 零串台',
+    t_mines: '9×9 扫雷', b_mines: '93.0% 胜率', b_mines_ref: '精确老师上限 95.3%',
+    t_othello: '黑白棋', b_othello: '对 ab4 40.3%', b_othello_ref: '对 ab2 76.5% · 472 局',
+    t_lang: '英语语言', b_lang_ref: 'HellaSwag 28.1% · 零串台',
     downloading: (m, pct) => `正在下载 ${m}：${pct}%`,
     loading_wasm: (m) => `正在初始化 ${m}…`,
     fallback_cpu: (m) => `WebGPU 初始化失败，正在回退 WASM CPU 加载 ${m}…`,
@@ -1097,19 +1103,20 @@ const SHELL_I18N = {
     light: 'Light', dark: 'Dark',
     model_title: 'Shared 50M Weights (Zero Reload Across Games)',
     q4_desc: 'Smaller & faster (recommended)',
-    q4_stat: '9c 4-task unified checkpoint',
+    q4_stat: '10e 5-task unified checkpoint',
     q8_desc: '8-bit quantized, nearly lossless',
-    q8_stat: '9c 4-task unified checkpoint',
+    q8_stat: '10e 5-task unified checkpoint',
     status_idle: 'Downloaded on demand on first play in any game, then shared across all tabs',
-    about_title: 'About This 50M 4-Task Model',
-    about_p1: 'Built on a 50.7M Llama-style English LM trained from scratch in <a href="https://github.com/pancerZH/pinwheel-llm">pinwheel-llm</a> (10 layers, width 640, QK-Norm, tied embeddings), then jointly fine-tuned (<code>9c-quad-fresh</code>) on 4.68M 2048 lookahead decisions, 300k 8-stage CFOP cubes, 160k 9×9 Minesweeper games (2.61M exact CSP/probability steps), and English pretraining replay. <b>Switching games above reuses the exact same 50M weights already loaded in memory</b>, running 100% locally via WebAssembly (<a href="https://github.com/ngxson/wllama">wllama</a> / llama.cpp).',
-    about_p2: 'Weights: <a href="models/pinwheel-50m-game-q4_0.gguf">q4_0 (31.5 MB)</a> · <a href="models/pinwheel-50m-game-q8_0.gguf">q8_0 (54.2 MB)</a> (Apache-2.0). Pretrained on FineWeb-Edu, Cosmopedia v2, FineMath (ODC-By 1.0); all three game datasets generated by our simulators and teachers. Third-party licenses in <a href="LICENSES.txt">LICENSES.txt</a>.',
-    bench_title: '4-Task Coexistence Eval (9c-quad-fresh, bf16)',
+    about_title: 'About This 50M 5-Task Model',
+    about_p1: 'Built on a 50.7M Llama-style English LM trained from scratch in <a href="https://github.com/pancerZH/pinwheel-llm">pinwheel-llm</a> (10 layers, width 640, QK-Norm, tied embeddings), then jointly fine-tuned (<code>10e-quint-canon-120k</code>) on 4.68M 2048 lookahead decisions, 300k 8-stage CFOP cubes, 160k 9×9 Minesweeper games (2.61M exact CSP/probability steps), 120k 8×8 Othello games (4.77M moves from a depth-6 search teacher with exact endgames from 12 empties, boards in a canonical orientation), and English pretraining replay. <b>Switching games above reuses the exact same 50M weights already loaded in memory</b>, running 100% locally via WebAssembly (<a href="https://github.com/ngxson/wllama">wllama</a> / llama.cpp).',
+    about_p2: 'Weights: <a href="models/pinwheel-50m-game-q4_0.gguf">q4_0 (31.5 MB)</a> · <a href="models/pinwheel-50m-game-q8_0.gguf">q8_0 (54.2 MB)</a> (Apache-2.0). Pretrained on FineWeb-Edu, Cosmopedia v2, FineMath (ODC-By 1.0); all four game datasets generated by our simulators and teachers. Third-party licenses in <a href="LICENSES.txt">LICENSES.txt</a>.',
+    bench_title: '5-Task Coexistence Eval (10e-quint-canon-120k, bf16)',
     th_task: 'Task', th_metric: 'Key Metric', th_ref: 'Reference',
-    b_2048: '90.2% · 54.4k mean', b_2048_ref: '4096 55.3% (1,200 games)',
+    b_2048: '91.5% · 55.1k mean', b_2048_ref: '4096 55.3% (1,200 games)',
     t_cube: '3D Cube', b_cube: '100.0% 1-shot', b_cube_ref: '1,000/1,000 · 60.1 HTM',
-    t_mines: '9×9 Mines', b_mines: '93.1% win rate', b_mines_ref: 'Exact teacher 95.3%',
-    t_lang: 'English LM', b_lang_ref: 'HellaSwag 28.3% · 0 leak',
+    t_mines: '9×9 Mines', b_mines: '93.0% win rate', b_mines_ref: 'Exact teacher 95.3%',
+    t_othello: 'Othello', b_othello: '40.3% vs ab4', b_othello_ref: '76.5% vs ab2 · 472 games',
+    t_lang: 'English LM', b_lang_ref: 'HellaSwag 28.1% · 0 leak',
     downloading: (m, pct) => `Downloading ${m}: ${pct}%`,
     loading_wasm: (m) => `Initializing ${m}…`,
     fallback_cpu: (m) => `WebGPU failed, falling back to WASM CPU for ${m}…`,

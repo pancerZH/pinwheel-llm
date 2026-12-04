@@ -474,8 +474,8 @@ export function createMinesGame(host) {
     id: 'mines',
     iconSvg: ICON_SVG,
     meta: {
-      zh: { title: '9×9 扫雷', sub: '10 雷 · 93.1% 胜率' },
-      en: { title: '9×9 Mines', sub: '10 mines · 93.1% win' },
+      zh: { title: '9×9 扫雷', sub: '10 雷 · 93.0% 胜率' },
+      en: { title: '9×9 Mines', sub: '10 mines · 93.0% win' },
     },
     mount(sPane, tPane, iPane) {
       stageRoot = sPane;
