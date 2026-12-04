@@ -109,7 +109,7 @@ footer{color:var(--mute);font-size:14px}
 </div>
 </div></header>
 
-<nav class="scroll" aria-label="章节"><a href="#behaviour">行为</a><a href="#neurons">方向神经元</a><a href="#readers">读出头</a><a href="#gates">L9 门</a><a href="#chain">端到端</a><a href="#turn">翻转棋盘</a><a href="#mines">扫雷</a><a href="#limits">冗余与局限</a></nav>
+<nav class="scroll" aria-label="章节"><a href="#behaviour">行为</a><a href="#neurons">方向神经元</a><a href="#readers">读出头</a><a href="#gates">L9 门</a><a href="#chain">端到端</a><a href="#turn">翻转棋盘</a><a href="#mines">扫雷</a><a href="#tiles">2048</a><a href="#cube">魔方</a><a href="#four">四个游戏</a><a href="#limits">冗余与局限</a></nav>
 
 <section class="band sec" id="behaviour"><div class="wrap two">
  <div>
@@ -266,6 +266,74 @@ footer{color:var(--mute);font-size:14px}
  </div>
 </div></section>
 
+<section class="band sec" id="tiles"><div class="wrap two">
+ <div>
+  <h2>2048：没有要推的东西，只剩比较</h2>
+  <p>2048 的提示把四个走法（上、下、左、右）各自走完后的盘面依次写出来，模型只需在四个现成的盘面里挑一个。没有哪条信息要等到后面的 token 才能拼出来。</p>
+  <ul class="tight">
+   <li><strong>逐块评估，最后才比较。</strong>"这一步是老师的选择"在每块里逐行变清楚（AUROC 0.72 → 0.93）；答案位置的四选一探针到 L6 还只有 0.52，L10 才到 0.82。</li>
+   <li><strong>块的总结写在块的末尾之后。</strong>答案位置读老师那块时换成另一局的 K/V，越靠后的行伤得越多；只换块后紧跟的 3 个 token，就和换掉整块（23 个 token）差不多。这仍是"较晚一端"。</li>
+   <li><strong>没有顺序偏差。</strong>把每局转成 8 个朝向，让老师那一步落在第 1 到第 4 块，选对的概率都是 0.82，一致率 0.87–0.88。所有结果都已写好，没有"远端"可言。</li>
+  </ul>
+  <p class="note">读出头的消融：10e 关掉 6 个最看老师块的头只降 0.04，与随机头组相当；10b 降 0.25，随机头组不超过 0.05。</p>
+ </div>
+ <div class="panel">
+  <h3>答案位置读老师那块时换掉的位置，log P(老师) 的下降</h3>
+  <div class="lg"><span><i style="background:var(--rand)"></i>块内的行与标签</span><span><i style="background:var(--far)"></i>块后紧跟的 3 个 token</span><span><i style="background:var(--mute)"></i>整块</span></div>
+  <div class="rows" id="tilesrows"></div>
+  <div class="axis"><span>0</span><span>−1.4</span></div>
+  <p class="note">四步都合法的留出局面 2000 个；所有 L1–L9 的头一起换，来源是另一局同版式的提示。每行上为 10e，下为 10b。</p>
+ </div>
+</div></section>
+
+<section class="band sec" id="cube"><div class="wrap two">
+ <div>
+  <h2>魔方：棱块守先后，角块看白色那面</h2>
+  <p>魔方的提示按面（U R F D L B）列出 54 张贴纸，一个块的两三张贴纸分在不同行，常隔十几个 token；单看一张只知道一种颜色。</p>
+  <ul class="tight">
+   <li><strong>棱块的身份只在后一张贴纸上。</strong>在随机打乱的魔方上，"这个棱块含白色"在前一张贴纸上是 0.50，在后一张上 L8 达到 0.985。比棋盘游戏晚得多（那里 L2–L4 就有），因为没有邻居头可借。</li>
+   <li><strong>读出也读后一张。</strong>给出第一步动作时，L9.1、L9.6、L9.8 看目标块最后一张贴纸；换掉棱块第 1 张贴纸的 K/V，在每个阶段、两个模型里都是 0，换第 2 张降 2.3–4.5。</li>
+   <li><strong>角块没有被拼成一个整体。</strong>在任何一张贴纸上，"这是哪个角块"的探针最多 0.49–0.52（猜中概率 0.25）。F2L 的答案直接读角块的白色贴纸，不管它在文本里排第几；侧面颜色的贴纸只起小作用。F2L 要知道的正是角块白色朝哪里，白色贴纸的位置直接给出这一点。</li>
+  </ul>
+ </div>
+ <div class="panel scroll">
+  <h3>魔方的关键数字</h3>
+  <table>
+   <thead><tr><th>测量</th><th>10e</th><th>10b</th></tr></thead>
+   <tbody>
+    <tr><td>棱块"含白色"探针，伙伴在后 / 在前</td><td class="k">0.50 / 0.985</td><td class="k">0.51 / 0.953</td></tr>
+    <tr><td>棱块身份探针（猜中 0.25），伙伴在后 / 在前</td><td>0.26 / 0.85</td><td>0.25 / 0.78</td></tr>
+    <tr><td>角块身份探针，最好的一组</td><td>0.49</td><td>0.52</td></tr>
+    <tr><td>L9 头看最后贴纸 / 较早贴纸 / 其他</td><td>0.15–0.29 / 0.01–0.08 / 0.002</td><td>0.13–0.23 / 0.01–0.07 / 0.003</td></tr>
+    <tr><td>Cross-1 换较早 / 最后的贴纸</td><td>−0.06 / −3.87</td><td>−0.02 / −2.75</td></tr>
+    <tr><td>F2L 换棱块第 1 / 第 2 张</td><td class="k">0.00 / −2.3 到 −4.5</td><td class="k">0.00 / −2.6 到 −3.4</td></tr>
+    <tr><td>F2L 换角块白色 / 侧色贴纸</td><td>−2.0 到 −5.0（排最前时多为 0）/ 0 到 −1.1</td><td>−1.1 到 −6.3 / −0.1 到 −0.9</td></tr>
+    <tr><td>换一张无关贴纸（对照）</td><td>0 到 −0.2</td><td>0 到 −0.1</td></tr>
+   </tbody>
+  </table>
+  <p class="note">数字为第一步动作的 log P 变化。探针只用 Cross-1 局面：后面阶段已还原的块待在原位，贴纸位置本身就会泄露身份。10e 中白色贴纸排在最前时只在 F2L-4 有作用，原因未明。</p>
+ </div>
+</div></section>
+
+<section class="band sec" id="four"><div class="wrap two">
+ <div>
+  <h2>四个游戏放在一起</h2>
+  <p>共同点来自因果掩码：一条信息只能在它的输入全部出现之后的 token 上算出，答案位置的 L7–L9 头再去那里读。差别在于信息要不要跨越文本顺序去拼。</p>
+  <p>当任务真正需要的是某一个特定 token（魔方角块的白色贴纸）时，模型直接读它，不再按先后顺序。</p>
+ </div>
+ <div class="panel scroll">
+  <table>
+   <thead><tr><th>游戏</th><th>信息在哪算出</th><th>错误或偏差</th></tr></thead>
+   <tbody>
+    <tr><td>黑白棋</td><td>线的较晚一端，L1–L6 方向神经元</td><td>集中在远端方向</td></tr>
+    <tr><td>扫雷</td><td>证明写完的那个数字块末尾</td><td>远端不安全概率高一个数量级</td></tr>
+    <tr><td>2048</td><td>每块的末尾之后，L8–L10 才比较</td><td>没有顺序偏差</td></tr>
+    <tr><td>魔方</td><td>棱块在后一张贴纸，L6–L8；角块读白色贴纸</td><td>未测</td></tr>
+   </tbody>
+  </table>
+ </div>
+</div></section>
+
 <section class="band sec" id="limits"><div class="wrap two">
  <div>
   <h2>结论成立，但电路冗余很大</h2>
@@ -284,7 +352,7 @@ footer{color:var(--mute);font-size:14px}
    <li>独立训练的 10b 复现了：行门编号、读头分工、双分离、端到端推动。</li>
    <li>一个收集均值的钩子曾把激活写回模型，已修复并重跑，数字基本不变。</li>
   </ul>
-  <p class="note">脚本在 <a href="https://github.com/pancerZH/pinwheel-llm/tree/main/scripts">pinwheel-llm</a> 的 <code>scripts/othello_*.py</code>；数字取自 2026-12-03 至 12-04 的运行。</p>
+  <p class="note">脚本在 <a href="https://github.com/pancerZH/pinwheel-llm/tree/main/scripts">pinwheel-llm</a> 的 <code>scripts/othello_*.py</code>、<code>mines_*.py</code>、<code>tiles_*.py</code>、<code>cube_*.py</code>；数字取自 2026-12-03 至 12-04 的运行。</p>
  </div>
 </div></section>
 
@@ -312,6 +380,10 @@ document.getElementById('dumb').innerHTML=gates.map(([n,id,a,b])=>{const x=Math.
 
 const chain=[["10e · L4",79.0,0.42,26.4,2.73,0.85],["10e · L6",70.8,0.38,13.7,2.39,0.35],["10b · L4",77.1,0.47,23.2,2.79,0.81]];
 document.getElementById('chainrows').innerHTML=chain.map(([n,g,f,gr,l,lr])=>`<tr><td>${n}</td><td class="k">+${g.toFixed(1)}</td><td>${f.toFixed(2)}</td><td>+${gr.toFixed(1)}</td><td class="k">+${l.toFixed(2)}</td><td>+${lr.toFixed(2)}</td></tr>`).join('');
+
+const tl=[["第 1 行",-0.09,-0.07,0],["第 2 行",-0.22,-0.15,0],["第 3 行",-0.35,-0.26,0],["第 4 行",-0.68,-0.43,0],["块后 3 个",-1.33,-1.05,1],["整块",-1.35,-1.14,2],["本块标签",-0.06,-0.05,0]];
+const tc=["--rand","--far","--mute"];
+document.getElementById('tilesrows').innerHTML=tl.map(([n,a,b,c])=>[[n,a],["",b]].map(([m,v])=>`<div class="row"><span>${m}</span><div class="bar" style="width:${Math.abs(v)/1.4*100}%;background:var(${tc[c]})"></div><span class="v">−${Math.abs(v).toFixed(2)}</span></div>`).join('')).join('');
 
 /* board: own = black, opponent = white; T near f6 sealed by d4 up-left; T far c3 sealed by c5 below */
 const C=40,O=24,cx=c=>O+c*C+C/2,cy=r=>O+r*C+C/2,col=ch=>"abcdefgh".indexOf(ch);
