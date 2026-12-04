@@ -30,18 +30,24 @@ def random_boards(n, seed=0):
     return out
 
 
-def test_pairs_isolate_the_sealing_disc():
+@pytest.mark.parametrize("n_opp", [1, 2, 3])
+def test_pairs_isolate_the_sealing_disc(n_opp):
     rng = random.Random(1)
-    pairs = [q for b in random_boards(300) if (q := find_pair(*b, rng))]
-    assert len(pairs) > 50
+    pairs = [q for b in random_boards(300) if (q := find_pair(*b, rng, n_opp))]
+    assert len(pairs) > 20
     for q in pairs:
-        t, seal, (o1, o2) = q["t"], q["seal"], q["line"]
+        t, seal, line = q["t"], q["seal"], q["line"]
         (me, opp), (me_b, opp_b), (me_c, opp_c) = q["A"], q["B"], q["C"]
         assert othello.legal_moves(me, opp) >> t & 1
         assert not othello.legal_moves(me_b, opp_b) >> t & 1
         assert othello.legal_moves(me_c, opp_c) >> t & 1
         assert me ^ me_b == 1 << seal and opp == opp_b and me >> seal & 1
-        assert opp >> o1 & 1 and opp >> o2 & 1 and 2 * o1 == t + o2 and 2 * o2 == o1 + seal  # one straight line
+        assert len(line) == n_opp and all(opp >> o & 1 for o in line)
+        (r, c), (r1, c1) = divmod(t, 8), divmod(([*line, seal])[0], 8)
+        dr, dc = r1 - r, c1 - c  # one straight line of adjacent cells, in a direction that matches q["dir"]
+        assert max(abs(dr), abs(dc)) == 1
+        assert [*line, seal] == [(r + k * dr) * 8 + c + k * dc for k in range(1, n_opp + 2)]
+        assert q["dir"] == ("vertical" if dc == 0 else "horizontal" if dr == 0 else "diagonal")
         assert me ^ me_c == 1 << q["null"] and not on_a_line(q["null"], t)
         assert all(is_canonical(*b) for b in (q["A"], q["B"], q["C"]))
 
