@@ -133,10 +133,13 @@ def top_fraction(scores, frac):
     return mask.view_as(scores)
 
 
-def random_like(mask, seed):
-    """A mask with as many neurons as `mask`, chosen at random over the whole model."""
+def random_like(mask, seed, *, per_layer=False):
+    """Sample as many neurons as the mask, matching either the global count or every layer's count."""
+    g = torch.Generator().manual_seed(seed)
+    if per_layer:
+        return torch.stack([row[torch.randperm(row.numel(), generator=g)] for row in mask])
     flat = torch.zeros(mask.numel(), dtype=torch.bool)
-    flat[torch.randperm(mask.numel(), generator=torch.Generator().manual_seed(seed))[: int(mask.sum())]] = True
+    flat[torch.randperm(mask.numel(), generator=g)[: int(mask.sum())]] = True
     return flat.view_as(mask)
 
 

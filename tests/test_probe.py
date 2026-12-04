@@ -35,6 +35,16 @@ def test_probe_finds_nothing_in_random_labels():
     assert accuracy(probe, xt, rand(3000)).max() < 0.40  # chance is 1/3
 
 
+def test_constant_input_returns_finite_class_priors():
+    x = torch.full((7, 5), 0.1234567)
+    y = torch.tensor([[1, -100]] * 5 + [[0, 2]] * 2)
+    p = train_probe(x, y, 3, x, y)
+    assert p.steps == 0
+    assert torch.isfinite(p.logits(x)).all()
+    assert p.predict(x)[0].tolist() == [1, 2]
+    assert not p.direction(0, 1).any()
+
+
 def test_ignored_labels_and_f1():
     x, y = linear_data(3000, 0)
     xv, yv = linear_data(500, 1)

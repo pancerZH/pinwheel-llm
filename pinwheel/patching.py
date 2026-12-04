@@ -163,9 +163,10 @@ def measure(logits, r, r2, clean_logp=None):
 
 
 def effects(patched, clean, corrupt):
-    """Patching effects of one component from per-row metrics of the patched, clean and corrupted runs."""
-    mean = lambda m, k: m[k].mean().item()
-    out = {"ld": (mean(patched, "ld") - mean(corrupt, "ld")) / (mean(clean, "ld") - mean(corrupt, "ld")),
+    """Effects on the means. Normalized LD is undefined (None) when clean and corrupt have equal mean LD."""
+    mean = lambda m, k: m[k].double().mean().item()
+    gap = mean(clean, "ld") - mean(corrupt, "ld")
+    out = {"ld": (mean(patched, "ld") - mean(corrupt, "ld")) / gap if gap else None,
            "prob": mean(patched, "prob") - mean(corrupt, "prob")}
     if "kl" in patched:
         out["kl"] = mean(corrupt, "kl") - mean(patched, "kl")
@@ -192,7 +193,9 @@ def sweep(patcher, base, source, components, r, r2, batch_size=None):
         rows["clean"].append(measure(src_logits, r[sl], r2[sl], clean_logp))
         rows["corrupt"].append(measure(base_logits, r[sl], r2[sl], clean_logp))
         for c, comp in enumerate(components):
-            logits, _ = patcher.run(b, patch=comp, source=cache)
+            points = [(site, layer, head, pos[sl] if torch.is_tensor(pos) and pos.ndim else pos)
+                      for site, layer, head, pos in comp]
+            logits, _ = patcher.run(b, patch=points, source=cache)
             rows["patched"][c].append(measure(logits, r[sl], r2[sl], clean_logp))
     cat = lambda parts: {k: torch.cat([p[k].cpu() for p in parts]) for k in parts[0]}
     clean, corrupt = cat(rows["clean"]), cat(rows["corrupt"])
@@ -211,9 +214,18 @@ def bootstrap(res, draws=1000, k=2.0, seed=0):
     for m in res["patched"]:
         pt = res["patched"][m].double()[:, idx].mean(-1)  # (components, draws)
         cl, co = res["clean"][m].double()[idx].mean(-1), res["corrupt"][m].double()[idx].mean(-1)
-        e = {"ld": (pt - co) / (cl - co), "prob": pt - co, "kl": co - pt}[m]
+        e = co - pt if m == "kl" else pt - co
+        if m == "ld":
+            valid = cl != co
+            e = e[:, valid] / (cl - co)[valid]
+        count = e.size(1)
+        if not count:
+            out[m] = {key: [None] * len(pt) for key in ("se", "above", "below")}
+            out[m]["valid_draws"] = 0
+            continue
         mu, sd = e.mean(0), e.std(0, unbiased=False)
-        out[m] = {"se": e.std(1).tolist(), "above": (e > mu + k * sd).double().mean(1).tolist(),
+        out[m] = {"valid_draws": count, "se": e.std(1).tolist() if count > 1 else [None] * len(pt),
+                  "above": (e > mu + k * sd).double().mean(1).tolist(),
                   "below": (e < mu - k * sd).double().mean(1).tolist()}
     return out
 
@@ -237,6 +249,8 @@ def significance(res, alpha=0.05, draws=10_000, seed=0):
 
 def detect(values, k=2.0):
     """Indices of components whose effect is more than k SD above / below the mean effect."""
+    if all(v is None for v in values):  # normalized LD has no clean-corrupt gap
+        return [], []
     v = torch.tensor(values, dtype=torch.float64)
     mu, sd = v.mean(), v.std(unbiased=False)
     return (torch.nonzero(v > mu + k * sd).flatten().tolist(), torch.nonzero(v < mu - k * sd).flatten().tolist())

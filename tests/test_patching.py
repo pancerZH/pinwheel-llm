@@ -236,6 +236,24 @@ def test_bootstrap():
         assert e == pytest.approx({k: v[i] for k, v in res["effects"].items()})
 
 
+def test_sweep_slices_per_prompt_positions_and_preserves_zero_gap_controls():
+    model, _ = pinwheel_model()
+    clean, corrupt = runs()
+    p = Patcher(model)
+    r, r2 = torch.arange(1, 6), torch.arange(6, 11)
+    comps = [[("resid", 0, None, torch.tensor([3, 5, 3, 3, 5]))]]
+    whole = sweep(p, corrupt, clean, comps, r, r2)
+    parts = sweep(p, corrupt, clean, comps, r, r2, batch_size=2)
+    for metric in whole["patched"]:
+        torch.testing.assert_close(parts["patched"][metric], whole["patched"][metric])
+    null = sweep(p, clean, clean, comps, r, r2, batch_size=2)
+    assert null["effects"] == {"ld": [None], "prob": [0.0], "kl": [0.0]}
+    assert detect(null["effects"]["ld"]) == ([], [])
+    boot = bootstrap(null, draws=12)
+    assert boot["ld"]["valid_draws"] == 0 and boot["ld"]["se"] == [None]
+    assert boot["kl"]["valid_draws"] == 12 and boot["kl"]["se"] == [0.0]
+
+
 def test_two_sd_rule_flags_noise_and_significance_does_not():
     """100 components that do nothing (per-row effects are pure noise around 0) and one that does: the 2-SD rule
     still flags some of the null ones, the paired significance test keeps only the real one."""

@@ -27,7 +27,7 @@ import numpy as np
 import torch
 
 from capacity_map import load_ckpt
-from capacity_map4 import TRAIN_SETS
+from capacity_map4 import DEV_SETS, TRAIN_SETS
 from pinwheel.crosscoder import Crosscoder, evaluate, latent_scaling, norm_scales, train
 from pinwheel.data import TokenData
 from pinwheel.qa import iter_set
@@ -66,7 +66,11 @@ class Activations:
         self.a, self.b, self.layer, self.device = a, b, layer, device
         self.pad, self.bos = tok.token_to_id("<|pad|>"), tok.token_to_id("<|bos|>")
         self.lang = TokenData(lang_dir)
-        self.games = {g: encode(tok, itertools.islice(iter_set(TRAIN_SETS[g]), n_examples)) for g in SOURCES[1:]}
+        self.games, self.fit_games = {}, {}
+        for g in SOURCES[1:]:
+            items = list(itertools.islice(iter_set(TRAIN_SETS[g]), n_examples))
+            self.fit_games[g] = {it["id"].split("-", 1)[0] for it in items}
+            self.games[g] = encode(tok, items)
         self.rng = np.random.default_rng(seed)
         np.random.seed(seed)  # TokenData.random_batch draws from the global generator
         torch.manual_seed(seed)
@@ -96,6 +100,43 @@ class Activations:
         src = torch.cat([p[1] for p in parts])
         perm = torch.randperm(len(src))
         return acts[perm], src[perm]
+
+    def held_out(self, tok, n_tokens):
+        """Evaluate once on validation text and disjoint dev games, without resampling examples."""
+        parts = []
+        rng = np.random.default_rng(0)  # the same held-out sample for different training seeds and step counts
+
+        def collect(source, batches, quota):
+            remaining = quota
+            for x in batches:
+                acts, src = self._one(x, source)
+                if len(src) > remaining:
+                    keep = rng.choice(len(src), remaining, replace=False)
+                    acts, src = acts[keep], src[keep]
+                parts.append((acts, src))
+                remaining -= len(src)
+                if remaining == 0:
+                    break
+            if remaining == quota:
+                raise ValueError(f"no usable held-out tokens for {source}")
+
+        if n_tokens < 2 * len(self.games):
+            raise ValueError("evaluation needs tokens from language and each game")
+        lang_quota = n_tokens // 2
+        batch = min(32, (lang_quota + 255) // 256)
+        windows = self.lang.val_batches(batch, 256, (lang_quota + batch) * 256, self.device)
+        collect("lang", (x for x, _, _ in windows), lang_quota)
+        per_game, extra = divmod(n_tokens - lang_quota, len(self.games))
+        for i, g in enumerate(SOURCES[1:]):
+            items = [it for it in iter_set(DEV_SETS[g]) if it["id"].split("-", 1)[0] not in self.fit_games[g]]
+            if not items:
+                raise ValueError(f"{g}: no dev games disjoint from the training sample")
+            ex = encode(tok, items)
+            rows = rng.permutation(len(ex))
+            batches = (collate(ex, rows[start:start + 64].tolist(), self.pad, self.device)[0]
+                       for start in range(0, len(rows), 64))
+            collect(g, batches, per_game + (i < extra))
+        return torch.cat([a for a, _ in parts]), torch.cat([src for _, src in parts])
 
 
 def main():
@@ -144,7 +185,8 @@ def main():
     cc = Crosscoder(2, cfg.d_model, args.latents, seed=args.seed, k=args.k, init_norm=args.init_norm).to(args.device)
     train(cc, batches(), args.steps, args.lam, args.lr, log_every=1000)
 
-    acts, src = data.refill(args.eval_tokens)
+    del first
+    acts, src = data.held_out(tok, args.eval_tokens)
     acts = acts / scales[:, None]
     st = evaluate(cc, acts)
     live = (st["fire_rate"] > 0).to(args.device)
@@ -201,7 +243,9 @@ def main():
           f"{Path(args.model_b).stem}-L{args.layer}-{f'k{args.k}' if args.k else f'l1-{args.lam:g}'}"
     torch.save({"state": cc.state_dict(), "scales": scales.cpu(), "args": vars(args)}, out / f"{tag}.pt")
     (out / f"{tag}.json").write_text(json.dumps({
-        "args": vars(args), "fvu": st["fvu"], "l0": st["l0"], "dead": st["dead"], "rel_hist": hist,
+        "args": vars(args), "eval_sets": {"lang": "val.bin", **DEV_SETS},
+        "eval_tokens": dict(zip(SOURCES, tokens_per_source.long().tolist())),
+        "fvu": st["fvu"], "l0": st["l0"], "dead": st["dead"], "rel_hist": hist,
         "shared_cos_quantiles": q, "groups": summary, "latent_scaling": scaling, "share": share.tolist(),
         "relative_norm": cc.relative_norm().cpu().tolist(), "fire_rate": st["fire_rate"].tolist()}, indent=1))
 

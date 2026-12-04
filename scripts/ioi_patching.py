@@ -177,6 +177,12 @@ def main():
             cell["bootstrap"], cell["significance"] = boot, sig
             index = {label(i, p.n_head): i for i in range(len(comps))}
             for metric in ("ld", "prob", "kl"):
+                if all(v is None for v in res["effects"][metric]):
+                    line = f"    {metric}: undefined (zero clean-corrupt gap)"
+                    cell["detected"][metric] = None
+                    report.append(line)
+                    print(line, flush=True)
+                    continue
                 pos_i, neg_i = detect(res["effects"][metric])
                 ours = ({label(i, p.n_head) for i in pos_i}, {label(i, p.n_head) for i in neg_i})
                 paper = tuple(set(s.split()) for s in PAPER[(target, method, metric)])

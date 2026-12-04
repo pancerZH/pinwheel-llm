@@ -102,6 +102,12 @@ def test_selection_and_overlap():
     assert top_fraction(scores, 0.5).sum() == 4
     rnd = random_like(top, seed=0)
     assert rnd.sum() == top.sum() and torch.equal(rnd, random_like(top, seed=0))
+    mask = torch.zeros(4, 20, dtype=torch.bool)
+    for row, n in zip(mask, [0, 3, 12, 20]):
+        row[:n] = True
+    matched = random_like(mask, seed=0, per_layer=True)
+    assert torch.equal(matched.sum(1), mask.sum(1)) and not torch.equal(matched, mask)
+    assert torch.equal(matched, random_like(mask, seed=0, per_layer=True))
     a = torch.tensor([True, True, False, False])
     b = torch.tensor([False, True, True, False])
     assert jaccard(a, b) == pytest.approx(1 / 3)

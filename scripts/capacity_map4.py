@@ -47,6 +47,7 @@ from capacity_map import (
 )
 
 GAMES = {"tiles": "2048", "cube": "Cube", "mines": "Mines", "othello": "Othello"}
+DEV_SETS = {"tiles": "tiles-dev-after", "cube": "cube8-dev", "mines": "mines-dev", "othello": "othello-canon-dev"}
 TRAIN_SETS = {"tiles": "tiles-train-fresh-after", "cube": "cube8-train-300k", "mines": "mines-train-160k",
               "othello": "othello-canon-train-60k"}
 LABELS = {"lang": "Lang", **GAMES}

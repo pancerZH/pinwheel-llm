@@ -24,9 +24,10 @@ the base model (about 0.65), so those baselines are printed too.
 """
 
 import argparse
-import itertools
+from collections import defaultdict
 import json
 from pathlib import Path
+import random
 
 import torch
 
@@ -35,10 +36,90 @@ from pinwheel.model import GPT
 from pinwheel.othello import legal_moves
 from pinwheel.patching import Patcher, Run
 from pinwheel.probe import accuracy, f1, majority, train_probe
-from pinwheel.qa import iter_set
+from pinwheel.qa import QA_DIR
 from pinwheel.sft import encode
 
 COLS, ROWS = "abcdefgh", "12345678"
+
+
+def game_id(item):
+    return item["id"].split("-", 1)[0]
+
+
+def spread_sample(groups, n, rng):
+    """Take one random position per game before taking a second position from any game."""
+    active = list(groups)
+    for rows in active:
+        rng.shuffle(rows)
+    chosen = []
+    while active and len(chosen) < n:
+        rng.shuffle(active)
+        chosen.extend(rows.pop() for rows in active[:n - len(chosen)])
+        active = [rows for rows in active if rows]
+    return chosen
+
+
+def sample_boards(path, n, rng, *, n_val=0, exclude=()):
+    """Index offsets so sampling across all games does not require keeping a whole training file in RAM."""
+    groups = defaultdict(list)
+    with path.open("rb") as f:
+        offset = 0
+        for line in f:
+            game = game_id(json.loads(line))
+            if game not in exclude:
+                groups[game].append(offset)
+            offset += len(line)
+        games = list(groups.values())
+        rng.shuffle(games)
+        cut = 0
+        if n_val:
+            # Divide games roughly in proportion to the requested counts, with enough positions on both sides.
+            target = round(len(games) * n_val / (n + n_val))
+            left, total = 0, sum(map(len, games))
+            for rows in games:
+                if left >= n_val and (cut >= target or total - left - len(rows) < n):
+                    break
+                left += len(rows)
+                cut += 1
+            if left < n_val or total - left < n:
+                raise ValueError("insufficient disjoint games for the requested probe fit and validation sizes")
+        def read(offsets):
+            items = []
+            for pos in offsets:
+                f.seek(pos)
+                items.append(json.loads(f.readline()))
+            return items
+        return read(spread_sample(games[cut:], n, rng)), read(spread_sample(games[:cut], n_val, rng))
+
+
+def bootstrap_weights(games, draws=1000):
+    """Row multiplicities in bootstrap samples of whole games, reused for paired metrics."""
+    ids = {game: i for i, game in enumerate(sorted(set(games)))}
+    n = len(ids)
+    if n < 2:
+        return None
+    picks = torch.randint(n, (draws, n), generator=torch.Generator().manual_seed(0))
+    counts = torch.zeros(draws, n).scatter_add_(1, picks, torch.ones_like(picks, dtype=torch.float))
+    return counts[:, [ids[g] for g in games]]
+
+
+def mean_ci(weights, values):
+    if weights is None:
+        return None
+    means = (weights @ values.detach().float().cpu()) / weights.sum(1)
+    return torch.quantile(means, torch.tensor([0.025, 0.975])).tolist()
+
+
+def legal_scores(pred, true, weights):
+    tp = (pred & true).float()
+    den = pred.float() + true.float()
+    hit = (pred == true).float().mean(1)
+    ci = None
+    if weights is not None:
+        draws = ((2 * (weights @ tp)) / (weights @ den).clamp(min=1)).mean(1)
+        ci = torch.quantile(draws, torch.tensor([0.025, 0.975])).tolist()
+    return {"legal_acc": hit.mean().item(), "legal_acc_ci95": mean_ci(weights, hit),
+            "legal_f1": (2 * tp.sum(0) / den.sum(0).clamp(min=1)).mean().item(), "legal_f1_ci95": ci}
 
 
 def boards(items):
@@ -115,29 +196,42 @@ def main():
     ap.add_argument("--steer_from", default="4,6,8")
     ap.add_argument("--alphas", default="0.25,0.5,1")
     ap.add_argument("--batch_size", type=int, default=64)
+    ap.add_argument("--probe_steps", type=int, default=50_000, help="maximum optimizer steps per probe")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     ap.add_argument("--out", default="")
     args = ap.parse_args()
     torch.manual_seed(0)
 
     model, cfg, tok = load_ckpt(args.ckpt, args.device)
-    train_items = list(itertools.islice(iter_set(args.train_set), args.n_train + args.n_val))
-    test_items = list(itertools.islice(iter_set(args.test_set), args.n_test))
+    if min(args.n_train, args.n_val, args.n_test, args.n_steer, args.probe_steps) < 1:
+        ap.error("probe sample counts and steps must be positive")
+    rng = random.Random(0)
+    test_items, _ = sample_boards(QA_DIR / f"{args.test_set}.jsonl", args.n_test, rng)
+    test_games = [game_id(it) for it in test_items]
+    fit_items, val_items = sample_boards(QA_DIR / f"{args.train_set}.jsonl", args.n_train, rng,
+                                         n_val=args.n_val, exclude=set(test_games))
+    train_items = fit_items + val_items
     tr_tok, te_tok = prompts(tok, train_items), prompts(tok, test_items)
     tr_boards, te_boards = boards(train_items), boards(test_items)
     tr_state, tr_legal = labels(tr_boards)
     te_state, te_legal = labels(te_boards)
-    seen = torch.tensor([b in set(tr_boards[: args.n_train]) for b in te_boards])  # position in the probe's training
+    fit_boards = set(tr_boards[: args.n_train])
+    seen = torch.tensor([b in fit_boards for b in te_boards])
     print(f"test boards also in the probe's training set: {int(seen.sum())}/{len(seen)}")
     n = args.n_train
     report = {"majority": {"state": majority(tr_state[:n], te_state).mean().item(),
                            "legal_acc": majority(tr_legal[:n], te_legal).mean().item()}}
+    report["games"] = {name: len(set(map(game_id, items))) for name, items in
+                       (("train", fit_items), ("val", val_items), ("test", test_items))}
+    report["probe_steps"] = args.probe_steps
+    test_weights = bootstrap_weights(test_games)
     print(f"majority baseline: state {report['majority']['state']:.3f} legal {report['majority']['legal_acc']:.3f}")
     # What legality a linear probe gets from the board itself, and from "empty and next to an opponent disc": a
     # probe on the model that does no better has shown only that the model holds the board, not that it computes
     # legal moves.
     onehot = lambda st: torch.nn.functional.one_hot(st, 3).flatten(1).float()
-    pb = train_probe(onehot(tr_state[:n]), tr_legal[:n], 2, onehot(tr_state[n:]), tr_legal[n:])
+    pb = train_probe(onehot(tr_state[:n]), tr_legal[:n], 2, onehot(tr_state[n:]), tr_legal[n:],
+                     max_steps=args.probe_steps)
     grid = torch.nn.functional.pad((te_state.view(-1, 1, 8, 8) == 2).float(), (1, 1, 1, 1))
     near = (torch.nn.functional.conv2d(grid, torch.ones(1, 1, 3, 3)).view(-1, 64) > 0) & (te_state == 0)
     tp, fp, fn = (near & (te_legal == 1)).sum(0), (near & (te_legal == 0)).sum(0), (~near & (te_legal == 1)).sum(0)
@@ -160,13 +254,14 @@ def main():
         rows = []
         for layer in range(cfg.n_layer + 1):
             dv = lambda t: t.to(args.device)
-            fit = lambda y, k: train_probe(dv(xtr[:n, layer]), dv(y[:n]), k, dv(xtr[n:, layer]), dv(y[n:]))
+            fit = lambda y, k: train_probe(dv(xtr[:n, layer]), dv(y[:n]), k, dv(xtr[n:, layer]), dv(y[n:]),
+                                           max_steps=args.probe_steps)
             ps, pl = fit(tr_state, 3), fit(tr_legal, 2)
             hit = (ps.predict(dv(xte[:, layer])) == dv(te_state)).float().cpu()  # (N, 64)
-            row = {"layer": layer, "state": accuracy(ps, dv(xte[:, layer]), dv(te_state)).mean().item(),
+            row = {"layer": layer, "prior_only": ps.steps == 0, "state": hit.mean().item(),
+                   "state_ci95": mean_ci(test_weights, hit.mean(1)),
                    "state_unseen": hit[~seen].mean().item() if (~seen).any() else None,
-                   "legal_acc": accuracy(pl, dv(xte[:, layer]), dv(te_legal)).mean().item(),
-                   "legal_f1": f1(pl, dv(xte[:, layer]), dv(te_legal)).mean().item()}
+                   **legal_scores(pl.predict(dv(xte[:, layer])).cpu().bool(), te_legal.bool(), test_weights)}
             rows.append(row)
             if name == "model":
                 probes[layer] = pl
@@ -180,7 +275,17 @@ def main():
     p = Patcher(model)
     col_ids = [tok.token_to_id("Ġ" + c) for c in COLS]
     row_ids = [tok.token_to_id(r) for r in ROWS]
-    ok = torch.nonzero(((te_legal == 0) & (te_state == 0)).any(1)).flatten()[: args.n_steer]  # an illegal empty square
+    eligible = defaultdict(list)
+    for i in torch.nonzero(((te_legal == 0) & (te_state == 0)).any(1) & te_legal.any(1)).flatten().tolist():
+        eligible[test_games[i]].append(i)
+    ok = spread_sample(eligible.values(), args.n_steer, rng)
+    if not ok:
+        raise ValueError("no test board has both a legal move and an illegal empty square")
+    steer_games = [test_games[i] for i in ok]
+    report["games"]["steer"] = len(set(steer_games))
+    report["steer_boards"] = len(ok)
+    print(f"independent games: {report['games']} ({len(ok)} steering boards)")
+    steer_weights = bootstrap_weights(steer_games)
     x, legal, state = te_tok[ok].to(args.device), te_legal[ok].bool().to(args.device), te_state[ok].to(args.device)
     base = square_logprobs(p, x, col_ids, row_ids)
     top = base.masked_fill(~legal, -1e9).argmax(-1)  # the model's move among legal squares
@@ -197,8 +302,7 @@ def main():
             options = torch.nonzero((state[i] == 0) & (torch.arange(64, device=state.device) != sq[i])).flatten()
             pick.append(options[torch.randint(0, len(options), (1,), generator=g)])
         others[name] = torch.cat(pick)
-    rms = {l: (collect(p, x[:64].cpu(), 64, args.device)[:, l].pow(2).sum(-1).mean().sqrt().item())
-           for l in range(cfg.n_layer + 1)}
+    rms = collect(p, x[:64].cpu(), 64, args.device).square().sum(-1).mean(0).sqrt().tolist()
     rows_i = torch.arange(len(x), device=args.device)
     report["steer"] = []
     for start in map(int, args.steer_from.split(",")):
@@ -217,10 +321,12 @@ def main():
                         steer.append(("resid", l, torch.full((len(x),), x.size(1) - 1, device=args.device),
                                       alpha * rms[l] * d))
                     new = square_logprobs(p, x, col_ids, row_ids, steer)
-                    delta = (new[rows_i, sq] - base[rows_i, sq]).mean().item()
-                    delta_other = (new[rows_i, other] - base[rows_i, other]).mean().item()
+                    delta = new[rows_i, sq] - base[rows_i, sq]
+                    delta_other = new[rows_i, other] - base[rows_i, other]
                     moved = (new.argmax(-1) != base.argmax(-1)).float().mean().item()
-                    res[kind] = {"dlogp": delta, "dlogp_other": delta_other, "argmax_changed": moved}
+                    res[kind] = {"dlogp": delta.mean().item(), "dlogp_ci95": mean_ci(steer_weights, delta),
+                                 "dlogp_other": delta_other.mean().item(), "argmax_changed": moved,
+                                 "target_minus_other_ci95": mean_ci(steer_weights, delta - delta_other)}
                 line = (f"steer L{start}+ alpha {alpha:.2f} {target:24s}: probe dlogP {res['probe']['dlogp']:+7.3f} "
                         f"(other square {res['probe']['dlogp_other']:+7.3f}, argmax moved "
                         f"{res['probe']['argmax_changed']:.2f}) | random dlogP {res['random']['dlogp']:+7.3f} "

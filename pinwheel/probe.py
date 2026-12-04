@@ -13,6 +13,7 @@ the direction that pushes target t toward class c is W[:, t, c] minus the mean o
 """
 
 from dataclasses import dataclass
+import math
 
 import torch
 import torch.nn.functional as F
@@ -30,12 +31,15 @@ class Probe:
         return torch.einsum("nd,dtc->ntc", (x.float() - self.mean) / self.scale, self.W) + self.b
 
     def predict(self, x):
-        return self.logits(x).argmax(-1)
+        logits = self.logits(x)
+        if not torch.isfinite(logits).all():
+            raise ValueError("non-finite probe logits")
+        return logits.argmax(-1)
 
     def direction(self, target, cls):
         w = self.W[:, target]
         d = w[:, cls] - w.mean(1)
-        return d / d.norm()
+        return F.normalize(d, dim=0)
 
 
 def _loss(probe, x, y):
@@ -48,9 +52,13 @@ def train_probe(x, y, n_classes, x_val, y_val, lr=1e-2, weight_decay=1e-2, batch
     """Fit a probe on (x (N, D), y (N, n_targets)) with early stopping on (x_val, y_val)."""
     x, y = x.float(), y.long()
     g = torch.Generator().manual_seed(seed)
+    W = torch.zeros(x.size(1), y.size(1), n_classes, device=x.device, requires_grad=True)
+    # Identical input rows carry only class priors. A rounded mean can otherwise create a spurious tiny scale.
+    if torch.equal(x, x[:1].expand_as(x)):
+        counts = torch.stack([(y == c).sum(0) for c in range(n_classes)], dim=-1)
+        return Probe(W.detach(), (counts.float() + 1).log(), x[0], 1.0)
     mean = x.mean(0)
     scale = (x - mean).pow(2).sum(1).mean().sqrt().item() / x.size(1) ** 0.5
-    W = torch.zeros(x.size(1), y.size(1), n_classes, device=x.device, requires_grad=True)
     b = torch.zeros(y.size(1), n_classes, device=x.device, requires_grad=True)
     probe = Probe(W, b, mean, scale)
     opt = torch.optim.AdamW([W, b], lr=lr, weight_decay=weight_decay, betas=(0.9, 0.99))
@@ -64,6 +72,8 @@ def train_probe(x, y, n_classes, x_val, y_val, lr=1e-2, weight_decay=1e-2, batch
         if step % val_every == 0:
             with torch.no_grad():
                 val = _loss(probe, x_val.float(), y_val.long()).item()
+            if not math.isfinite(val):
+                raise ValueError("non-finite probe validation loss")
             if val < best - 1e-6:
                 best, best_state, bad = val, (W.detach().clone(), b.detach().clone(), step), 0
             else:

@@ -24,14 +24,11 @@ from pathlib import Path
 import torch
 
 from capacity_map import load_ckpt, pruning_language_batches, sft_eval, split_game_examples
-from capacity_map4 import GAMES, TRAIN_SETS
+from capacity_map4 import DEV_SETS, GAMES, TRAIN_SETS
 from pinwheel.data import TokenData
 from pinwheel.neurons import attribution, deactivate, exact_relevance, jaccard, random_like, top_fraction
 from pinwheel.qa import iter_set, load_set
 from pinwheel.sft import collate, encode
-
-DEV_SETS = {"tiles": "tiles-dev-after", "cube": "cube8-dev", "mines": "mines-dev", "othello": "othello-canon-dev"}
-
 
 @torch.no_grad()
 def evaluate(model, lang, held, pad, micro_batch, device):
@@ -128,13 +125,16 @@ def main():
         for label, mask in ((f"{t} top{100 * args.k:.0f}%", masks[t]), (f"{t} exclusive", exclusive[t])):
             with deactivate(model, mask.to(args.device)):
                 rows[label] = evaluate(model, lang_held, held, pad, args.micro_batch, args.device)
-            ctrl = []
-            for seed in range(args.controls):
-                with deactivate(model, random_like(mask, seed).to(args.device)):
-                    ctrl.append(evaluate(model, lang_held, held, pad, args.micro_batch, args.device))
-            rows[f"{label} random"] = {m: sum(c[m] for c in ctrl) / len(ctrl) for m in metrics}
-            print(f"{label:24s}{fmt(rows[label])}\n{'  random x' + str(args.controls):24s}"
-                  f"{fmt(rows[f'{label} random'])}", flush=True)
+            print(f"{label:24s}{fmt(rows[label])}")
+            for control in ("random", "layer-matched random"):
+                ctrl = []
+                for seed in range(args.controls):
+                    rnd = random_like(mask, seed, per_layer=control == "layer-matched random")
+                    with deactivate(model, rnd.to(args.device)):
+                        ctrl.append(evaluate(model, lang_held, held, pad, args.micro_batch, args.device))
+                avg = {m: sum(c[m] for c in ctrl) / len(ctrl) for m in metrics}
+                rows[f"{label} {control}"] = avg
+                print(f"{control + ' x' + str(args.controls):24s}{fmt(avg)}", flush=True)
 
     if args.out:
         Path(args.out).parent.mkdir(parents=True, exist_ok=True)
