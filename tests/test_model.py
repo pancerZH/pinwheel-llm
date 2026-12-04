@@ -200,3 +200,29 @@ def test_ragged_generation_matches_one_prompt_at_a_time():
             assert tokens[r].tolist() == alone_tokens[0].tolist()
             for step, alone in zip(logits, alone_logits):
                 torch.testing.assert_close(step[r], alone[0], atol=1e-5, rtol=1e-4)
+
+
+def test_bidir_prefix_sees_later_prefix_tokens_only():
+    torch.manual_seed(0)
+    model = GPT(GPTConfig(**{**TINY.__dict__, "bidir_prefix": 8})).eval()
+    x = torch.randint(0, TINY.vocab_size, (1, 16))
+    base = model(x)
+    inside, after = x.clone(), x.clone()
+    inside[0, 6] = (x[0, 6] + 1) % TINY.vocab_size
+    after[0, 10] = (x[0, 10] + 1) % TINY.vocab_size
+    assert not torch.allclose(model(inside)[0, :6], base[0, :6])  # earlier prefix positions see a later prefix token
+    torch.testing.assert_close(model(after)[0, :10], base[0, :10])  # nothing sees a later token after the prefix
+    causal = GPT(TINY).eval()
+    causal.load_state_dict(model.state_dict())
+    assert not torch.allclose(causal(x)[0, :8], base[0, :8])
+    torch.testing.assert_close(causal(x[:, :1]), model(x[:, :1]))  # one position: nothing to see either way
+
+
+def test_bidir_prefix_kv_cache_matches_full_forward():
+    torch.manual_seed(0)
+    model = GPT(GPTConfig(**{**TINY.__dict__, "bidir_prefix": 8})).eval()
+    x = torch.randint(0, TINY.vocab_size, (2, 16))
+    caches = [KVCache(16) for _ in model.blocks]
+    steps = [model(x[:, :8], caches=caches)]
+    steps += [model(x[:, t : t + 1], caches=caches) for t in range(8, 16)]
+    torch.testing.assert_close(torch.cat(steps, dim=1), model(x), atol=1e-5, rtol=1e-4)

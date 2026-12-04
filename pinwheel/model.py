@@ -42,6 +42,7 @@ class GPTConfig:
     n_prelude: int = 1  # with n_loop > 1: layers before the loop, run once
     n_coda: int = 1  # with n_loop > 1: layers after the loop, run once
     mtp: int = 0  # multi-token prediction modules (see the module docstring)
+    bidir_prefix: int = 0  # the first this many positions attend to each other both ways (a prefix LM); 0: all causal
 
 
 def rope_tables(head_dim, max_len, base):
@@ -93,6 +94,7 @@ class Attention(nn.Module):
         super().__init__()
         self.n_head, self.n_kv_head = cfg.n_head, cfg.n_kv_head
         self.head_dim = cfg.d_model // cfg.n_head
+        self.bidir_prefix = cfg.bidir_prefix
         self.wq = nn.Linear(cfg.d_model, cfg.n_head * self.head_dim, bias=False)
         self.wk = nn.Linear(cfg.d_model, cfg.n_kv_head * self.head_dim, bias=False)
         self.wv = nn.Linear(cfg.d_model, cfg.n_kv_head * self.head_dim, bias=False)
@@ -119,6 +121,13 @@ class Attention(nn.Module):
             q = q.reshape(B, self.n_kv_head, -1, self.head_dim)
             y = F.scaled_dot_product_attention(q, k, v, attn_mask=cache.mask[..., : k.size(2)])
             y = y.reshape(B, self.n_head, T, self.head_dim)
+        elif self.bidir_prefix and T > 1:
+            # Prefix LM: causal, except that positions inside the prefix also see the later ones there.
+            S = k.size(2)
+            qp, kp = torch.arange(S - T, S, device=x.device)[:, None], torch.arange(S, device=x.device)
+            mask = (kp <= qp) | ((kp < self.bidir_prefix) & (qp < self.bidir_prefix))
+            rep = self.n_head // self.n_kv_head
+            y = F.scaled_dot_product_attention(q, k.repeat_interleave(rep, 1), v.repeat_interleave(rep, 1), attn_mask=mask)
         else:
             # A prompt needs the causal mask; a single new token may see everything in the cache.
             y = F.scaled_dot_product_attention(q, k, v, is_causal=T > 1, enable_gqa=True)

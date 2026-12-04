@@ -19,7 +19,7 @@ import json
 import math
 import time
 from array import array
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
 
 import numpy as np
@@ -72,6 +72,8 @@ class SFTConfig:
     project: str = ""  # comma-separated q,k,v,o,ffn or all: per weight matrix, remove from the SFT tasks' summed
     # gradient its component against the replay (language) gradient when they conflict (PCGrad); needs replay
     project_apply: bool = True  # false: only measure and log the conflict (cosine), leave the gradients as they are
+    bidir_prefix: int = 0  # > 0: the model becomes a prefix LM over the first this many positions, which must be
+    # exactly every prompt (pinwheel.model.GPTConfig.bidir_prefix; stage 11c)
     move_choice: bool = False  # 2048 moves: the loss is a 4-way softmax over the move tokens' logits (what play compares),
     # with no pull on the rest of the vocabulary and none on <|end|>
 
@@ -301,6 +303,8 @@ def main():
 
     base = torch.load(cfg.base, map_location=device, weights_only=True)
     mcfg = GPTConfig(**base["model_config"])
+    if cfg.bidir_prefix:
+        mcfg = replace(mcfg, bidir_prefix=cfg.bidir_prefix)
     model = GPT(mcfg).to(device)
     init_weights(model, base["model"], cfg.init, cfg.seed)
     if cfg.adapter:
@@ -323,6 +327,9 @@ def main():
     train = encode(tok, iter_set(cfg.train_set))
     dev_items = load_set(cfg.dev_set)
     dev = encode(tok, dev_items)
+    if cfg.bidir_prefix:
+        assert (train.starts == cfg.bidir_prefix).all() and (dev.starts == cfg.bidir_prefix).all(), \
+            "a bidirectional prefix must be exactly every prompt"
     max_steps = round(cfg.epochs * math.ceil(len(train) / cfg.batch_size))
     plan = []
     while len(plan) < max_steps:

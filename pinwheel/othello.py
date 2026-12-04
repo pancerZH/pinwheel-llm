@@ -202,7 +202,7 @@ def board_text(me: int, opp: int, show_legal: bool = True) -> str:
     return "\n".join(lines)
 
 
-PROMPT_FORMATS = ("plain", "double", "moves", "flips")
+PROMPT_FORMATS = ("plain", "double", "blank", "moves", "flips")
 
 
 def prompt_text(me: int, opp: int, fmt: str = "plain") -> str:
@@ -210,7 +210,8 @@ def prompt_text(me: int, opp: int, fmt: str = "plain") -> str:
 
     plain: the board alone. double: the board written twice, so that in the second copy every cell's token comes after
     the whole board and can see all eight directions (under the causal mask a line's legality is otherwise computable
-    only at its later end in the text). moves: then the legal moves in reading order. flips: then each legal move with
+    only at its later end in the text). blank: double's control, the second copy with every cell '?': as many
+    positions after the board, one per cell, but no board in them. moves: then the legal moves in reading order. flips: then each legal move with
     the discs it turns, a one-step lookahead as compact as the board allows (the board after a move follows from it).
     """
     board = board_text(me, opp, show_legal=False)
@@ -218,6 +219,9 @@ def prompt_text(me: int, opp: int, fmt: str = "plain") -> str:
         return board
     if fmt == "double":
         return f"{board}\n{board}"
+    if fmt == "blank":
+        lines = board.split("\n")
+        return board + "\n" + "\n".join(lines[:2] + [line[:2] + "?" * 8 for line in lines[2:]])
     legal = mask_to_sqs(legal_moves(me, opp))
     if fmt == "moves":
         return f"{board}\nMoves: {' '.join(sq_name(sq) for sq in legal)}"
