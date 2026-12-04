@@ -62,7 +62,7 @@ def main():
     means, hooks, cnt = {l: torch.zeros(cfg.d_model, device=args.device) for l in layers}, [], [0]
     for l in layers:
         hooks.append(model.blocks[l].attn.wo.register_forward_pre_hook(
-            lambda m, a, l=l: means[l].add_(a[0][:, -1].float().sum(0))))
+            lambda m, a, l=l: (means[l].add_(a[0][:, -1].float().sum(0)), None)[1]))
     with torch.no_grad():
         for i in range(0, len(items), args.batch_size):
             x = x_all[i:i + args.batch_size].to(args.device)

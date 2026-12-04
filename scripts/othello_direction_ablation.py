@@ -115,7 +115,7 @@ def main():
     sums, hooks = torch.zeros(L, F, device=args.device), []
     for l, b in enumerate(model.blocks):
         hooks.append(b.mlp.w_down.register_forward_pre_hook(
-            lambda m, a, l=l: sums[l].add_(a[0][em].float().sum(0))))
+            lambda m, a, l=l: (sums[l].add_(a[0][em].float().sum(0)), None)[1]))
     with torch.no_grad():
         model(x)
     for h in hooks:
