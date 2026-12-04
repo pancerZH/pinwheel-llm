@@ -12,6 +12,9 @@ Per held-out board and symmetry, 9 forward passes on the turned board, P mapped 
 (one opponent-adjacent direction, not legal) and squares legal through exactly one direction are grouped by whether
 that line ends earlier ("near") or later ("far") in the text, on the original board and on the turned one.
 
+--format writes the turned board in another prompt format (othello.prompt_text; one whose prompts all have the
+same length): does a model trained on it still err more on far lines (stage 11c)?
+
     uv run python scripts/othello_symmetry_errors.py ckpt/10e-quint-canon-120k.pt --out runs/interp/sym-errors-10e.json
 """
 
@@ -29,7 +32,7 @@ from capacity_map import load_ckpt
 from othello_cell_legality import NAMES, VISIBLE, cell_labels
 from othello_direction_ablation import square_lp
 from othello_probe import COLS, ROWS, boards, prompts
-from pinwheel.othello import SYM_SQ, board_text, legal_moves, transform
+from pinwheel.othello import SYM_SQ, legal_moves, prompt_text, transform
 from pinwheel.qa import iter_set
 
 SYMS = {0: "identity", 3: "180-degree turn", 4: "transpose", 7: "anti-transpose"}
@@ -46,6 +49,7 @@ def main():
     ap.add_argument("--set", default="othello-canon-dev")
     ap.add_argument("--n_boards", type=int, default=2000)
     ap.add_argument("--syms", default="0,3,4,7")
+    ap.add_argument("--format", default="plain", choices=("plain", "double", "blank"))
     ap.add_argument("--batch_size", type=int, default=100)
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     ap.add_argument("--out", default="")
@@ -60,7 +64,7 @@ def main():
 
     probs = {}
     for t in syms:
-        turned = [dict(it, context=board_text(transform(me, t), transform(opp, t), show_legal=False))
+        turned = [dict(it, context=prompt_text(transform(me, t), transform(opp, t), args.format))
                   for it, (me, opp) in zip(items, bb)]
         x_all = prompts(tok, turned)
         with torch.no_grad():
@@ -68,7 +72,7 @@ def main():
                            for i in range(0, len(items), args.batch_size)]).exp()
         probs[t] = p[:, list(SYM_SQ[t])]  # back to the original squares
 
-    report = {"ckpt": args.ckpt, "syms": {}}
+    report = {"ckpt": args.ckpt, "format": args.format, "syms": {}}
     print("--- Mean P on the original squares; lines grouped by side on the original board -> side on the turned board."
           " Traps: P of an illegal square (lower is better); legal: P of a legal square ---")
     for t in syms:
