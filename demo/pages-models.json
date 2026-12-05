@@ -10,13 +10,13 @@
     "sha256": "b6bf3ff8c4c03486c4fc79af4f7094bdca272944bcf95fd2976288385886e9b3"
   },
   "game/models/pinwheel-50m-game-q4_0.gguf": {
-    "tag": "models-game-10e",
+    "tag": "models-game-11d",
     "asset": "pinwheel-50m-game-q4_0.gguf",
-    "sha256": "02a3fe10a5fd7dbf3411f56fb86afdb38377e33aebd5e91a381da835b09b1f02"
+    "sha256": "c573bf676fd10f3799eeb45ac443c16370c85c5077f1b9e526eeb24c190d89a1"
   },
   "game/models/pinwheel-50m-game-q8_0.gguf": {
-    "tag": "models-game-10e",
+    "tag": "models-game-11d",
     "asset": "pinwheel-50m-game-q8_0.gguf",
-    "sha256": "560365ab1b05e7c7c0abf850c692646b854fd75313aee839351c6c85a0db96c9"
+    "sha256": "c9decfbfc8270630a18c9e298cb5cfe0ee7f208df93b546adb6704b2b71c3d96"
   }
 }

@@ -1,7 +1,7 @@
 """Assemble the unified in-browser multi-game demo (demo/game/) into runs/game/, ready to publish as /game/.
 
-    uv run python scripts/game_site.py --run 10e-quint-canon-120k           # needs runs/gguf/<run>-{q4_0,q8_0}.gguf
-    uv run python scripts/game_site.py --run 10e-quint-canon-120k --serve 8000
+    uv run python scripts/game_site.py --run 11d-quint-bidir-canon-120k           # needs runs/gguf/<run>-{q4_0,q8_0}.gguf
+    uv run python scripts/game_site.py --run 11d-quint-bidir-canon-120k --serve 8000
 
 Copies the unified shell + game modules (2048, 3D Rubik's Cube, 9x9 Minesweeper, 8x8 Othello), the two shared GGUF files,
 wllama (llama.cpp in WebAssembly) and coi-serviceworker (adds cross-origin isolation headers for multi-threaded
@@ -60,7 +60,7 @@ def build(run):
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--run", default="10e-quint-canon-120k",
+    p.add_argument("--run", default="11d-quint-bidir-canon-120k",
                    help="the GGUF files are runs/gguf/<run>-{q4_0,q8_0}.gguf")
     p.add_argument("--serve", type=int, help="then serve runs/game on this port (localhost)")
     args = p.parse_args()
