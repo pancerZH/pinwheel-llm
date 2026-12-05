@@ -1,11 +1,12 @@
 <!DOCTYPE html>
+
 <html lang="zh-CN">
 <head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>黑白棋合法步电路</title>
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link href="https://fonts.googleapis.com/css2?family=Inter+Tight:wght@500;700&family=Noto+Sans+SC:wght@400;500;700&display=swap" rel="stylesheet">
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1" name="viewport"/>
+<title data-en="Othello legal-move circuit">黑白棋合法步电路</title>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Inter+Tight:wght@500;700&amp;family=Noto+Sans+SC:wght@400;500;700&amp;display=swap" rel="stylesheet"/>
 <style>
 /* VOICE work: a research write-up for a colleague, finding first, every number causal and checked against a null
    IDEA the Othello board itself: felt-green field, black and white discs, the move under study ringed
@@ -78,7 +79,11 @@ th{font-weight:500;color:var(--mute);font-size:14px}
 th:first-child,td:first-child{text-align:left}
 td.k{color:var(--near);font-weight:700}
 ul.tight{padding-left:1.2em;margin:8px 0}
-.wrapfirst td:first-child{white-space:normal;min-width:9em}
+nav.scroll a{flex:none;white-space:nowrap}
+html[lang=en] td{white-space:normal}
+.panel td:first-child{white-space:normal;min-width:10em}
+#langbtn{position:fixed;bottom:16px;right:16px;font-size:14px!important;padding:6px 12px!important;z-index:5;box-shadow:0 1px 4px rgba(0,0,0,.15);font:600 13px "Inter Tight","Noto Sans SC",sans-serif;padding:2px 10px;border:1px solid var(--rule);border-radius:6px;background:var(--soft);color:var(--ink);cursor:pointer}
+.wrapfirst td:first-child{white-space:normal;min-width:11em}
 ul.tight li{margin:4px 0}
 code{font-size:14px;overflow-wrap:anywhere}
 footer{color:var(--mute);font-size:14px}
@@ -86,337 +91,336 @@ footer{color:var(--mute);font-size:14px}
 @media(max-width:600px){table{font-size:13px}th,td{padding:6px 4px}.row{grid-template-columns:6.5em minmax(0,1fr) 3.6em;font-size:13px}.axis{margin-left:calc(6.5em + 10px);margin-right:calc(3.6em + 10px)}.mx{grid-template-columns:4.5em minmax(0,1fr) minmax(0,1fr)}.mx strong{font-size:22px}}
 </style>
 </head>
-<body>
+<body><button aria-label="切换语言 / Switch language" id="langbtn" type="button">EN</button>
 <header class="band top"><div class="wrap">
-<h1>黑白棋模型在看不见的地方算合法性，再由预训练里现成的数字神经元放行</h1>
-<p class="lede">pinwheel 的 10e 模型（10 层，d 640）答"下一步可以下在哪"时，用一条四站的电路完成。每一站都有因果检验，每个效应都对照了随机方向或随机神经元，并在独立训练的 10b 上复现。把提示改成双向可见后，远端缺陷消失，棋力随之上升（见<a href="#bidir" style="color:inherit">双向注意力</a>一节）。</p>
+<h1 data-en="The Othello model computes legality where you would not look, then lets it through with digit neurons it already had from pretraining">黑白棋模型在看不见的地方算合法性，再由预训练里现成的数字神经元放行</h1>
+<p class="lede" data-en="When pinwheel's 10e model (10 layers, d 640) answers &quot;where can I move next&quot;, it uses a four-station circuit. Every station has a causal test, every effect is checked against random directions or random neurons, and the result is reproduced in the independently trained 10b. Once the prompt is made bidirectional, the far-side defect disappears and play gets stronger (see the &lt;a href=&quot;#bidir&quot; style=&quot;color:inherit&quot;&gt;bidirectional attention&lt;/a&gt; section).">pinwheel 的 10e 模型（10 层，d 640）答"下一步可以下在哪"时，用一条四站的电路完成。每一站都有因果检验，每个效应都对照了随机方向或随机神经元，并在独立训练的 10b 上复现。把提示改成双向可见后，远端缺陷消失，棋力随之上升（见<a href="#bidir" style="color:inherit">双向注意力</a>一节）。</p>
 <div class="hero">
- <figure class="board" style="margin:0">
-  <svg id="bd" viewBox="0 0 352 352" role="img" aria-label="棋盘示例：f6 的合法线朝左上，算在 f6 自己的 token 上；c3 的合法线朝下，算在封口子 c5 的 token 上"></svg>
-  <div class="key"><span><i style="background:#4cc28a"></i>近端：线朝上/左，算在空格 T 上</span><span><i style="background:#ff7a52"></i>远端：线朝下/右，算在封口子 S 上</span></div>
- </figure>
- <ol class="route">
-  <li><b>邻居头</b><span class="ly">L0–L1</span><p>按固定 token 偏移 1、10、11、12 看棋盘上的八个邻居，靠 RoPE 最高频的维 0/32。<span class="ev">清零这 4 个增益：方向神经元剩约 1/10。</span></p></li>
-  <li><b>方向神经元</b><span class="ly">L1–L6</span><p>每个方向各有一批"线末端"检测器，与夹住几颗子无关。因果掩码让每条线只能在它<strong>文本里较晚的那一端</strong>算出来。<span class="ev">消融对应方向：合法概率降 13–21%。</span></p></li>
-  <li><b>两组读出头</b><span class="ly">L7–L9</span><p>读空格的头 {L9.6, L7.2, L7.3} 只在出行时搬运近端结果；读封口子的头 {L9.5, L9.7, L7.8, L8.1} 在两步都搬运远端结果。<span class="ev">L9.5 看合法格是看陷阱格的 30 倍。</span></p></li>
-  <li><b>行门与列门</b><span class="ly">L9</span><p>每行 1–2 个、每列 1 个神经元，默认压低自己那个数字/字母，合法才放行。<span class="ev">19 个门在没见过棋盘的底座里就已是这个 token 的前 5% 写入者，多数前 1%。</span></p></li>
- </ol>
+<figure class="board" style="margin:0">
+<svg aria-label="棋盘示例：f6 的合法线朝左上，算在 f6 自己的 token 上；c3 的合法线朝下，算在封口子 c5 的 token 上" data-en-aria="Example board: f6's legal line runs up-left and is computed on f6's own token; c3's legal line runs down and is computed on the sealing disc c5's token" id="bd" role="img" viewbox="0 0 352 352"></svg>
+<div class="key" data-en='&lt;span&gt;&lt;i style="background:#4cc28a"&gt;&lt;/i&gt;Near: line runs up/left, computed on the empty cell T&lt;/span&gt;&lt;span&gt;&lt;i style="background:#ff7a52"&gt;&lt;/i&gt;Far: line runs down/right, computed on the sealing disc S&lt;/span&gt;'><span><i style="background:#4cc28a"></i>近端：线朝上/左，算在空格 T 上</span><span><i style="background:#ff7a52"></i>远端：线朝下/右，算在封口子 S 上</span></div>
+</figure>
+<ol class="route">
+<li><b data-en="Neighbour heads">邻居头</b><span class="ly">L0–L1</span><p data-en="Look at the eight neighbours on the board through fixed token offsets 1, 10, 11, 12, using RoPE's highest-frequency dims 0/32. &lt;span class=&quot;ev&quot;&gt;Zero these 4 gains: about 1/10 of the direction neurons remain.&lt;/span&gt;">按固定 token 偏移 1、10、11、12 看棋盘上的八个邻居，靠 RoPE 最高频的维 0/32。<span class="ev">清零这 4 个增益：方向神经元剩约 1/10。</span></p></li>
+<li><b data-en="Direction neurons">方向神经元</b><span class="ly">L1–L6</span><p data-en='Each direction has its own set of "line end" detectors, independent of how many discs are flanked. The causal mask means each line can only be computed at &lt;strong&gt;its later end in the text&lt;/strong&gt;. &lt;span class="ev"&gt;Ablating a direction: legal probability drops 13–21%.&lt;/span&gt;'>每个方向各有一批"线末端"检测器，与夹住几颗子无关。因果掩码让每条线只能在它<strong>文本里较晚的那一端</strong>算出来。<span class="ev">消融对应方向：合法概率降 13–21%。</span></p></li>
+<li><b data-en="Two groups of readout heads">两组读出头</b><span class="ly">L7–L9</span><p data-en='Heads that read the empty cell {L9.6, L7.2, L7.3} carry near results, only when emitting the row; heads that read the sealing disc {L9.5, L9.7, L7.8, L8.1} carry far results at both steps. &lt;span class="ev"&gt;L9.5 looks at legal cells 30 times more than at trap cells.&lt;/span&gt;'>读空格的头 {L9.6, L7.2, L7.3} 只在出行时搬运近端结果；读封口子的头 {L9.5, L9.7, L7.8, L8.1} 在两步都搬运远端结果。<span class="ev">L9.5 看合法格是看陷阱格的 30 倍。</span></p></li>
+<li><b data-en="Row and column gates">行门与列门</b><span class="ly">L9</span><p data-en='1–2 neurons per row and 1 per column hold down their own digit/letter by default and let it through only when legal. &lt;span class="ev"&gt;In the base model, which never saw a board, the 19 gates were already in the top 5% of writers of their token, most in the top 1%.&lt;/span&gt;'>每行 1–2 个、每列 1 个神经元，默认压低自己那个数字/字母，合法才放行。<span class="ev">19 个门在没见过棋盘的底座里就已是这个 token 的前 5% 写入者，多数前 1%。</span></p></li>
+</ol>
 </div>
 <div class="figs">
- <div><strong>0.995 → 0.34</strong>消融 L7–L9 全部头，合法格概率质量</div>
- <div><strong>+2.7 vs +0.9</strong>沿合法性方向推动一格，log P(行) 对随机方向</div>
- <div><strong>19 / 19</strong>门神经元在底座里已同号，训练后输出放大 3.5–15 倍</div>
- <div><strong>0.92–1.00</strong>行门判别"这格合法"的 AUROC</div>
+<div data-en="&lt;strong&gt;0.995 → 0.34&lt;/strong&gt;legal-cell probability mass, all L7–L9 heads ablated"><strong>0.995 → 0.34</strong>消融 L7–L9 全部头，合法格概率质量</div>
+<div data-en="&lt;strong&gt;+2.7 vs +0.9&lt;/strong&gt;pushing one cell along legality: log P(row) vs a random direction"><strong>+2.7 vs +0.9</strong>沿合法性方向推动一格，log P(行) 对随机方向</div>
+<div data-en="&lt;strong&gt;19 / 19&lt;/strong&gt;gate neurons already had the same sign in the base; training amplifies them 3.5–15×"><strong>19 / 19</strong>门神经元在底座里已同号，训练后输出放大 3.5–15 倍</div>
+<div data-en='&lt;strong&gt;0.92–1.00&lt;/strong&gt;row-gate AUROC for "this cell is legal"'><strong>0.92–1.00</strong>行门判别"这格合法"的 AUROC</div>
 </div>
 </div></header>
-
-<nav class="scroll" aria-label="章节"><a href="#behaviour">行为</a><a href="#neurons">方向神经元</a><a href="#readers">读出头</a><a href="#gates">L9 门</a><a href="#chain">端到端</a><a href="#turn">翻转棋盘</a><a href="#mines">扫雷</a><a href="#tiles">2048</a><a href="#cube">魔方</a><a href="#four">四个游戏</a><a href="#bidir">双向注意力</a><a href="#limits">冗余与局限</a></nav>
-
+<nav aria-label="章节" class="scroll" data-en-aria="Sections"><a data-en="Behaviour" href="#behaviour">行为</a><a data-en="Direction neurons" href="#neurons">方向神经元</a><a data-en="Readout heads" href="#readers">读出头</a><a data-en="L9 gates" href="#gates">L9 门</a><a data-en="End to end" href="#chain">端到端</a><a data-en="Flipped boards" href="#turn">翻转棋盘</a><a data-en="Minesweeper" href="#mines">扫雷</a><a href="#tiles">2048</a><a data-en="Rubik's cube" href="#cube">魔方</a><a data-en="Four games" href="#four">四个游戏</a><a data-en="Bidirectional attention" href="#bidir">双向注意力</a><a data-en="Redundancy and limits" href="#limits">冗余与局限</a></nav>
 <section class="band sec" id="behaviour"><div class="wrap two">
- <div>
-  <h2>错误几乎都出在远端方向</h2>
-  <p>模型几乎不下非法棋：陷阱格（贴着对方子、但不合法的空格）平均只拿到万分之几的概率。仍然出错时，错误集中在线朝下、朝左下的陷阱上。</p>
-  <p>原因在第 2 站。朝下的线要在"本应封口的那颗子"上判定，可陷阱的线没有封口，那里什么也不写，模型只能靠默认值压它。朝上的陷阱是近端里最差的，对应"上"方向的神经元最弱、出现最晚。</p>
-  <p class="note">每类陷阱只有一个相邻对方子方向；2000 盘留出局面，10e。</p>
- </div>
- <div class="panel">
-  <h3>陷阱格的平均概率（每万次），按那条线的方向</h3>
-  <div class="lg"><span><i style="background:var(--near)"></i>近端方向</span><span><i style="background:var(--far)"></i>远端方向</span></div>
-  <div class="rows" id="trap"></div>
- </div>
+<div>
+<h2 data-en="Almost all errors are in far directions">错误几乎都出在远端方向</h2>
+<p data-en="The model almost never plays an illegal move: trap cells (empty cells next to an opponent disc but not legal) get a few in ten thousand on average. When it does err, the errors sit on traps whose line runs down or down-left.">模型几乎不下非法棋：陷阱格（贴着对方子、但不合法的空格）平均只拿到万分之几的概率。仍然出错时，错误集中在线朝下、朝左下的陷阱上。</p>
+<p data-en="The cause is station 2. A downward line has to be judged on the disc that should seal it, but a trap's line has no seal, so nothing is written there and the model can only push it down by default. Among near directions, upward traps are worst, matching the &quot;up&quot; neurons being the weakest and latest.">原因在第 2 站。朝下的线要在"本应封口的那颗子"上判定，可陷阱的线没有封口，那里什么也不写，模型只能靠默认值压它。朝上的陷阱是近端里最差的，对应"上"方向的神经元最弱、出现最晚。</p>
+<p class="note" data-en="Each kind of trap has exactly one adjacent opponent-disc direction; 2000 held-out positions, 10e.">每类陷阱只有一个相邻对方子方向；2000 盘留出局面，10e。</p>
+</div>
+<div class="panel">
+<h3 data-en="Mean probability of trap cells (per 10,000), by the direction of the line">陷阱格的平均概率（每万次），按那条线的方向</h3>
+<div class="lg" data-en='&lt;span&gt;&lt;i style="background:var(--near)"&gt;&lt;/i&gt;Near directions&lt;/span&gt;&lt;span&gt;&lt;i style="background:var(--far)"&gt;&lt;/i&gt;Far directions&lt;/span&gt;'><span><i style="background:var(--near)"></i>近端方向</span><span><i style="background:var(--far)"></i>远端方向</span></div>
+<div class="rows" id="trap"></div>
+</div>
 </div></section>
-
 <section class="band sec" id="neurons"><div class="wrap two">
- <div>
-  <h2>合法性算在线较晚的那一端</h2>
-  <p>提示里棋盘逐行写出，格 s 在第 15 + 11·⌊s/8⌋ + s mod 8 个 token。注意力只能往前看，所以一条线上的信息只能汇到它在文本里<strong>最后出现</strong>的那颗棋子或空格上。</p>
-  <ul class="tight">
-   <li>线朝上、朝左：空格在后，合法性写在空格自己的 token 上，线性探针 AUROC ≈ 1。</li>
-   <li>线朝下、朝右：封口的己方子在后，"我封住了一条合法线"写在那颗子的 token 上。</li>
-  </ul>
-  <p>没见过棋盘的底座 m2 只在"左"方向上能读出来，因为同一行本来就是连续文本。其余方向都是训练出来的。</p>
- </div>
- <div class="panel">
-  <h3>两侧消融都是方向特异的</h3>
-  <div class="scroll"><table>
-   <thead><tr><th>消融的神经元</th><th>受影响的合法概率</th><th>随机神经元</th></tr></thead>
-   <tbody>
-    <tr><td>格侧 · 左上（10e）</td><td class="k">0.091 → 0.078</td><td>不变</td></tr>
-    <tr><td>封口侧 · 左上→右下（10e）</td><td class="k">0.060 → 0.052</td><td>不变</td></tr>
-    <tr><td>封口侧 · 左上→右下（10b）</td><td class="k">0.059 → 0.047</td><td>不变</td></tr>
-    <tr><td>封口侧 · 左→右（10e）</td><td class="k">0.075 → 0.059</td><td>不变</td></tr>
-   </tbody>
-  </table></div>
-  <h3 style="margin-top:18px">去掉 RoPE 最高频维，邻居就找不到了</h3>
-  <div class="scroll"><table>
-   <thead><tr><th>格 token 上的探针</th><th>原始</th><th>清零维 0/32</th></tr></thead>
-   <tbody>
-    <tr><td>左上方向合法</td><td>1.000</td><td class="k">0.88–0.94</td></tr>
-    <tr><td>上方向合法（L6）</td><td>0.986</td><td class="k">0.954</td></tr>
-    <tr><td>该格合法（L6）</td><td>0.963</td><td class="k">0.942</td></tr>
-    <tr><td>L1–L3 左上方向神经元数</td><td>79 / 78 / 71</td><td class="k">26 / 8 / 7</td></tr>
-   </tbody>
-  </table></div>
- </div>
+<div>
+<h2 data-en="Legality is computed at the line's later end">合法性算在线较晚的那一端</h2>
+<p data-en="The prompt writes the board row by row; cell s is token 15 + 11·⌊s/8⌋ + s mod 8. Attention only looks back, so a line's information can only gather on the disc or empty cell that &lt;strong&gt;appears last&lt;/strong&gt; in the text.">提示里棋盘逐行写出，格 s 在第 15 + 11·⌊s/8⌋ + s mod 8 个 token。注意力只能往前看，所以一条线上的信息只能汇到它在文本里<strong>最后出现</strong>的那颗棋子或空格上。</p>
+<ul class="tight">
+<li data-en="Lines running up or left: the empty cell comes later, so legality is written on the cell's own token, linear probe AUROC ≈ 1.">线朝上、朝左：空格在后，合法性写在空格自己的 token 上，线性探针 AUROC ≈ 1。</li>
+<li data-en="Lines running down or right: the sealing own disc comes later, and &quot;I seal a legal line&quot; is written on that disc's token.">线朝下、朝右：封口的己方子在后，"我封住了一条合法线"写在那颗子的 token 上。</li>
+</ul>
+<p data-en='The base model m2, which never saw a board, can only read out the "left" direction, because a row is contiguous text anyway. All other directions are learned.'>没见过棋盘的底座 m2 只在"左"方向上能读出来，因为同一行本来就是连续文本。其余方向都是训练出来的。</p>
+</div>
+<div class="panel">
+<h3 data-en="Ablations on both sides are direction-specific">两侧消融都是方向特异的</h3>
+<div class="scroll"><table>
+<thead><tr><th data-en="Ablated neurons">消融的神经元</th><th data-en="Affected legal probability">受影响的合法概率</th><th data-en="Random neurons">随机神经元</th></tr></thead>
+<tbody>
+<tr><td data-en="Cell side · up-left (10e)">格侧 · 左上（10e）</td><td class="k">0.091 → 0.078</td><td data-en="unchanged">不变</td></tr>
+<tr><td data-en="Seal side · up-left → down-right (10e)">封口侧 · 左上→右下（10e）</td><td class="k">0.060 → 0.052</td><td data-en="unchanged">不变</td></tr>
+<tr><td data-en="Seal side · up-left → down-right (10b)">封口侧 · 左上→右下（10b）</td><td class="k">0.059 → 0.047</td><td data-en="unchanged">不变</td></tr>
+<tr><td data-en="Seal side · left → right (10e)">封口侧 · 左→右（10e）</td><td class="k">0.075 → 0.059</td><td data-en="unchanged">不变</td></tr>
+</tbody>
+</table></div>
+<h3 data-en="Remove RoPE's highest-frequency dims and the neighbours are lost" style="margin-top:18px">去掉 RoPE 最高频维，邻居就找不到了</h3>
+<div class="scroll"><table>
+<thead><tr><th data-en="Probe on the cell token">格 token 上的探针</th><th data-en="Original">原始</th><th data-en="Dims 0/32 zeroed">清零维 0/32</th></tr></thead>
+<tbody>
+<tr><td data-en="Up-left legal">左上方向合法</td><td>1.000</td><td class="k">0.88–0.94</td></tr>
+<tr><td data-en="Up legal (L6)">上方向合法（L6）</td><td>0.986</td><td class="k">0.954</td></tr>
+<tr><td data-en="This cell legal (L6)">该格合法（L6）</td><td>0.963</td><td class="k">0.942</td></tr>
+<tr><td data-en="L1–L3 up-left direction neurons">L1–L3 左上方向神经元数</td><td>79 / 78 / 71</td><td class="k">26 / 8 / 7</td></tr>
+</tbody>
+</table></div>
+</div>
 </div></section>
-
 <section class="band sec" id="readers"><div class="wrap two">
- <div>
-  <h2>两组头各搬一端，互不替代</h2>
-  <p>把一组头的输出换成均值，只拿"近端合法格"（只靠朝上/左的线合法）和"远端合法格"（只靠朝下/右的线）分开算概率质量。读空格的头一拿掉，近端掉、远端反而涨；读封口子的头正好相反。两个模型的头编号不同，分工一样。</p>
-  <p>读空格的头只在出行那一步起作用（近端 −0.148，出列时 0）；读封口子的头两步都在用（远端出列 −0.048、出行 −0.039）。</p>
-  <h3 style="margin-top:22px">推动实验：双分离</h3>
-  <div class="mx" id="mx"></div>
-  <p class="note">L4 沿"该格合法"或"该子封住合法线"探针往下推 α=2，Δlog P(T) 超出随机方向的部分；小字为推动 / 随机。</p>
- </div>
- <div class="panel">
-  <h3>联合消融一组头，合法概率质量的变化</h3>
-  <div class="lg"><span><i style="background:var(--near)"></i>近端合法格（基线 0.61）</span><span><i style="background:var(--far)"></i>远端合法格（基线 0.32）</span></div>
-  <div id="heads"></div>
-  <div class="axis"><span>−0.16</span><span>0</span><span>+0.16</span></div>
-  <p class="note">10b 的读封口子组为 {L9.1, L9.8, L9.9, L6.5, L8.7}。同样大小的随机头组 ≈ 0。单个头最多 −0.01。</p>
- </div>
+<div>
+<h2 data-en="Each group of heads carries one end; neither replaces the other">两组头各搬一端，互不替代</h2>
+<p data-en="Replace one group's output with its mean and measure probability mass separately on &quot;near legal cells&quot; (legal only through up/left lines) and &quot;far legal cells&quot; (only through down/right lines). Removing the cell-reading heads lowers near and raises far; the seal-reading heads do the opposite. The two models use different head numbers but the same division of labour.">把一组头的输出换成均值，只拿"近端合法格"（只靠朝上/左的线合法）和"远端合法格"（只靠朝下/右的线）分开算概率质量。读空格的头一拿掉，近端掉、远端反而涨；读封口子的头正好相反。两个模型的头编号不同，分工一样。</p>
+<p data-en="The cell-reading heads act only when emitting the row (near −0.148, 0 at the column step); the seal-reading heads act at both steps (far: column −0.048, row −0.039).">读空格的头只在出行那一步起作用（近端 −0.148，出列时 0）；读封口子的头两步都在用（远端出列 −0.048、出行 −0.039）。</p>
+<h3 data-en="Push test: double dissociation" style="margin-top:22px">推动实验：双分离</h3>
+<div class="mx" id="mx"></div>
+<p class="note" data-en='Push down α=2 along the "this cell is legal" or "this disc seals a legal line" probe at L4; Δlog P(T) beyond a random direction; small text is push / random.'>L4 沿"该格合法"或"该子封住合法线"探针往下推 α=2，Δlog P(T) 超出随机方向的部分；小字为推动 / 随机。</p>
+</div>
+<div class="panel">
+<h3 data-en="Change in legal probability mass when one group of heads is ablated together">联合消融一组头，合法概率质量的变化</h3>
+<div class="lg" data-en='&lt;span&gt;&lt;i style="background:var(--near)"&gt;&lt;/i&gt;Near legal cells (baseline 0.61)&lt;/span&gt;&lt;span&gt;&lt;i style="background:var(--far)"&gt;&lt;/i&gt;Far legal cells (baseline 0.32)&lt;/span&gt;'><span><i style="background:var(--near)"></i>近端合法格（基线 0.61）</span><span><i style="background:var(--far)"></i>远端合法格（基线 0.32）</span></div>
+<div id="heads"></div>
+<div class="axis"><span>−0.16</span><span>0</span><span>+0.16</span></div>
+<p class="note" data-en="In 10b the seal-reading group is {L9.1, L9.8, L9.9, L6.5, L8.7}. Random head groups of the same size ≈ 0. Any single head at most −0.01.">10b 的读封口子组为 {L9.1, L9.8, L9.9, L6.5, L8.7}。同样大小的随机头组 ≈ 0。单个头最多 −0.01。</p>
+</div>
 </div></section>
-
 <section class="band sec" id="gates"><div class="wrap two">
- <div>
-  <h2>L9 的门是借来的：预训练里写数字和字母的神经元</h2>
-  <p>出行那一步，每行有 1–2 个门神经元（例如 L9.503 管第 5 行），在列 token 上默认把这一行压下去，只有这格合法时才松开。强制开关能让概率差出数倍：</p>
-  <ul class="tight">
-   <li>第 6 行：强制开门，非法格 0.022 → 0.219；强制关门，合法格 0.613 → 0.127。</li>
-   <li>第 1 行：非法 0.056 → 0.250；合法 0.665 → 0.340。</li>
-   <li>列门：关掉 a 列的门，a 列 0.364 → 0.049；开门对非法列帮助很小。</li>
-  </ul>
-  <p>在从没见过棋盘的底座 m2 里，这 19 个神经元已经是 L9 中写入自己那个 token 最强的 0.1–5%，正负号全部一致。它们在普通文本上预测"下一个是 1"的能力很弱（AUROC 多在 0.5–0.6，"1"/"2" 为 0.79），所以黑白棋训练征用的是它们的<strong>输出方向</strong>，再给它们接上合法性输入、把输出放大 3.5–15 倍（中位约 6 倍）。</p>
- </div>
- <div class="panel">
-  <h3>门神经元对自己 token 的直接效应 |DLA|：底座 → 10e</h3>
-  <div class="lg"><span><i style="background:var(--bg);border:2px solid var(--mute)"></i>m2（未见棋盘）</span><span><i style="background:var(--near)"></i>10e</span></div>
-  <div class="rows" id="dumb"></div>
-  <div class="axis"><span>0</span><span>2.5</span><span>5</span></div>
- </div>
+<div>
+<h2 data-en="The L9 gates are borrowed: pretraining neurons that write digits and letters">L9 的门是借来的：预训练里写数字和字母的神经元</h2>
+<p data-en="At the row step, each row has 1–2 gate neurons (e.g. L9.503 for row 5) that hold the row down on the column token by default and release it only when the cell is legal. Forcing them changes probabilities several-fold:">出行那一步，每行有 1–2 个门神经元（例如 L9.503 管第 5 行），在列 token 上默认把这一行压下去，只有这格合法时才松开。强制开关能让概率差出数倍：</p>
+<ul class="tight">
+<li data-en="Row 6: forcing open, illegal cell 0.022 → 0.219; forcing closed, legal cell 0.613 → 0.127.">第 6 行：强制开门，非法格 0.022 → 0.219；强制关门，合法格 0.613 → 0.127。</li>
+<li data-en="Row 1: illegal 0.056 → 0.250; legal 0.665 → 0.340.">第 1 行：非法 0.056 → 0.250；合法 0.665 → 0.340。</li>
+<li data-en="Column gate: closing column a's gate, column a 0.364 → 0.049; opening helps illegal columns little.">列门：关掉 a 列的门，a 列 0.364 → 0.049；开门对非法列帮助很小。</li>
+</ul>
+<p data-en='In the base m2, which never saw a board, these 19 neurons are already the strongest 0.1–5% of L9 writers of their own token, with every sign matching. On ordinary text they predict "next is 1" poorly (AUROC mostly 0.5–0.6, 0.79 for "1"/"2"), so Othello training recruits their &lt;strong&gt;output direction&lt;/strong&gt;, wires legality into them and amplifies the output 3.5–15× (median about 6×).'>在从没见过棋盘的底座 m2 里，这 19 个神经元已经是 L9 中写入自己那个 token 最强的 0.1–5%，正负号全部一致。它们在普通文本上预测"下一个是 1"的能力很弱（AUROC 多在 0.5–0.6，"1"/"2" 为 0.79），所以黑白棋训练征用的是它们的<strong>输出方向</strong>，再给它们接上合法性输入、把输出放大 3.5–15 倍（中位约 6 倍）。</p>
+</div>
+<div class="panel">
+<h3 data-en="Gate neurons' direct effect on their own token |DLA|: base → 10e">门神经元对自己 token 的直接效应 |DLA|：底座 → 10e</h3>
+<div class="lg" data-en='&lt;span&gt;&lt;i style="background:var(--bg);border:2px solid var(--mute)"&gt;&lt;/i&gt;m2 (never saw a board)&lt;/span&gt;&lt;span&gt;&lt;i style="background:var(--near)"&gt;&lt;/i&gt;10e&lt;/span&gt;'><span><i style="background:var(--bg);border:2px solid var(--mute)"></i>m2（未见棋盘）</span><span><i style="background:var(--near)"></i>10e</span></div>
+<div class="rows" id="dumb"></div>
+<div class="axis"><span>0</span><span>2.5</span><span>5</span></div>
+</div>
 </div></section>
-
 <section class="band sec" id="chain"><div class="wrap two">
- <div>
-  <h2>从一个格子推到一行的概率，链条是通的</h2>
-  <p>在一个陷阱格自己的 token 上，沿"该格合法"的探针方向往上推一点（α=1），看出行时这行的门和这行的概率。门打开了合法与陷阱差距的四成以上，概率随之上升，两者都是随机方向的约 3 倍。在格子表征里改一个"合法"标记，就能穿过读出头和门，变成那一行的概率。</p>
-  <p class="note">门变化单位为对行 logit 的贡献；未推动时合法格的门 −5.8，陷阱格 −192.6。</p>
- </div>
- <div class="panel scroll">
-  <table>
-   <thead><tr><th>模型 · 推动层</th><th>行门变化</th><th>占差距</th><th>随机</th><th>Δlog P(行)</th><th>随机</th></tr></thead>
-   <tbody id="chainrows"></tbody>
-  </table>
- </div>
+<div>
+<h2 data-en="From one cell to a row's probability, the chain holds">从一个格子推到一行的概率，链条是通的</h2>
+<p data-en="On a trap cell's own token, push a little along the &quot;this cell is legal&quot; probe (α=1) and look at the row's gate and the row's probability at the row step. The gate opens by over 40% of the legal–trap gap and the probability rises, both about 3× a random direction. Changing a &quot;legal&quot; mark in one cell's representation passes through the readout heads and gates into that row's probability.">在一个陷阱格自己的 token 上，沿"该格合法"的探针方向往上推一点（α=1），看出行时这行的门和这行的概率。门打开了合法与陷阱差距的四成以上，概率随之上升，两者都是随机方向的约 3 倍。在格子表征里改一个"合法"标记，就能穿过读出头和门，变成那一行的概率。</p>
+<p class="note" data-en="Gate change is the contribution to the row logit; unpushed, the gate is −5.8 on legal cells and −192.6 on trap cells.">门变化单位为对行 logit 的贡献；未推动时合法格的门 −5.8，陷阱格 −192.6。</p>
+</div>
+<div class="panel scroll">
+<table>
+<thead><tr><th data-en="Model · push layer">模型 · 推动层</th><th data-en="Row gate change">行门变化</th><th data-en="Share of gap">占差距</th><th data-en="Random">随机</th><th data-en="Δlog P(row)">Δlog P(行)</th><th data-en="Random">随机</th></tr></thead>
+<tbody id="chainrows"></tbody>
+</table>
+</div>
 </div></section>
-
 <section class="band sec" id="turn"><div class="wrap two">
- <div>
-  <h2>把棋盘翻过来，错误跟着文本顺序走</h2>
-  <p>同一批局面换个朝向再问模型，概率映射回原来的格子。黑白棋规则和开局在这些对称下不变，变的只是每条线在文本里哪一端更晚。如果错误来自"远端线只能在封口子上判定"，那么陷阱变成近端就该少错，变成远端就该多错，远近不变的方向不该动。</p>
-  <p>主对角翻转离训练分布最近（合法质量 0.994 → 0.989），结果最干净：原来错得第二多的左下陷阱，翻成右上后误差降到四分之一；右上陷阱翻成左下后涨了 8 倍；其余 6 个方向几乎不动。10b 一样。</p>
-  <p>转 180° 时模型整体变差（0.966），因为 canon 训练数据都在规范朝向，旋转后的盘它没见过。但远近次序照样翻了：原来的近端陷阱变成远端后，误差是原远端变近端的 2.3 倍。</p>
- </div>
- <div class="panel scroll">
-  <h3>陷阱格平均概率（每万次），原盘 → 变换后</h3>
-  <table>
-   <thead><tr><th>变换 · 线的远近</th><th>10e</th><th>10b</th></tr></thead>
-   <tbody>
-    <tr><td>主对角 · 远→近（左下）</td><td class="k">12 → 3</td><td class="k">17 → 3</td></tr>
-    <tr><td>主对角 · 近→远（右上）</td><td class="k">2 → 17</td><td class="k">4 → 15</td></tr>
-    <tr><td>主对角 · 近→近（对照）</td><td>3 → 5</td><td>3 → 4</td></tr>
-    <tr><td>主对角 · 远→远（对照）</td><td>7 → 10</td><td>9 → 17</td></tr>
-    <tr><td>转 180° · 远→近</td><td>9 → 16</td><td>12 → 15</td></tr>
-    <tr><td>转 180° · 近→远</td><td class="k">3 → 37</td><td class="k">3 → 44</td></tr>
-   </tbody>
-  </table>
-  <p class="note">2000 盘留出局面，每类陷阱只有一个相邻对方子方向。</p>
- </div>
+<div>
+<h2 data-en="Flip the board and errors follow the text order">把棋盘翻过来，错误跟着文本顺序走</h2>
+<p data-en="Ask the model about the same positions in another orientation and map probabilities back to the original cells. Othello's rules and opening are invariant under these symmetries; only which end of each line comes later in the text changes. If errors come from &quot;far lines can only be judged at the seal&quot;, traps that become near should get fewer errors, traps that become far more, and directions whose near/far status is unchanged should not move.">同一批局面换个朝向再问模型，概率映射回原来的格子。黑白棋规则和开局在这些对称下不变，变的只是每条线在文本里哪一端更晚。如果错误来自"远端线只能在封口子上判定"，那么陷阱变成近端就该少错，变成远端就该多错，远近不变的方向不该动。</p>
+<p data-en="The main-diagonal flip is closest to the training distribution (legal mass 0.994 → 0.989) and gives the cleanest result: down-left traps, the second-worst, drop to a quarter of their error once flipped to up-right; up-right traps flipped to down-left rise 8×; the other 6 directions barely move. Same in 10b.">主对角翻转离训练分布最近（合法质量 0.994 → 0.989），结果最干净：原来错得第二多的左下陷阱，翻成右上后误差降到四分之一；右上陷阱翻成左下后涨了 8 倍；其余 6 个方向几乎不动。10b 一样。</p>
+<p data-en="Rotated 180° the model is worse overall (0.966), because canonical training data are all in the standard orientation and it has never seen rotated boards. Yet the near/far order still flips: near traps turned far err 2.3× as much as far traps turned near.">转 180° 时模型整体变差（0.966），因为 canon 训练数据都在规范朝向，旋转后的盘它没见过。但远近次序照样翻了：原来的近端陷阱变成远端后，误差是原远端变近端的 2.3 倍。</p>
+</div>
+<div class="panel scroll">
+<h3 data-en="Mean trap-cell probability (per 10,000), original → transformed">陷阱格平均概率（每万次），原盘 → 变换后</h3>
+<table>
+<thead><tr><th data-en="Transform · line near/far">变换 · 线的远近</th><th>10e</th><th>10b</th></tr></thead>
+<tbody>
+<tr><td data-en="Main diagonal · far → near (down-left)">主对角 · 远→近（左下）</td><td class="k">12 → 3</td><td class="k">17 → 3</td></tr>
+<tr><td data-en="Main diagonal · near → far (up-right)">主对角 · 近→远（右上）</td><td class="k">2 → 17</td><td class="k">4 → 15</td></tr>
+<tr><td data-en="Main diagonal · near → near (control)">主对角 · 近→近（对照）</td><td>3 → 5</td><td>3 → 4</td></tr>
+<tr><td data-en="Main diagonal · far → far (control)">主对角 · 远→远（对照）</td><td>7 → 10</td><td>9 → 17</td></tr>
+<tr><td data-en="180° · far → near">转 180° · 远→近</td><td>9 → 16</td><td>12 → 15</td></tr>
+<tr><td data-en="180° · near → far">转 180° · 近→远</td><td class="k">3 → 37</td><td class="k">3 → 44</td></tr>
+</tbody>
+</table>
+<p class="note" data-en="2000 held-out positions; each kind of trap has exactly one adjacent opponent-disc direction.">2000 盘留出局面，每类陷阱只有一个相邻对方子方向。</p>
+</div>
 </div></section>
-
 <section class="band sec" id="mines"><div class="wrap two">
- <div>
-  <h2>换到扫雷：同一条规律，另一套读出头</h2>
-  <p>同一个模型也会玩 9×9 扫雷，答案同样是"字母 + 数字"两个 token，只是字母变成行、数字变成列。老师总开阅读顺序里第一个能被单格规则证明安全的格子。一格的证明要读周围数字的 3×3 块，以及之前推出的雷；这些信息在文本里全部写完的位置，就是这格安全性能被算出的最早位置。</p>
-  <ul class="tight">
-   <li><strong>算在信息写完处。</strong>证明在格子之前写完的（近端），格子自己的 token 上读得清清楚楚，每层有几十到上百个专门神经元；写完在后面的（远端），除第 0 层外每层只有个位数。</li>
-   <li><strong>远端存放在证明完成处。</strong>数字块末尾那个 token 上能读出"有远端安全格的证明在这里完成"，L7.5 在两个模型里都专门去读这些位置，就像黑白棋读封口子。</li>
-   <li><strong>错误跟着走。</strong>扫雷训练没有规范朝向，可以把同一局面转成 8 个朝向、在盘内比较：老师格变成远端时，落在不安全格上的概率高出一个数量级，约九成局面如此。</li>
-   <li><strong>出口部分共用。</strong>黑白棋的 L9 门在扫雷里同号、关掉也会压低对应数字，但扫雷答案的余量有 8–18 个 logit，门只占一到一成半；主要计算各走各的。</li>
-  </ul>
-  <p class="note">读出头的分工在 10b 上没有复现，冗余比黑白棋更大。</p>
- </div>
- <div class="panel scroll">
-  <h3>扫雷的关键数字</h3>
-  <table>
-   <thead><tr><th>测量</th><th>10e</th><th>10b</th></tr></thead>
-   <tbody>
-    <tr><td>格 token 探针 AUROC，近端 / 远端</td><td class="k">0.99 / 0.95</td><td class="k">0.99 / 0.95</td></tr>
-    <tr><td>专门神经元每层，近端 / 远端</td><td>35–102 / 0–6（L0 为 20）</td><td>9–94 / 0–3（L0 为 23）</td></tr>
-    <tr><td>"证明在此完成"探针 AUROC</td><td class="k">0.98</td><td class="k">0.98</td></tr>
-    <tr><td>L7.5 读完成处 / 读其他块末</td><td>8.5 倍</td><td>12 倍</td></tr>
-    <tr><td>换朝向后不安全概率（每万次），近端 → 远端</td><td class="k">5 → 105</td><td class="k">14 → 105</td></tr>
-    <tr><td>远端更差的局面</td><td>90%</td><td>92%</td></tr>
-    <tr><td>关掉黑白棋的数字门，logit 变化（对照）</td><td>多数 −1.1 到 −2.2（对照 0 到 −0.2）</td><td>多数 −0.8 到 −1.7</td></tr>
-    <tr><td>消融 L7–L9 全部头，log P(老师格)</td><td>−4.9 / −4.5</td><td>−5.7 / −5.1</td></tr>
-   </tbody>
-  </table>
-  <p class="note">单格规则可解的留出局面，1500–2000 盘；换朝向只用旋转后的 7 个朝向配对，因为原朝向在老师按阅读顺序开格的路径上。</p>
- </div>
+<div>
+<h2 data-en="Minesweeper: the same rule, another set of readout heads">换到扫雷：同一条规律，另一套读出头</h2>
+<p data-en="The same model also plays 9×9 Minesweeper. The answer is again two tokens, &quot;letter + digit&quot;, only now the letter is the row and the digit the column. The teacher always opens the first cell in reading order that the single-cell rules prove safe. A cell's proof reads the 3×3 blocks of the numbers around it and earlier deduced mines; the position where all of that has been written is the earliest point where the cell's safety can be computed.">同一个模型也会玩 9×9 扫雷，答案同样是"字母 + 数字"两个 token，只是字母变成行、数字变成列。老师总开阅读顺序里第一个能被单格规则证明安全的格子。一格的证明要读周围数字的 3×3 块，以及之前推出的雷；这些信息在文本里全部写完的位置，就是这格安全性能被算出的最早位置。</p>
+<ul class="tight">
+<li data-en="&lt;strong&gt;Computed where the information is complete.&lt;/strong&gt; When the proof is complete before the cell (near), it reads clearly on the cell's own token, with dozens to a hundred dedicated neurons per layer; when it completes later (far), only a handful per layer apart from layer 0."><strong>算在信息写完处。</strong>证明在格子之前写完的（近端），格子自己的 token 上读得清清楚楚，每层有几十到上百个专门神经元；写完在后面的（远端），除第 0 层外每层只有个位数。</li>
+<li data-en='&lt;strong&gt;Far results are stored where the proof completes.&lt;/strong&gt; The last token of the number block carries "a proof of a far safe cell completes here", and L7.5 reads exactly these positions in both models, like reading the seal in Othello.'><strong>远端存放在证明完成处。</strong>数字块末尾那个 token 上能读出"有远端安全格的证明在这里完成"，L7.5 在两个模型里都专门去读这些位置，就像黑白棋读封口子。</li>
+<li data-en="&lt;strong&gt;Errors follow.&lt;/strong&gt; Minesweeper was not trained in a canonical orientation, so the same board can be turned into 8 orientations and compared within the board: when the teacher's cell becomes far, the probability on unsafe cells is an order of magnitude higher, on about 90% of boards."><strong>错误跟着走。</strong>扫雷训练没有规范朝向，可以把同一局面转成 8 个朝向、在盘内比较：老师格变成远端时，落在不安全格上的概率高出一个数量级，约九成局面如此。</li>
+<li data-en="&lt;strong&gt;The exit is partly shared.&lt;/strong&gt; The Othello L9 gates act with the same sign in Minesweeper and closing them lowers the matching digit, but Minesweeper answers have 8–18 logits of margin and the gates supply only 10–15%; the main computation is separate."><strong>出口部分共用。</strong>黑白棋的 L9 门在扫雷里同号、关掉也会压低对应数字，但扫雷答案的余量有 8–18 个 logit，门只占一到一成半；主要计算各走各的。</li>
+</ul>
+<p class="note" data-en="The readout heads' division of labour did not reproduce in 10b; redundancy is larger than in Othello.">读出头的分工在 10b 上没有复现，冗余比黑白棋更大。</p>
+</div>
+<div class="panel scroll">
+<h3 data-en="Minesweeper key numbers">扫雷的关键数字</h3>
+<table>
+<thead><tr><th data-en="Measure">测量</th><th>10e</th><th>10b</th></tr></thead>
+<tbody>
+<tr><td data-en="Cell-token probe AUROC, near / far">格 token 探针 AUROC，近端 / 远端</td><td class="k">0.99 / 0.95</td><td class="k">0.99 / 0.95</td></tr>
+<tr><td data-en="Dedicated neurons per layer, near / far">专门神经元每层，近端 / 远端</td><td data-en="35–102 / 0–6 (20 at L0)">35–102 / 0–6（L0 为 20）</td><td data-en="9–94 / 0–3 (23 at L0)">9–94 / 0–3（L0 为 23）</td></tr>
+<tr><td data-en='"Proof completes here" probe AUROC'>"证明在此完成"探针 AUROC</td><td class="k">0.98</td><td class="k">0.98</td></tr>
+<tr><td data-en="L7.5 reads completion points / other block ends">L7.5 读完成处 / 读其他块末</td><td data-en="8.5×">8.5 倍</td><td data-en="12×">12 倍</td></tr>
+<tr><td data-en="Unsafe probability after turning (per 10,000), near → far">换朝向后不安全概率（每万次），近端 → 远端</td><td class="k">5 → 105</td><td class="k">14 → 105</td></tr>
+<tr><td data-en="Boards where far is worse">远端更差的局面</td><td>90%</td><td>92%</td></tr>
+<tr><td data-en="Closing the Othello digit gates, logit change (control)">关掉黑白棋的数字门，logit 变化（对照）</td><td data-en="mostly −1.1 to −2.2 (control 0 to −0.2)">多数 −1.1 到 −2.2（对照 0 到 −0.2）</td><td data-en="mostly −0.8 to −1.7">多数 −0.8 到 −1.7</td></tr>
+<tr><td data-en="All L7–L9 heads ablated, log P(teacher cell)">消融 L7–L9 全部头，log P(老师格)</td><td>−4.9 / −4.5</td><td>−5.7 / −5.1</td></tr>
+</tbody>
+</table>
+<p class="note" data-en="Held-out boards solvable by single-cell rules, 1500–2000; turned boards pair only the 7 rotated orientations, because the original orientation lies on the path of a teacher opening cells in reading order.">单格规则可解的留出局面，1500–2000 盘；换朝向只用旋转后的 7 个朝向配对，因为原朝向在老师按阅读顺序开格的路径上。</p>
+</div>
 </div></section>
-
 <section class="band sec" id="tiles"><div class="wrap two">
- <div>
-  <h2>2048：没有要推的东西，只剩比较</h2>
-  <p>2048 的提示把四个走法（上、下、左、右）各自走完后的盘面依次写出来，模型只需在四个现成的盘面里挑一个。没有哪条信息要等到后面的 token 才能拼出来。</p>
-  <ul class="tight">
-   <li><strong>逐块评估，最后才比较。</strong>"这一步是老师的选择"在每块里逐行变清楚（AUROC 0.72 → 0.93）；答案位置的四选一探针到 L6 还只有 0.52，L10 才到 0.82。</li>
-   <li><strong>块的总结写在块的末尾之后。</strong>答案位置读老师那块时换成另一局的 K/V，越靠后的行伤得越多；只换块后紧跟的 3 个 token，就和换掉整块（23 个 token）差不多。这仍是"较晚一端"。</li>
-   <li><strong>没有顺序偏差。</strong>把每局转成 8 个朝向，让老师那一步落在第 1 到第 4 块，选对的概率都是 0.82，一致率 0.87–0.88。所有结果都已写好，没有"远端"可言。</li>
-  </ul>
-  <p class="note">上下与左右方向的错误没有系统差别。把四个走法的结果写进提示带来的大幅提升（到 2048 的比例 14% → 75%）与注意力方向无关，是省掉了推演。</p>
- </div>
- <div class="panel">
-  <h3>答案位置读老师那块时换掉的位置，log P(老师) 的下降</h3>
-  <div class="lg"><span><i style="background:var(--rand)"></i>块内的行与标签</span><span><i style="background:var(--far)"></i>块后紧跟的 3 个 token</span><span><i style="background:var(--mute)"></i>整块</span></div>
-  <div class="rows" id="tilesrows"></div>
-  <div class="axis"><span>0</span><span>−1.4</span></div>
-  <p class="note">四步都合法的留出局面 2000 个；所有 L1–L9 的头一起换，来源是另一局同版式的提示。每行上为 10e，下为 10b。</p>
- </div>
+<div>
+<h2 data-en="2048: nothing to push, only comparison">2048：没有要推的东西，只剩比较</h2>
+<p data-en="The 2048 prompt writes out the board after each of the four moves (up, down, left, right) in turn, so the model only has to pick one of four ready-made boards. No information has to wait for a later token to be assembled.">2048 的提示把四个走法（上、下、左、右）各自走完后的盘面依次写出来，模型只需在四个现成的盘面里挑一个。没有哪条信息要等到后面的 token 才能拼出来。</p>
+<ul class="tight">
+<li data-en="&lt;strong&gt;Evaluate each block, compare at the end.&lt;/strong&gt; &quot;This move is the teacher's choice&quot; becomes clearer row by row within each block (AUROC 0.72 → 0.93); the 4-way probe at the answer position is only 0.52 at L6 and reaches 0.82 at L10."><strong>逐块评估，最后才比较。</strong>"这一步是老师的选择"在每块里逐行变清楚（AUROC 0.72 → 0.93）；答案位置的四选一探针到 L6 还只有 0.52，L10 才到 0.82。</li>
+<li data-en="&lt;strong&gt;A block's summary is written after the block ends.&lt;/strong&gt; Replacing the teacher block's K/V with another game's at the answer position hurts more for later rows; replacing just the 3 tokens right after the block does as much as replacing the whole block (23 tokens). Still &quot;the later end&quot;."><strong>块的总结写在块的末尾之后。</strong>答案位置读老师那块时换成另一局的 K/V，越靠后的行伤得越多；只换块后紧跟的 3 个 token，就和换掉整块（23 个 token）差不多。这仍是"较晚一端"。</li>
+<li data-en="&lt;strong&gt;No order bias.&lt;/strong&gt; Turning each game into 8 orientations puts the teacher's move in block 1 to 4; the probability of choosing it is 0.82 every time, agreement 0.87–0.88. Every result is already written out, so there is no &quot;far&quot;."><strong>没有顺序偏差。</strong>把每局转成 8 个朝向，让老师那一步落在第 1 到第 4 块，选对的概率都是 0.82，一致率 0.87–0.88。所有结果都已写好，没有"远端"可言。</li>
+</ul>
+<p class="note" data-en="Errors show no systematic difference between vertical and horizontal moves. The big gain from writing the four moves' results into the prompt (reaching 2048: 14% → 75%) has nothing to do with attention direction; it saves the look-ahead.">上下与左右方向的错误没有系统差别。把四个走法的结果写进提示带来的大幅提升（到 2048 的比例 14% → 75%）与注意力方向无关，是省掉了推演。</p>
+</div>
+<div class="panel">
+<h3 data-en="Drop in log P(teacher) when positions read for the teacher block are replaced at the answer position">答案位置读老师那块时换掉的位置，log P(老师) 的下降</h3>
+<div class="lg" data-en='&lt;span&gt;&lt;i style="background:var(--rand)"&gt;&lt;/i&gt;Rows and label inside the block&lt;/span&gt;&lt;span&gt;&lt;i style="background:var(--far)"&gt;&lt;/i&gt;3 tokens right after the block&lt;/span&gt;&lt;span&gt;&lt;i style="background:var(--mute)"&gt;&lt;/i&gt;Whole block&lt;/span&gt;'><span><i style="background:var(--rand)"></i>块内的行与标签</span><span><i style="background:var(--far)"></i>块后紧跟的 3 个 token</span><span><i style="background:var(--mute)"></i>整块</span></div>
+<div class="rows" id="tilesrows"></div>
+<div class="axis"><span>0</span><span>−1.4</span></div>
+<p class="note" data-en="2000 held-out positions where all four moves are legal; all L1–L9 heads replaced together, from another prompt of the same layout. In each pair, top is 10e, bottom 10b.">四步都合法的留出局面 2000 个；所有 L1–L9 的头一起换，来源是另一局同版式的提示。每行上为 10e，下为 10b。</p>
+</div>
 </div></section>
-
 <section class="band sec" id="cube"><div class="wrap two">
- <div>
-  <h2>魔方：棱块守先后，角块看白色那面</h2>
-  <p>魔方的提示按面（U R F D L B）列出 54 张贴纸，一个块的两三张贴纸分在不同行，常隔十几个 token；单看一张只知道一种颜色。</p>
-  <ul class="tight">
-   <li><strong>棱块的身份只在后一张贴纸上。</strong>在随机打乱的魔方上，"这个棱块含白色"在前一张贴纸上是 0.50，在后一张上 L8 达到 0.985。比棋盘游戏晚得多（那里 L2–L4 就有），因为没有邻居头可借。</li>
-   <li><strong>读出也读后一张。</strong>给出第一步动作时，L9.1、L9.6、L9.8 看目标块最后一张贴纸；换掉棱块第 1 张贴纸的 K/V，在每个阶段、两个模型里都是 0，换第 2 张降 2.3–4.5。</li>
-   <li><strong>角块没有被拼成一个整体。</strong>在任何一张贴纸上，"这是哪个角块"的探针最多 0.49–0.52（猜中概率 0.25）。F2L 的答案直接读角块的白色贴纸，不管它在文本里排第几；侧面颜色的贴纸只起小作用。F2L 要知道的正是角块白色朝哪里，白色贴纸的位置直接给出这一点。</li>
-  </ul>
- </div>
- <div class="panel scroll">
-  <h3>魔方的关键数字</h3>
-  <table>
-   <thead><tr><th>测量</th><th>10e</th><th>10b</th></tr></thead>
-   <tbody>
-    <tr><td>棱块"含白色"探针，伙伴在后 / 在前</td><td class="k">0.50 / 0.985</td><td class="k">0.51 / 0.953</td></tr>
-    <tr><td>棱块身份探针（猜中 0.25），伙伴在后 / 在前</td><td>0.26 / 0.85</td><td>0.25 / 0.78</td></tr>
-    <tr><td>角块身份探针，最好的一组</td><td>0.49</td><td>0.52</td></tr>
-    <tr><td>L9 头看最后贴纸 / 较早贴纸 / 其他</td><td>0.15–0.29 / 0.01–0.08 / 0.002</td><td>0.13–0.23 / 0.01–0.07 / 0.003</td></tr>
-    <tr><td>Cross-1 换较早 / 最后的贴纸</td><td>−0.06 / −3.87</td><td>−0.02 / −2.75</td></tr>
-    <tr><td>F2L 换棱块第 1 / 第 2 张</td><td class="k">0.00 / −2.3 到 −4.5</td><td class="k">0.00 / −2.6 到 −3.4</td></tr>
-    <tr><td>F2L 换角块白色 / 侧色贴纸</td><td>−2.0 到 −5.0（排最前时多为 0）/ 0 到 −1.1</td><td>−1.1 到 −6.3 / −0.1 到 −0.9</td></tr>
-    <tr><td>换一张无关贴纸（对照）</td><td>0 到 −0.2</td><td>0 到 −0.1</td></tr>
-   </tbody>
-  </table>
-  <p class="note">数字为第一步动作的 log P 变化。探针只用 Cross-1 局面：后面阶段已还原的块待在原位，贴纸位置本身就会泄露身份。</p>
- </div>
+<div>
+<h2 data-en="Rubik's cube: edges follow text order, corners look at the white face">魔方：棱块守先后，角块看白色那面</h2>
+<p data-en="The cube prompt lists the 54 stickers face by face (U R F D L B). The two or three stickers of a piece sit in different rows, often a dozen tokens apart; a single sticker only shows one colour.">魔方的提示按面（U R F D L B）列出 54 张贴纸，一个块的两三张贴纸分在不同行，常隔十几个 token；单看一张只知道一种颜色。</p>
+<ul class="tight">
+<li data-en="&lt;strong&gt;An edge's identity exists only on its later sticker.&lt;/strong&gt; On scrambled cubes, &quot;this edge contains white&quot; is 0.50 on the earlier sticker and reaches 0.985 at L8 on the later one. Much later than the board games (L2–L4 there), because there are no neighbour heads to borrow."><strong>棱块的身份只在后一张贴纸上。</strong>在随机打乱的魔方上，"这个棱块含白色"在前一张贴纸上是 0.50，在后一张上 L8 达到 0.985。比棋盘游戏晚得多（那里 L2–L4 就有），因为没有邻居头可借。</li>
+<li data-en="&lt;strong&gt;The readout reads the later one too.&lt;/strong&gt; When giving the first move, L9.1, L9.6 and L9.8 look at the target piece's last sticker; replacing the K/V of an edge's first sticker does exactly 0 in every stage and both models, replacing the second costs 2.3–4.5."><strong>读出也读后一张。</strong>给出第一步动作时，L9.1、L9.6、L9.8 看目标块最后一张贴纸；换掉棱块第 1 张贴纸的 K/V，在每个阶段、两个模型里都是 0，换第 2 张降 2.3–4.5。</li>
+<li data-en="&lt;strong&gt;Corners are not assembled into a whole.&lt;/strong&gt; On any sticker, a probe for &quot;which corner is this&quot; reaches at most 0.49–0.52 (chance 0.25). F2L answers read the corner's white sticker directly, wherever it sits in the text; side-colour stickers matter little. F2L needs to know where the corner's white faces, and the white sticker's position says exactly that."><strong>角块没有被拼成一个整体。</strong>在任何一张贴纸上，"这是哪个角块"的探针最多 0.49–0.52（猜中概率 0.25）。F2L 的答案直接读角块的白色贴纸，不管它在文本里排第几；侧面颜色的贴纸只起小作用。F2L 要知道的正是角块白色朝哪里，白色贴纸的位置直接给出这一点。</li>
+</ul>
+</div>
+<div class="panel scroll">
+<h3 data-en="Cube key numbers">魔方的关键数字</h3>
+<table>
+<thead><tr><th data-en="Measure">测量</th><th>10e</th><th>10b</th></tr></thead>
+<tbody>
+<tr><td data-en='Edge "contains white" probe, partner later / earlier'>棱块"含白色"探针，伙伴在后 / 在前</td><td class="k">0.50 / 0.985</td><td class="k">0.51 / 0.953</td></tr>
+<tr><td data-en="Edge identity probe (chance 0.25), partner later / earlier">棱块身份探针（猜中 0.25），伙伴在后 / 在前</td><td>0.26 / 0.85</td><td>0.25 / 0.78</td></tr>
+<tr><td data-en="Corner identity probe, best set">角块身份探针，最好的一组</td><td>0.49</td><td>0.52</td></tr>
+<tr><td data-en="L9 heads on last sticker / earlier stickers / others">L9 头看最后贴纸 / 较早贴纸 / 其他</td><td>0.15–0.29 / 0.01–0.08 / 0.002</td><td>0.13–0.23 / 0.01–0.07 / 0.003</td></tr>
+<tr><td data-en="Cross-1, replace earlier / last sticker">Cross-1 换较早 / 最后的贴纸</td><td>−0.06 / −3.87</td><td>−0.02 / −2.75</td></tr>
+<tr><td data-en="F2L, replace edge sticker 1 / 2">F2L 换棱块第 1 / 第 2 张</td><td class="k" data-en="0.00 / −2.3 to −4.5">0.00 / −2.3 到 −4.5</td><td class="k" data-en="0.00 / −2.6 to −3.4">0.00 / −2.6 到 −3.4</td></tr>
+<tr><td data-en="F2L, replace corner white / side-colour sticker">F2L 换角块白色 / 侧色贴纸</td><td data-en="−2.0 to −5.0 (mostly 0 when first) / 0 to −1.1">−2.0 到 −5.0（排最前时多为 0）/ 0 到 −1.1</td><td data-en="−1.1 to −6.3 / −0.1 to −0.9">−1.1 到 −6.3 / −0.1 到 −0.9</td></tr>
+<tr><td data-en="Replace an unrelated sticker (control)">换一张无关贴纸（对照）</td><td data-en="0 to −0.2">0 到 −0.2</td><td data-en="0 to −0.1">0 到 −0.1</td></tr>
+</tbody>
+</table>
+<p class="note" data-en="Numbers are changes in log P of the first move. Probes use only Cross-1 positions: in later stages, solved pieces sit in place and sticker positions leak identity.">数字为第一步动作的 log P 变化。探针只用 Cross-1 局面：后面阶段已还原的块待在原位，贴纸位置本身就会泄露身份。</p>
+</div>
 </div></section>
-
 <section class="band sec" id="four"><div class="wrap two">
- <div>
-  <h2>四个游戏放在一起</h2>
-  <p>共同点来自因果掩码：一条信息只能在它的输入全部出现之后的 token 上算出，答案位置的 L7–L9 头再去那里读。差别在于信息要不要跨越文本顺序去拼。</p>
-  <p>当任务真正需要的是某一个特定 token（魔方角块的白色贴纸）时，模型直接读它，不再按先后顺序。</p>
-  <p>如果这些偏差真来自因果掩码，拿掉它就该消失。下一节直接做了这个实验。</p>
- </div>
- <div class="panel scroll">
-  <table>
-   <thead><tr><th>游戏</th><th>信息在哪算出</th><th>错误或偏差</th><th>提示改成双向后</th></tr></thead>
-   <tbody>
-    <tr><td>黑白棋</td><td>线的较晚一端，L1–L6 方向神经元</td><td>集中在远端方向</td><td>远端缺陷消失，棋力 +8.5 到 +13.4</td></tr>
-    <tr><td>扫雷</td><td>证明写完的那个数字块末尾</td><td>远端不安全概率高一个数量级</td><td>原朝向上消失，胜率追平老师</td></tr>
-    <tr><td>2048</td><td>每块的末尾之后，L8–L10 才比较</td><td>没有顺序偏差</td><td>待测</td></tr>
-    <tr><td>魔方</td><td>棱块在后一张贴纸，L6–L8；角块读白色贴纸</td><td>未测</td><td>待测</td></tr>
-   </tbody>
-  </table>
- </div>
+<div>
+<h2 data-en="The four games together">四个游戏放在一起</h2>
+<p data-en="What they share comes from the causal mask: a piece of information can only be computed on a token after all its inputs have appeared, and L7–L9 heads at the answer position read it there. They differ in whether the information has to be assembled across text order.">共同点来自因果掩码：一条信息只能在它的输入全部出现之后的 token 上算出，答案位置的 L7–L9 头再去那里读。差别在于信息要不要跨越文本顺序去拼。</p>
+<p data-en="When the task really needs one specific token (a corner's white sticker), the model reads it directly, regardless of order.">当任务真正需要的是某一个特定 token（魔方角块的白色贴纸）时，模型直接读它，不再按先后顺序。</p>
+<p data-en="If these biases really come from the causal mask, removing it should make them disappear. The next section runs that experiment.">如果这些偏差真来自因果掩码，拿掉它就该消失。下一节直接做了这个实验。</p>
+</div>
+<div class="panel scroll">
+<table>
+<thead><tr><th data-en="Game">游戏</th><th data-en="Where information is computed">信息在哪算出</th><th data-en="Errors or bias">错误或偏差</th><th data-en="With a bidirectional prompt">提示改成双向后</th></tr></thead>
+<tbody>
+<tr><td data-en="Othello">黑白棋</td><td data-en="Later end of the line, L1–L6 direction neurons">线的较晚一端，L1–L6 方向神经元</td><td data-en="Concentrated in far directions">集中在远端方向</td><td data-en="Far defect gone, play +8.5 to +13.4">远端缺陷消失，棋力 +8.5 到 +13.4</td></tr>
+<tr><td data-en="Minesweeper">扫雷</td><td data-en="End of the number block where the proof completes">证明写完的那个数字块末尾</td><td data-en="Far unsafe probability an order of magnitude higher">远端不安全概率高一个数量级</td><td data-en="Gone in the original orientation, win rate matches the teacher">原朝向上消失，胜率追平老师</td></tr>
+<tr><td>2048</td><td data-en="After each block ends, compared only at L8–L10">每块的末尾之后，L8–L10 才比较</td><td data-en="No order bias">没有顺序偏差</td><td data-en="To be tested">待测</td></tr>
+<tr><td data-en="Rubik's cube">魔方</td><td data-en="Edges on the later sticker, L6–L8; corners read the white sticker">棱块在后一张贴纸，L6–L8；角块读白色贴纸</td><td data-en="Not tested">未测</td><td data-en="To be tested">待测</td></tr>
+</tbody>
+</table>
+</div>
 </div></section>
-
 <section class="band sec" id="bidir"><div class="wrap two">
- <div>
-  <h2>把因果掩码拿掉：远端缺陷消失，棋力上来了</h2>
-  <p>上面每个游戏的偏差都指向同一个原因：注意力只能往前看。检验办法是让提示内部双向可见（前缀 LM：提示里的 token 互相看得见，答案仍从左往右生成），其余完全不变：同一个底座、同一批训练数据、同样的步数。预测在看到结果之前写下，再逐条核对。</p>
-  <ul class="tight">
-   <li><strong>远端信号搬回格子自己身上。</strong>黑白棋往下、往右的线，在空格自己 token 上的探针：因果模型停在 0.79–0.87，双向模型在 L2–L4 达到 1.000。扫雷远端安全格：0.95 → 0.997，和近端一样。</li>
-   <li><strong>远端错误消失，而且对照分得清原因。</strong>把棋盘写两遍也能修好；第二遍全写成"?"的空棋盘修不好。起作用的是能看到全部内容，不是多出来的位置。</li>
-   <li><strong>读出换了路。</strong>读封口子的通路消失（0.38 → 0.01）；行标、换行这些能看到整行的 token 成了新的汇总点。</li>
-   <li><strong>棋力随数据显现。</strong>5 万盘时看不出差别，部分原因是评测时屏蔽了非法步，把合法性从测量里拿掉了。12 万盘时差距打开，换种子交叉比较四组全为正；不旋转棋盘、不屏蔽非法步时差距最大，对老师也第一次显著。</li>
-   <li><strong>兜底变得多余。</strong>双向模型在原始朝向上直接生成（对 ab4 53.6%），与规范朝向加屏蔽（53.0% / 55.3%）持平；因果模型这两项兜底合起来仍值约 4 个点。</li>
-   <li><strong>扫雷同样。</strong>胜率的上限是老师的 95.3%（剩下的局面只能猜）。双向把差距从 2.5 个点缩到 0.5，数据加到 16 万局时为 95.1%。</li>
-  </ul>
-  <p class="note">扫雷在训练中没见过的旋转朝向上，远端仍略差，但差距随数据缩小：0.0064（因果）→ 0.0009 → 0.0003；原始朝向上已无差别。</p>
- </div>
- <div class="panel scroll">
-  <h3>同一配方，只改注意力掩码：因果 → 双向</h3>
-  <table class="wrapfirst">
-   <thead><tr><th>测量</th><th>因果</th><th>双向</th><th>差（p）</th></tr></thead>
-   <tbody>
-    <tr><td>黑白棋远端方向探针，格 token</td><td>0.79–0.87</td><td class="k">1.000</td><td class="k"></td></tr>
-    <tr><td>黑白棋陷阱概率（每万次），远端 / 近端</td><td>12 / 3</td><td class="k">3 / 1</td><td class="k"></td></tr>
-    <tr><td>12 万盘，屏蔽非法步，对 ab4</td><td>44.5%</td><td class="k">53.0%</td><td class="k">+8.5（0.005）</td></tr>
-    <tr><td>换种子交叉四组，对 ab4</td><td></td><td class="k"></td><td class="k">+8.5 到 +10.8（均 &lt;0.005）</td></tr>
-    <tr><td>原始朝向直接生成，对 ab4</td><td>40.3%</td><td class="k">53.6%</td><td class="k">+13.4（&lt;0.0001）</td></tr>
-    <tr><td>原始朝向直接生成，对老师</td><td>10.6%</td><td class="k">17.4%</td><td class="k">+6.8（0.002）</td></tr>
-    <tr><td>直接生成每步合法率</td><td>99.86–99.97%</td><td class="k">99.97–100%</td><td class="k"></td></tr>
-    <tr><td>扫雷胜率（老师 95.3%）</td><td>92.8%</td><td class="k">94.8%</td><td class="k">+2.0（0.0004）</td></tr>
-    <tr><td>扫雷远端安全格探针</td><td>0.95</td><td class="k">0.997</td><td class="k"></td></tr>
-    <tr><td>扫雷不安全概率，单规则 / 联立推理</td><td></td><td class="k"></td><td class="k">−82% / −29%</td></tr>
-   </tbody>
-  </table>
-  <p class="note">单任务模型，从底座 m2 训练；黑白棋每个对手 472 盘、扫雷 1000 局，均为同局配对检验。换种子的差异：黑白棋对 ab4 为 0 到 2.3 个点，扫雷胜率 0.3 个点。黑白棋 5 万盘、屏蔽非法步时，双向与因果持平（对 ab4 37.7% 对 38.1%）。</p>
- </div>
+<div>
+<h2 data-en="Remove the causal mask: the far defect disappears and play gets stronger">把因果掩码拿掉：远端缺陷消失，棋力上来了</h2>
+<p data-en="Every game above points to the same cause: attention only looks back. The test makes the prompt bidirectional (a prefix LM: prompt tokens see each other, the answer is still generated left to right) and changes nothing else: same base, same training data, same number of steps. Predictions were written down before seeing results and then checked one by one.">上面每个游戏的偏差都指向同一个原因：注意力只能往前看。检验办法是让提示内部双向可见（前缀 LM：提示里的 token 互相看得见，答案仍从左往右生成），其余完全不变：同一个底座、同一批训练数据、同样的步数。预测在看到结果之前写下，再逐条核对。</p>
+<ul class="tight">
+<li data-en="&lt;strong&gt;Far signals move back onto the cell itself.&lt;/strong&gt; For Othello lines running down or right, a probe on the empty cell's own token: the causal model stays at 0.79–0.87, the bidirectional one reaches 1.000 by L2–L4. Minesweeper far safe cells: 0.95 → 0.997, same as near."><strong>远端信号搬回格子自己身上。</strong>黑白棋往下、往右的线，在空格自己 token 上的探针：因果模型停在 0.79–0.87，双向模型在 L2–L4 达到 1.000。扫雷远端安全格：0.95 → 0.997，和近端一样。</li>
+<li data-en='&lt;strong&gt;Far errors disappear, and controls tell why.&lt;/strong&gt; Writing the board twice also fixes it; a second board of all "?" does not. What matters is seeing all the content, not having extra positions.'><strong>远端错误消失，而且对照分得清原因。</strong>把棋盘写两遍也能修好；第二遍全写成"?"的空棋盘修不好。起作用的是能看到全部内容，不是多出来的位置。</li>
+<li data-en="&lt;strong&gt;The readout takes another route.&lt;/strong&gt; The path through the sealing disc disappears (0.38 → 0.01); row labels and line breaks, which can see the whole row, become new gathering points."><strong>读出换了路。</strong>读封口子的通路消失（0.38 → 0.01）；行标、换行这些能看到整行的 token 成了新的汇总点。</li>
+<li data-en="&lt;strong&gt;Strength shows with data.&lt;/strong&gt; At 50k games there is no difference, partly because evaluation masked illegal moves and so took legality out of the measurement. At 120k the gap opens, positive in all four cross-seed comparisons; it is largest without rotating the board or masking illegal moves, and significant against the teacher for the first time."><strong>棋力随数据显现。</strong>5 万盘时看不出差别，部分原因是评测时屏蔽了非法步，把合法性从测量里拿掉了。12 万盘时差距打开，换种子交叉比较四组全为正；不旋转棋盘、不屏蔽非法步时差距最大，对老师也第一次显著。</li>
+<li data-en="&lt;strong&gt;The fallbacks become unnecessary.&lt;/strong&gt; The bidirectional model generating directly in the original orientation (53.6% against ab4) matches the canonical orientation with masking (53.0% / 55.3%); for the causal model those two fallbacks are still worth about 4 points."><strong>兜底变得多余。</strong>双向模型在原始朝向上直接生成（对 ab4 53.6%），与规范朝向加屏蔽（53.0% / 55.3%）持平；因果模型这两项兜底合起来仍值约 4 个点。</li>
+<li data-en="&lt;strong&gt;Minesweeper too.&lt;/strong&gt; The win-rate ceiling is the teacher's 95.3% (the rest are forced guesses). Bidirectional attention narrows the gap from 2.5 points to 0.5, and to 95.1% with 160k games."><strong>扫雷同样。</strong>胜率的上限是老师的 95.3%（剩下的局面只能猜）。双向把差距从 2.5 个点缩到 0.5，数据加到 16 万局时为 95.1%。</li>
+</ul>
+<p class="note" data-en="On rotated orientations never seen in training, far is still slightly worse in Minesweeper, but the gap shrinks with data: 0.0064 (causal) → 0.0009 → 0.0003; in the original orientation there is no difference.">扫雷在训练中没见过的旋转朝向上，远端仍略差，但差距随数据缩小：0.0064（因果）→ 0.0009 → 0.0003；原始朝向上已无差别。</p>
+</div>
+<div class="panel scroll">
+<h3 data-en="Same recipe, only the attention mask changes: causal → bidirectional">同一配方，只改注意力掩码：因果 → 双向</h3>
+<table class="wrapfirst">
+<thead><tr><th data-en="Measure">测量</th><th data-en="Causal">因果</th><th data-en="Bidir">双向</th><th data-en="Diff (p)">差（p）</th></tr></thead>
+<tbody>
+<tr><td data-en="Othello far-direction probe, cell token">黑白棋远端方向探针，格 token</td><td>0.79–0.87</td><td class="k">1.000</td><td class="k"></td></tr>
+<tr><td data-en="Othello trap probability (per 10,000), far / near">黑白棋陷阱概率（每万次），远端 / 近端</td><td>12 / 3</td><td class="k">3 / 1</td><td class="k"></td></tr>
+<tr><td data-en="120k games, illegal moves masked, vs ab4">12 万盘，屏蔽非法步，对 ab4</td><td>44.5%</td><td class="k">53.0%</td><td class="k">+8.5（0.005）</td></tr>
+<tr><td data-en="Cross-seed, four pairs, vs ab4">换种子交叉四组，对 ab4</td><td></td><td class="k"></td><td class="k" data-en="+8.5 to +10.8 (all &amp;lt;0.005)">+8.5 到 +10.8（均 &lt;0.005）</td></tr>
+<tr><td data-en="Original orientation, direct generation, vs ab4">原始朝向直接生成，对 ab4</td><td>40.3%</td><td class="k">53.6%</td><td class="k">+13.4（&lt;0.0001）</td></tr>
+<tr><td data-en="Original orientation, direct generation, vs teacher">原始朝向直接生成，对老师</td><td>10.6%</td><td class="k">17.4%</td><td class="k">+6.8（0.002）</td></tr>
+<tr><td data-en="Legal rate per move, direct generation">直接生成每步合法率</td><td>99.86–99.97%</td><td class="k">99.97–100%</td><td class="k"></td></tr>
+<tr><td data-en="Minesweeper win rate (teacher 95.3%)">扫雷胜率（老师 95.3%）</td><td>92.8%</td><td class="k">94.8%</td><td class="k">+2.0（0.0004）</td></tr>
+<tr><td data-en="Minesweeper far safe-cell probe">扫雷远端安全格探针</td><td>0.95</td><td class="k">0.997</td><td class="k"></td></tr>
+<tr><td data-en="Minesweeper unsafe probability, single-rule / coupled">扫雷不安全概率，单规则 / 联立推理</td><td></td><td class="k"></td><td class="k">−82% / −29%</td></tr>
+</tbody>
+</table>
+<p class="note" data-en="Single-task models trained from the base m2; Othello 472 games per opponent, Minesweeper 1000 games, all paired on the same games. Seed differences: Othello vs ab4 0 to 2.3 points, Minesweeper win rate 0.3 points. At 50k Othello games with masking, bidirectional and causal tie (37.7% vs 38.1% against ab4).">单任务模型，从底座 m2 训练；黑白棋每个对手 472 盘、扫雷 1000 局，均为同局配对检验。换种子的差异：黑白棋对 ab4 为 0 到 2.3 个点，扫雷胜率 0.3 个点。黑白棋 5 万盘、屏蔽非法步时，双向与因果持平（对 ab4 37.7% 对 38.1%）。</p>
+</div>
 </div></section>
-
 <section class="band sec" id="limits"><div class="wrap two">
- <div>
-  <h2>结论成立，但电路冗余很大</h2>
-  <ul class="tight">
-   <li>单个头、单个神经元的作用都很小：任何一个头最多 −0.01；行神经元前 30 个一起修补只解释 28%。</li>
-   <li>出行时单独拿掉 L7、L8 或 L9 任一层的头都只降约 0.01，三层一起拿掉降 0.53：层间互为备份。</li>
-   <li>已识别的读出头只占行门输入的 23–26%，其余来自更分散的头和 MLP。</li>
-  </ul>
- </div>
- <div class="panel">
-  <h3>对照与复现</h3>
-  <ul class="tight">
-   <li>每个推动都配 3 个随机方向，同样范数；每个消融配同样大小的随机神经元或随机头。</li>
-   <li>独立训练的 10b 复现了：行门编号、读头分工、双分离、端到端推动。</li>
-  </ul>
-  <p class="note">脚本在 <a href="https://github.com/pancerZH/pinwheel-llm/tree/main/scripts">pinwheel-llm</a> 的 <code>scripts/othello_*.py</code>、<code>mines_*.py</code>、<code>tiles_*.py</code>、<code>cube_*.py</code>；数字取自 2026-12-03 至 12-04 的运行；双向对照的训练脚本是 <code>pinwheel/model.py</code> 的前缀 LM 选项。</p>
- </div>
+<div>
+<h2 data-en="The conclusions hold, but the circuit is highly redundant">结论成立，但电路冗余很大</h2>
+<ul class="tight">
+<li data-en="Any single head or neuron does little: at most −0.01 for any head; patching the top 30 row neurons together explains only 28%.">单个头、单个神经元的作用都很小：任何一个头最多 −0.01；行神经元前 30 个一起修补只解释 28%。</li>
+<li data-en="At the row step, removing the heads of L7, L8 or L9 alone costs only about 0.01; removing all three costs 0.53: the layers back each other up.">出行时单独拿掉 L7、L8 或 L9 任一层的头都只降约 0.01，三层一起拿掉降 0.53：层间互为备份。</li>
+<li data-en="The identified readout heads supply only 23–26% of the row gates' input; the rest comes from more diffuse heads and MLPs.">已识别的读出头只占行门输入的 23–26%，其余来自更分散的头和 MLP。</li>
+</ul>
+</div>
+<div class="panel">
+<h3 data-en="Controls and replication">对照与复现</h3>
+<ul class="tight">
+<li data-en="Every push is paired with 3 random directions of the same norm; every ablation with random neurons or heads of the same size.">每个推动都配 3 个随机方向，同样范数；每个消融配同样大小的随机神经元或随机头。</li>
+<li data-en="The independently trained 10b reproduces the row-gate indices, the readout division of labour, the double dissociation and the end-to-end push.">独立训练的 10b 复现了：行门编号、读头分工、双分离、端到端推动。</li>
+</ul>
+<p class="note" data-en='Scripts are in &lt;a href="https://github.com/pancerZH/pinwheel-llm/tree/main/scripts"&gt;pinwheel-llm&lt;/a&gt; under &lt;code&gt;scripts/othello_*.py&lt;/code&gt;, &lt;code&gt;mines_*.py&lt;/code&gt;, &lt;code&gt;tiles_*.py&lt;/code&gt;, &lt;code&gt;cube_*.py&lt;/code&gt;; numbers from runs on 2026-12-03 to 12-04; the bidirectional controls use the prefix-LM option in &lt;code&gt;pinwheel/model.py&lt;/code&gt;.'>脚本在 <a href="https://github.com/pancerZH/pinwheel-llm/tree/main/scripts">pinwheel-llm</a> 的 <code>scripts/othello_*.py</code>、<code>mines_*.py</code>、<code>tiles_*.py</code>、<code>cube_*.py</code>；数字取自 2026-12-03 至 12-04 的运行；双向对照的训练脚本是 <code>pinwheel/model.py</code> 的前缀 LM 选项。</p>
+</div>
 </div></section>
-
-<footer class="band"><div class="wrap">模型：10e（quint-canon，120k 步）、10b（quint-canon）、底座 m2（4b-anneal）；双向对照为同配方的单任务模型（黑白棋 5 万、12 万盘，扫雷 10 万、16 万局）。10 层，d 640，d_ff 1728，10 个头。</div></footer>
-
+<footer class="band"><div class="wrap" data-en="Models: 10e (quint-canon, 120k games), 10b (quint-canon), base m2 (4b-anneal); the bidirectional controls are single-task models with the same recipe (Othello 50k and 120k games, Minesweeper 100k and 160k games). 10 layers, d 640, d_ff 1728, 10 heads.">模型：10e（quint-canon，12 万盘黑白棋）、10b（quint-canon）、底座 m2（4b-anneal）；双向对照为同配方的单任务模型（黑白棋 5 万、12 万盘，扫雷 10 万、16 万局）。10 层，d 640，d_ff 1728，10 个头。</div></footer>
 <script>
-{
+let lang = 'zh';
+const LEX = {"左上":"up-left","上":"up","右上":"up-right","左":"left","右":"right","左下":"down-left","下":"down","右下":"down-right",
+  "10e 读空格":"10e cell","10e 读封口子":"10e seal","10b 读空格":"10b cell","10b 读封口子":"10b seal",
+  "近端 T":"near T","远端 T":"far T","推动空格 T":"push cell T","推动封口子 S":"push seal S",
+  "块后 3 个":"3 after","整块":"whole block","本块标签":"block label"};
+function L(s){
+  if (lang !== 'en' || !s) return s;
+  if (LEX[s]) return LEX[s];
+  let m;
+  if ((m = s.match(/^第 (\d) 行$/))) return 'row ' + m[1];
+  if ((m = s.match(/^行 (\d)$/))) return 'row ' + m[1];
+  if ((m = s.match(/^列 ([a-h])$/))) return 'col ' + m[1];
+  return s;
+}
+function draw(){
 const trap=[["左上",1.6,0],["上",7.4,0],["右上",2.0,0],["左",2.3,0],["右",1.5,1],["左下",12.1,1],["下",16.9,1],["右下",4.9,1]];
 const tm=18;
-document.getElementById('trap').innerHTML=trap.map(([n,v,f])=>`<div class="row"><span>${n}</span><div class="bar" style="width:${v/tm*100}%;background:var(${f?'--far':'--near'})"></div><span class="v">${v.toFixed(1)}</span></div>`).join('');
+document.getElementById('trap').innerHTML=trap.map(([n,v,f])=>`<div class="row"><span>${L(n)}</span><div class="bar" style="width:${v/tm*100}%;background:var(${f?'--far':'--near'})"></div><span class="v">${v.toFixed(1)}</span></div>`).join('');
 
 const heads=[["10e 读空格",-0.146,0.049],["10e 读封口子",0.076,-0.088],["10b 读空格",-0.151,0.054],["10b 读封口子",0.060,-0.088]];
 const sc=0.16,pos=v=>50+v/sc*50;
 const dv=(v,c)=>{const a=pos(Math.min(0,v)),b=pos(Math.max(0,v));return `<div class="dv" style="left:${a}%;width:${b-a}%;background:var(${c})"></div>`};
 const fmt=v=>(v>0?'+':'−')+Math.abs(v).toFixed(3);
-document.getElementById('heads').innerHTML=heads.map(([n,a,b])=>`<div class="rows" style="margin-bottom:12px"><div class="row"><span>${n}</span><div class="track"><div class="mid"></div>${dv(a,'--near')}</div><span class="v">${fmt(a)}</span></div><div class="row"><span></span><div class="track"><div class="mid"></div>${dv(b,'--far')}</div><span class="v">${fmt(b)}</span></div></div>`).join('');
+document.getElementById('heads').innerHTML=heads.map(([n,a,b])=>`<div class="rows" style="margin-bottom:12px"><div class="row"><span>${L(n)}</span><div class="track"><div class="mid"></div>${dv(a,'--near')}</div><span class="v">${fmt(a)}</span></div><div class="row"><span></span><div class="track"><div class="mid"></div>${dv(b,'--far')}</div><span class="v">${fmt(b)}</span></div></div>`).join('');
 
 const mx=[["近端 T",[-4.69,-2.63],[0.09,0.09]],["远端 T",[-0.94,-0.88],[-2.13,-0.88]]];
 const s2=v=>(v>0?'+':v<0?'−':'')+Math.abs(v).toFixed(2);
-document.getElementById('mx').innerHTML='<div class="h"></div><div class="h">推动空格 T</div><div class="h">推动封口子 S</div>'+mx.map(([n,c,s],i)=>`<div class="h">${n}</div>`+[c,s].map((p,j)=>`<div class="${i===j?'hit'+(i?' f':''):''}"><strong>${s2(p[0]-p[1])}</strong>${s2(p[0])} / ${s2(p[1])}</div>`).join('')).join('');
+document.getElementById('mx').innerHTML=`<div class="h"></div><div class="h">${L('推动空格 T')}</div><div class="h">${L('推动封口子 S')}</div>`+mx.map(([n,c,s],i)=>`<div class="h">${L(n)}</div>`+[c,s].map((p,j)=>`<div class="${i===j?'hit'+(i?' f':''):''}"><strong>${s2(p[0]-p[1])}</strong>${s2(p[0])} / ${s2(p[1])}</div>`).join('')).join('');
 
 const gates=[["行 1",1017,1.02,4.14],["行 2",351,-0.46,-1.94],["行 3",484,0.41,2.26],["行 3",1720,0.35,2.55],["行 4",898,0.48,2.14],["行 4",212,-0.14,-2.17],["行 5",503,-0.99,-3.65],["行 6",586,-0.45,-3.93],["行 7",1422,0.44,2.60],["行 8",268,-0.25,-2.91],["行 8",1404,0.32,2.24],["列 a",1166,-1.24,-4.34],["列 b",1541,-0.49,-3.91],["列 c",1483,-0.32,-1.96],["列 d",1358,-0.38,-2.65],["列 e",1222,-0.36,-3.67],["列 f",1411,0.99,4.76],["列 g",974,-0.37,-3.08],["列 h",1078,0.54,3.47]];
 const gm=5;
-document.getElementById('dumb').innerHTML=gates.map(([n,id,a,b])=>{const x=Math.abs(a)/gm*100,y=Math.abs(b)/gm*100;return `<div class="row"><span>${n} · ${id}</span><div class="dumb"><div class="ln" style="left:${x}%;width:${y-x}%"></div><div class="a" style="left:${x}%"></div><div class="b" style="left:${y}%"></div></div><span class="v">${b>0?'+':'−'} ×${(b/a).toFixed(1)}</span></div>`}).join('');
+document.getElementById('dumb').innerHTML=gates.map(([n,id,a,b])=>{const x=Math.abs(a)/gm*100,y=Math.abs(b)/gm*100;return `<div class="row"><span>${L(n)} · ${id}</span><div class="dumb"><div class="ln" style="left:${x}%;width:${y-x}%"></div><div class="a" style="left:${x}%"></div><div class="b" style="left:${y}%"></div></div><span class="v">${b>0?'+':'−'} ×${(b/a).toFixed(1)}</span></div>`}).join('');
 
 const chain=[["10e · L4",79.0,0.42,26.4,2.73,0.85],["10e · L6",70.8,0.38,13.7,2.39,0.35],["10b · L4",77.1,0.47,23.2,2.79,0.81]];
 document.getElementById('chainrows').innerHTML=chain.map(([n,g,f,gr,l,lr])=>`<tr><td>${n}</td><td class="k">+${g.toFixed(1)}</td><td>${f.toFixed(2)}</td><td>+${gr.toFixed(1)}</td><td class="k">+${l.toFixed(2)}</td><td>+${lr.toFixed(2)}</td></tr>`).join('');
 
 const tl=[["第 1 行",-0.09,-0.07,0],["第 2 行",-0.22,-0.15,0],["第 3 行",-0.35,-0.26,0],["第 4 行",-0.68,-0.43,0],["块后 3 个",-1.33,-1.05,1],["整块",-1.35,-1.14,2],["本块标签",-0.06,-0.05,0]];
 const tc=["--rand","--far","--mute"];
-document.getElementById('tilesrows').innerHTML=tl.map(([n,a,b,c])=>[[n,a],["",b]].map(([m,v])=>`<div class="row"><span>${m}</span><div class="bar" style="width:${Math.abs(v)/1.4*100}%;background:var(${tc[c]})"></div><span class="v">−${Math.abs(v).toFixed(2)}</span></div>`).join('')).join('');
+document.getElementById('tilesrows').innerHTML=tl.map(([n,a,b,c])=>[[n,a],["",b]].map(([m,v])=>`<div class="row"><span>${L(m)}</span><div class="bar" style="width:${Math.abs(v)/1.4*100}%;background:var(${tc[c]})"></div><span class="v">−${Math.abs(v).toFixed(2)}</span></div>`).join('')).join('');
 
 /* board: own = black, opponent = white; T near f6 sealed by d4 up-left; T far c3 sealed by c5 below */
 const C=40,O=24,cx=c=>O+c*C+C/2,cy=r=>O+r*C+C/2,col=ch=>"abcdefgh".indexOf(ch);
@@ -433,6 +437,28 @@ const lab=(s,t,c)=>{const[x,y]=at(s);return `<text x="${x}" y="${y+6}" fill="${c
 g+=ring("f6","#4cc28a")+lab("f6","T","#eafff2")+ring("c3","#ff7a52")+lab("c3","T","#fff0ea")+ring("c5","#ff7a52")+lab("c5","S","#ffb59f");
 document.getElementById('bd').innerHTML=g;
 }
+const I18N = [...document.querySelectorAll('[data-en]')];
+const ARIA = [...document.querySelectorAll('[data-en-aria]')];
+const btn = document.getElementById('langbtn');
+function setLang(l){
+  lang = l;
+  document.documentElement.lang = l === 'en' ? 'en' : 'zh-CN';
+  for (const el of I18N) {
+    if (el.dataset.zh === undefined) el.dataset.zh = el.innerHTML;
+    el.innerHTML = l === 'en' ? el.dataset.en : el.dataset.zh;
+  }
+  for (const el of ARIA) {
+    if (el.dataset.zhAria === undefined) el.dataset.zhAria = el.getAttribute('aria-label');
+    el.setAttribute('aria-label', l === 'en' ? el.dataset.enAria : el.dataset.zhAria);
+  }
+  btn.textContent = l === 'en' ? '中文' : 'EN';
+  try { localStorage.setItem('pw-circuit-lang', l); } catch (e) {}
+  draw();
+}
+btn.addEventListener('click', () => setLang(lang === 'en' ? 'zh' : 'en'));
+const q = new URLSearchParams(location.search).get('lang');
+let saved = null; try { saved = localStorage.getItem('pw-circuit-lang'); } catch (e) {}
+setLang(q === 'en' || q === 'zh' ? q : saved || ((navigator.language || 'zh').toLowerCase().startsWith('zh') ? 'zh' : 'en'));
 </script>
 </body>
 </html>
