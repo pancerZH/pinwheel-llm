@@ -18,7 +18,8 @@ def parse(text):
     rows = {}
     for ln in lines[1:]:
         cells = [c.strip() for c in ln.strip("|").split("|")]
-        rows[cells[0]] = {h: int(v) for h, v in zip(header[1:], cells[1:])}
+        rows[cells[0]] = {h: int(v.split("=")[-1]) for h, v in zip(header[1:], cells[1:])}
+        assert all(v.split("=")[0] == h for h, v in zip(header[1:], cells[1:]) if "=" in v)
     return header, rows
 
 
@@ -113,3 +114,11 @@ def test_fixed_width_tables_have_two_digit_cells_and_the_answers_still_check(mon
         assert all(len(v.strip()) == 2 for _, *vals in rows for v in vals)
         assert all(len(x) == 2 for x in re.findall(r"\b\d+\b", q))  # values and thresholds in the question too
         assert solve(*parse(it["question"]), question_of(it["question"])).lstrip("0") == a.lstrip("0")
+
+
+def test_labeled_tables_name_each_cell_by_its_column(monkeypatch):
+    monkeypatch.setattr(T, "LABELED", True)
+    for tid, kind, table, q, a in T.items("eval", 40):
+        it = T.item(tid, kind, table, q, a, "after")
+        assert it["question"].count("=") == T.ROWS * T.NUMS
+        assert solve(*parse(it["question"]), question_of(it["question"])) == a
