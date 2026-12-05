@@ -243,15 +243,16 @@ class GPT(nn.Module):
                     else:
                         nn.init.normal_(p, std=0.02 / math.sqrt(2 * cfg.n_layer))
 
-    def forward(self, idx, targets=None, caches=None, reduction="mean", mtp=False, n_loop=None):
+    def forward(self, idx, targets=None, caches=None, reduction="mean", mtp=False, n_loop=None, prefix=None):
         """Logits (B, T, V), or the cross-entropy loss when targets are given.
 
         With mtp=True, a list: the next-token loss, then the loss of each MTP module (module k scores
         the T - k positions whose token i + k + 1 is still among the targets). n_loop runs fewer passes
-        through the loop than cfg.n_loop (training with a random number of passes).
+        through the loop than cfg.n_loop (training with a random number of passes). prefix: (B,) prefix-LM
+        lengths for this pass instead of the config's (prefix-LM pretraining, stage 12c; 0 is causal).
         """
         T = idx.size(1)
-        x, cos, sin = self._trunk(idx, caches, n_loop)
+        x, cos, sin = self._trunk(idx, caches, n_loop, prefix)
         h = self.norm(x)
         logits = F.linear(h, self.tok_emb.weight) if self.head is None else self.head(h)  # tied to the embedding
         if targets is None:
@@ -264,7 +265,7 @@ class GPT(nn.Module):
             losses.append(self._loss(F.linear(module.norm(x), self.tok_emb.weight), targets[:, k:], reduction))
         return losses if mtp else losses[0]
 
-    def _trunk(self, idx, caches=None, n_loop=None):
+    def _trunk(self, idx, caches=None, n_loop=None, prefix=None):
         """The residual stream after the last block, and the RoPE tables of these positions."""
         T = idx.size(1)
         pos = caches[0].pos if caches else 0
@@ -280,7 +281,8 @@ class GPT(nn.Module):
             cos = sin = None
             x = x + self.pos_emb(torch.arange(pos, pos + T, device=idx.device) if positions is None else positions)
         order = self.order if n_loop is None else self.loop_order(n_loop)
-        prefix = self.prefix_lengths(idx) if T > 1 and pos == 0 else None  # later tokens see the whole cache anyway
+        if prefix is None and T > 1 and pos == 0:  # later tokens see the whole cache anyway
+            prefix = self.prefix_lengths(idx)
         states = []
         for i, (b, loop) in enumerate(order):
             if loop is not None:

@@ -85,6 +85,10 @@ class TrainConfig:
     weight_decay: float = 0.1
     grad_clip: float = 1.0
     compile: bool = True
+    # Prefix-LM pretraining (stage 12c): this fraction of each step's micro-batches gives every row a random prefix
+    # length P in [1, seq_len): the first P positions attend to each other both ways, and only the targets of
+    # positions P - 1 on (the tokens after the prefix) are scored. The rest stay causal; eval is causal.
+    prefix_frac: float = 0.0
     overfit_batch: bool = False  # sanity check: train on one fixed batch, loss should fall to ~0
     # evaluation and logging
     eval_every: int = 250
@@ -196,6 +200,14 @@ def load_weights(model, path):
     return new
 
 
+def prefix_lm_rows(y, rng):
+    """For a prefix-LM micro-batch (stage 12c): a random prefix length P in [1, T) per row, and the targets with those
+    of positions < P - 1 ignored (inside the prefix every position sees the token it would predict)."""
+    T = y.size(1)
+    p = torch.tensor([rng.randrange(1, T) for _ in range(len(y))], device=y.device)
+    return p, y.masked_fill(torch.arange(T, device=y.device) < p[:, None] - 1, -100)  # cross_entropy's ignore_index
+
+
 def rng_state(loop_rng):
     np_state = np.random.get_state()
     return {"numpy": (np_state[0], np_state[1].tolist(), *np_state[2:]), "torch": torch.get_rng_state(),
@@ -259,7 +271,8 @@ def main():
     cfg = parse_args()
     torch.manual_seed(cfg.seed)
     np.random.seed(cfg.seed if cfg.data_seed < 0 else cfg.data_seed)
-    loop_rng = random.Random(cfg.seed)  # its own generator, so the data order does not depend on loop_min
+    # Its own generator, so the data order depends on neither loop_min nor prefix_frac; it also draws the prefixes.
+    loop_rng = random.Random(cfg.seed)
     torch.set_float32_matmul_precision("high")
     device = "cuda"
 
@@ -278,6 +291,7 @@ def main():
         flops_per_token = sum(model.flops_per_token(cfg.seq_len, r) for r in loops) / len(loops)
 
     assert not (cfg.sequential and cfg.cooldown_from), "a cooldown branch would read train.bin from its start again"
+    assert not (cfg.prefix_frac and (cfg.mtp or cfg.teacher)), "prefix_frac combines with neither mtp nor a teacher"
     if cfg.init_from:
         assert not cfg.cooldown_from, "init_from and cooldown_from do not combine"
         new = load_weights(model, cfg.init_from)
@@ -322,6 +336,7 @@ def main():
 
     accum, rest = divmod(cfg.batch_tokens, cfg.micro_batch * cfg.seq_len)
     assert accum > 0 and rest == 0, "batch_tokens must be a multiple of micro_batch * seq_len"
+    n_prefix = round(accum * cfg.prefix_frac)  # the first n_prefix micro-batches of every step are prefix-LM ones
     max_steps = int(cfg.max_tokens // cfg.batch_tokens)
     tail_start = 0 if cfg.cooldown_from else int(max_steps * (1 - cfg.cooldown_frac))
 
@@ -388,6 +403,8 @@ def main():
             else:
                 x, y = fixed or data.random_batch(cfg.micro_batch, cfg.seq_len, device)
             loop = {"n_loop": loop_rng.randint(cfg.loop_min, cfg.n_loop)} if cfg.loop_min else {}
+            if m < n_prefix:
+                loop["prefix"], y = prefix_lm_rows(y, loop_rng)
             with autocast:
                 if teacher is not None:
                     with torch.no_grad():

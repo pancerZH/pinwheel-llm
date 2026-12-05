@@ -4,13 +4,14 @@ import pytest
 import torch
 
 from pinwheel.model import GPT, GPTConfig
+from tests.test_model import TINY
 import json
 import random
 
 import numpy as np
 
-from pinwheel.train import (distill_loss, load_teacher, load_weights, rng_state, set_rng_state, tail_averages, trim_logs,
-                            update_averages)
+from pinwheel.train import (distill_loss, load_teacher, load_weights, prefix_lm_rows, rng_state, set_rng_state,
+                            tail_averages, trim_logs, update_averages)
 
 
 def test_tail_averages_parses_ema_decays_and_uniform():
@@ -110,3 +111,22 @@ def test_load_teacher_rebuilds_a_frozen_model_from_its_checkpoint(tmp_path):
     assert not teacher.training and not any(p.requires_grad for p in teacher.parameters())
     with pytest.raises(ValueError):
         load_teacher(tmp_path / "t.pt", 128, "cpu")
+
+
+def test_prefix_lm_rows_scores_only_what_the_prefix_does_not_show():
+    torch.manual_seed(0)
+    model = GPT(TINY).eval()
+    x = torch.randint(0, TINY.vocab_size, (4, 17))
+    x, y = x[:, :-1], x[:, 1:]
+    p, masked = prefix_lm_rows(y, random.Random(0))
+    assert ((1 <= p) & (p < 16)).all()
+    for r, n in enumerate(p.tolist()):
+        assert (masked[r, : n - 1] == -100).all() and (masked[r, n - 1 :] == y[r, n - 1 :]).all()
+        seen = x.clone()
+        seen[r, n - 1] = (x[r, n - 1] + 1) % TINY.vocab_size  # the last prefix token: seen by the whole prefix
+        moved = model(seen, prefix=p)[r] - model(x, prefix=p)[r]
+        assert n == 1 or moved[0].abs().max() > 0
+        if n < 16:
+            after = x.clone()
+            after[r, n] = (x[r, n] + 1) % TINY.vocab_size  # the first scored target: no scored position sees it first
+            torch.testing.assert_close(model(after, prefix=p)[r, :n], model(x, prefix=p)[r, :n])

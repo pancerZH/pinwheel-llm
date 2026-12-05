@@ -249,6 +249,18 @@ def test_bidir_until_is_a_prefix_lm_over_each_rows_own_prompt():
     torch.testing.assert_close(out[2], causal(x[2:3])[0], atol=1e-5, rtol=1e-4)
 
 
+def test_prefix_argument_sets_each_rows_prefix_for_one_pass():
+    torch.manual_seed(0)
+    model = GPT(TINY).eval()
+    x = torch.randint(0, TINY.vocab_size, (3, 16))
+    out = model(x, prefix=torch.tensor([5, 12, 0]))
+    for r, n in ((0, 5), (1, 12)):
+        fixed = GPT(GPTConfig(**{**TINY.__dict__, "bidir_prefix": n})).eval()
+        fixed.load_state_dict(model.state_dict())
+        torch.testing.assert_close(out[r], fixed(x[r:r + 1])[0], atol=1e-5, rtol=1e-4)
+    torch.testing.assert_close(out[2], model(x[2:3])[0], atol=1e-5, rtol=1e-4)  # 0: causal
+
+
 def test_bidir_until_generation_matches_full_forward():
     torch.manual_seed(0)
     mark = 7
