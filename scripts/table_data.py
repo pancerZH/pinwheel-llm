@@ -9,6 +9,11 @@ answer). Questions:
   argmax         Which name has the largest/smallest <A>?          the answer (a name) comes before the values it needs
   argmax2-near   In the row with the largest/smallest <A>, what is the <B>?   A left of B (below the lookup ceiling)
   argmax2-far    the same with A right of B
+  colcmp         How many rows have <A> greater than <B>?          a comparison across columns in every row, then a count
+  rank-early     How many rows have a larger <A> than <name>?      every row against a reference row among the first 4
+  rank-late      the same with the reference row among the last 4  rows read before the reference cannot compare yet
+  famax          Among rows with <C> above <t>, which name has the largest/smallest <A>?   filter, then a max across rows
+Single-row lookups (lookup1, lookup2) are controls; the training mix weights the kinds that need several rows and columns.
 The same table and question are written in two orders, question after the table or before it; every set exists in
 both, with the same ids and the same text apart from the order:
   table-{after,before}-train-{20k,250k,1m}   one random question per table, seeds 0.. (the smaller sets are prefixes)
@@ -30,9 +35,10 @@ NAMES = ("Alice", "Bob", "Carol", "David", "Emma", "Frank", "Grace", "Henry", "I
 COLUMNS = ("age", "score", "height", "weight", "price", "rank", "speed", "cost", "level", "power", "size", "points",
            "wins", "votes", "hours", "miles")
 ROWS, NUMS = 8, 5
-KINDS = ("lookup1", "lookup2-near", "lookup2-far", "count1", "count2", "count3", "argmax", "argmax2-near", "argmax2-far")
-TRAIN_MIX = (("lookup1", 0.1), ("lookup2", 0.25), ("count1", 0.1), ("count2", 0.1), ("count3", 0.1), ("argmax", 0.15),
-             ("argmax2", 0.2))
+KINDS = ("lookup1", "lookup2-near", "lookup2-far", "count1", "count2", "count3", "argmax", "argmax2-near", "argmax2-far",
+         "colcmp", "rank-early", "rank-late", "famax")
+TRAIN_MIX = (("lookup1", 0.05), ("lookup2", 0.1), ("count1", 0.08), ("count2", 0.08), ("count3", 0.08), ("argmax", 0.08),
+             ("argmax2", 0.12), ("colcmp", 0.12), ("rank", 0.15), ("famax", 0.14))
 SEEDS = {"train": 0, "dev": 10_000_000, "eval": 20_000_000}
 
 
@@ -51,7 +57,7 @@ def render(table):
 
 
 def question(rng, table, kind):
-    """(kind, question, answer); 'lookup2' and 'argmax2' pick near or far at random, the returned kind says which."""
+    """(kind, question, answer); 'lookup2', 'argmax2' and 'rank' pick a variant at random, the returned kind says which."""
     names, cols, vals = table
     if kind == "lookup1":
         r, b = rng.randrange(ROWS), rng.randrange(NUMS)
@@ -82,6 +88,24 @@ def question(rng, table, kind):
         a, big = rng.randrange(NUMS), rng.random() < 0.5
         r = (max if big else min)(range(ROWS), key=lambda i: vals[a][i])
         return kind, f"Which name has the {'largest' if big else 'smallest'} {cols[a]}?", names[r]
+    if kind == "colcmp":
+        a, b = rng.sample(range(NUMS), 2)
+        return kind, f"How many rows have {cols[a]} greater than {cols[b]}?", \
+            str(sum(vals[a][r] > vals[b][r] for r in range(ROWS)))
+    if kind.startswith("rank"):
+        a, half = rng.randrange(NUMS), ROWS // 2
+        r = rng.randrange(*{"rank": (0, ROWS), "rank-early": (0, half), "rank-late": (half, ROWS)}[kind])
+        kind = "rank-early" if r < half else "rank-late"
+        return kind, f"How many rows have a larger {cols[a]} than {names[r]}?", \
+            str(sum(vals[a][i] > vals[a][r] for i in range(ROWS)))
+    if kind == "famax":
+        c, a = rng.sample(range(NUMS), 2)
+        m, srt, big = rng.randint(2, ROWS - 2), sorted(vals[c]), rng.random() < 0.5
+        t = rng.randrange(srt[ROWS - m - 1], srt[ROWS - m])  # exactly m rows have C above t
+        rows = [r for r in range(ROWS) if vals[c][r] > t]
+        r = (max if big else min)(rows, key=lambda i: vals[a][i])
+        return kind, (f"Among rows with {cols[c]} above {t}, which name has the "
+                      f"{'largest' if big else 'smallest'} {cols[a]}?"), names[r]
     raise ValueError(kind)
 
 

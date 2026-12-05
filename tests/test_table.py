@@ -29,6 +29,14 @@ def solve(header, rows, q):
     if m := re.fullmatch(r"In the row where (\w+) is (\d+), what is the (\w+)\?", q):
         (row,) = [r for r in rows.values() if r[m[1]] == int(m[2])]
         return str(row[m[3]])
+    if m := re.fullmatch(r"How many rows have (\w+) greater than (\w+)\?", q):
+        return str(sum(r[m[1]] > r[m[2]] for r in rows.values()))
+    if m := re.fullmatch(r"How many rows have a larger (\w+) than (\w+)\?", q):
+        return str(sum(r[m[1]] > rows[m[2]][m[1]] for r in rows.values()))
+    if m := re.fullmatch(r"Among rows with (\w+) above (\d+), which name has the (largest|smallest) (\w+)\?", q):
+        names = [n for n, r in rows.items() if r[m[1]] > int(m[2])]
+        assert 2 <= len(names) <= T.ROWS - 2
+        return (max if m[3] == "largest" else min)(names, key=lambda n: rows[n][m[4]])
     if m := re.fullmatch(r"How many rows have (.+)\?", q):
         conds = [re.fullmatch(r"(\w+) (above|below) (\d+)", c).groups() for c in m[1].split(" and ")]
         ok = lambda r: all(r[c] > int(t) if op == "above" else r[c] < int(t) for c, op, t in conds)
@@ -56,6 +64,9 @@ def test_answers_match_an_independent_solver_and_kinds_match_column_order():
             if kind.startswith(("lookup2", "argmax2")):
                 m = re.fullmatch(r"In the row (?:where (\w+) is \d+|with the \w+ (\w+)), what is the (\w+)\?", q)
                 assert (header.index(m[1] or m[2]) < header.index(m[3])) == kind.endswith("-near")
+            if kind.startswith("rank"):
+                ref = re.fullmatch(r"How many rows have a larger \w+ than (\w+)\?", q)[1]
+                assert (list(rows).index(ref) < T.ROWS // 2) == (kind == "rank-early")
 
 
 def test_eval_has_every_kind_per_table_and_orders_hold_the_same_text():
