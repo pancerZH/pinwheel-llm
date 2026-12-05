@@ -1,0 +1,127 @@
+"""Synthetic markdown-table QA (stage 12a): does the causal-mask account found on game boards carry over to tables?
+
+A table has 8 rows (a name column, then 5 number columns, 0-99, distinct within a column, so every lookup has one
+answer). Questions:
+  lookup1        What is the <B> of <name>?                        (the name column comes before every number column)
+  lookup2-near   In the row where <A> is <v>, what is the <B>?     A left of B: the condition is read before the target
+  lookup2-far    the same with A right of B                        the condition comes after the target (the "far" case)
+  count1..3      How many rows have <A> above <t> (and <B> below <u> ...)?   1-3 conditions
+  argmax         Which name has the largest/smallest <A>?          the answer (a name) comes before the values it needs
+The same table and question are written in two orders, question after the table or before it; every set exists in
+both, with the same ids and the same text apart from the order:
+  table-{after,before}-train-{20k,250k,1m}   one random question per table, seeds 0.. (the smaller sets are prefixes)
+  table-{after,before}-dev                   2000 tables, seeds from 10_000_000
+  table-{after,before}-eval                  4000 tables x all 7 question kinds, seeds from 20_000_000
+
+    uv run python scripts/table_data.py
+"""
+
+import argparse
+import json
+import random
+from pathlib import Path
+
+QA_DIR = Path("data/tok8192/qa")
+NAMES = ("Alice", "Bob", "Carol", "David", "Emma", "Frank", "Grace", "Henry", "Ivy", "Jack", "Kate", "Leo", "Mia",
+         "Noah", "Olivia", "Paul", "Rose", "Sam", "Tom", "Uma", "Victor", "Wendy", "Zoe", "Anna", "Ben", "Chloe",
+         "Dan", "Eva", "Fred", "Hugo", "Iris", "James", "Lily", "Max", "Nina", "Oscar", "Peter", "Ruby", "Sara", "Tim")
+COLUMNS = ("age", "score", "height", "weight", "price", "rank", "speed", "cost", "level", "power", "size", "points",
+           "wins", "votes", "hours", "miles")
+ROWS, NUMS = 8, 5
+KINDS = ("lookup1", "lookup2-near", "lookup2-far", "count1", "count2", "count3", "argmax")
+TRAIN_MIX = (("lookup1", 0.15), ("lookup2", 0.35), ("count1", 0.1), ("count2", 0.1), ("count3", 0.1), ("argmax", 0.2))
+SEEDS = {"train": 0, "dev": 10_000_000, "eval": 20_000_000}
+
+
+def make_table(rng):
+    """(names, columns, values[col][row])."""
+    names = rng.sample(NAMES, ROWS)
+    cols = rng.sample(COLUMNS, NUMS)
+    return names, cols, [rng.sample(range(100), ROWS) for _ in cols]
+
+
+def render(table):
+    names, cols, vals = table
+    lines = ["| name | " + " | ".join(cols) + " |", "|" + "---|" * (NUMS + 1)]
+    lines += [f"| {n} | " + " | ".join(str(v[r]) for v in vals) + " |" for r, n in enumerate(names)]
+    return "\n".join(lines)
+
+
+def question(rng, table, kind):
+    """(question, answer) of one kind ('lookup2' picks near or far at random; the returned kind says which)."""
+    names, cols, vals = table
+    if kind == "lookup1":
+        r, b = rng.randrange(ROWS), rng.randrange(NUMS)
+        return kind, f"What is the {cols[b]} of {names[r]}?", str(vals[b][r])
+    if kind.startswith("lookup2"):
+        a, b = rng.sample(range(NUMS), 2)
+        if kind != "lookup2" and (a < b) != (kind == "lookup2-near"):
+            a, b = b, a
+        r = rng.randrange(ROWS)
+        kind = "lookup2-near" if a < b else "lookup2-far"
+        return kind, f"In the row where {cols[a]} is {vals[a][r]}, what is the {cols[b]}?", str(vals[b][r])
+    if kind.startswith("count"):
+        k = int(kind[-1])
+        conds = []
+        for c in rng.sample(range(NUMS), k):
+            above = rng.random() < 0.5
+            conds.append((c, above, rng.randrange(10, 90)))
+        text = " and ".join(f"{cols[c]} {'above' if up else 'below'} {t}" for c, up, t in conds)
+        n = sum(all((vals[c][r] > t) if up else (vals[c][r] < t) for c, up, t in conds) for r in range(ROWS))
+        return kind, f"How many rows have {text}?", str(n)
+    if kind == "argmax":
+        a, big = rng.randrange(NUMS), rng.random() < 0.5
+        r = (max if big else min)(range(ROWS), key=lambda i: vals[a][i])
+        return kind, f"Which name has the {'largest' if big else 'smallest'} {cols[a]}?", names[r]
+    raise ValueError(kind)
+
+
+def item(tid, kind, table, q, answer, order):
+    t = render(table)
+    text = f"{t}\n\nQuestion: {q}" if order == "after" else f"Question: {q}\n\n{t}"
+    return {"id": tid, "subset": kind, "context": "", "question": text, "answers": [answer]}
+
+
+def items(split, n, rng_kind=None):
+    """(id, kind, table, question, answer) for n tables of a split."""
+    out = []
+    for i in range(n):
+        seed = SEEDS[split] + i
+        rng = random.Random(seed)
+        table = make_table(rng)
+        if split == "eval":
+            for kind in KINDS:
+                kind, q, a = question(rng, table, kind)
+                out.append((f"t{seed}-{kind}", kind, table, q, a))
+        else:
+            kind = rng.choices([k for k, _ in TRAIN_MIX], [w for _, w in TRAIN_MIX])[0]
+            kind, q, a = question(rng, table, kind)
+            out.append((f"t{seed}", kind, table, q, a))
+    return out
+
+
+def write(name, rows, order):
+    with open(QA_DIR / f"{name}.jsonl", "w") as f:
+        for tid, kind, table, q, a in rows:
+            f.write(json.dumps(item(tid, kind, table, q, a, order)) + "\n")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--train", type=int, default=1_000_000)
+    args = ap.parse_args()
+    splits = {"dev": items("dev", 2000), "eval": items("eval", 4000), "train": items("train", args.train)}
+    for order in ("after", "before"):
+        write(f"table-{order}-dev", splits["dev"], order)
+        write(f"table-{order}-eval", splits["eval"], order)
+        for size, n in (("20k", 20_000), ("250k", 250_000), ("1m", 1_000_000)):
+            if n <= args.train:
+                write(f"table-{order}-train-{size}", splits["train"][:n], order)
+    mix = {}
+    for _, kind, *_ in splits["train"]:
+        mix[kind] = mix.get(kind, 0) + 1
+    print("train mix:", {k: f"{100 * v / len(splits['train']):.1f}%" for k, v in sorted(mix.items())})
+
+
+if __name__ == "__main__":
+    main()
