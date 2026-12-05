@@ -33,6 +33,9 @@ def solve(header, rows, q):
         conds = [re.fullmatch(r"(\w+) (above|below) (\d+)", c).groups() for c in m[1].split(" and ")]
         ok = lambda r: all(r[c] > int(t) if op == "above" else r[c] < int(t) for c, op, t in conds)
         return str(sum(map(ok, rows.values())))
+    if m := re.fullmatch(r"In the row with the (largest|smallest) (\w+), what is the (\w+)\?", q):
+        pick = max if m[1] == "largest" else min
+        return str(pick(rows.values(), key=lambda r: r[m[2]])[m[3]])
     if m := re.fullmatch(r"Which name has the (largest|smallest) (\w+)\?", q):
         pick = max if m[1] == "largest" else min
         return pick(rows, key=lambda n: rows[n][m[2]])
@@ -50,9 +53,9 @@ def test_answers_match_an_independent_solver_and_kinds_match_column_order():
             header, rows = parse(it["question"])
             assert len(rows) == T.ROWS and len(header) == T.NUMS + 1
             assert solve(header, rows, question_of(it["question"])) == a == it["answers"][0]
-            if kind.startswith("lookup2"):
-                m = re.fullmatch(r"In the row where (\w+) is \d+, what is the (\w+)\?", q)
-                assert (header.index(m[1]) < header.index(m[2])) == (kind == "lookup2-near")
+            if kind.startswith(("lookup2", "argmax2")):
+                m = re.fullmatch(r"In the row (?:where (\w+) is \d+|with the \w+ (\w+)), what is the (\w+)\?", q)
+                assert (header.index(m[1] or m[2]) < header.index(m[3])) == kind.endswith("-near")
 
 
 def test_eval_has_every_kind_per_table_and_orders_hold_the_same_text():

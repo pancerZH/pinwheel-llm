@@ -7,6 +7,8 @@ answer). Questions:
   lookup2-far    the same with A right of B                        the condition comes after the target (the "far" case)
   count1..3      How many rows have <A> above <t> (and <B> below <u> ...)?   1-3 conditions
   argmax         Which name has the largest/smallest <A>?          the answer (a name) comes before the values it needs
+  argmax2-near   In the row with the largest/smallest <A>, what is the <B>?   A left of B (below the lookup ceiling)
+  argmax2-far    the same with A right of B
 The same table and question are written in two orders, question after the table or before it; every set exists in
 both, with the same ids and the same text apart from the order:
   table-{after,before}-train-{20k,250k,1m}   one random question per table, seeds 0.. (the smaller sets are prefixes)
@@ -28,8 +30,9 @@ NAMES = ("Alice", "Bob", "Carol", "David", "Emma", "Frank", "Grace", "Henry", "I
 COLUMNS = ("age", "score", "height", "weight", "price", "rank", "speed", "cost", "level", "power", "size", "points",
            "wins", "votes", "hours", "miles")
 ROWS, NUMS = 8, 5
-KINDS = ("lookup1", "lookup2-near", "lookup2-far", "count1", "count2", "count3", "argmax")
-TRAIN_MIX = (("lookup1", 0.15), ("lookup2", 0.35), ("count1", 0.1), ("count2", 0.1), ("count3", 0.1), ("argmax", 0.2))
+KINDS = ("lookup1", "lookup2-near", "lookup2-far", "count1", "count2", "count3", "argmax", "argmax2-near", "argmax2-far")
+TRAIN_MIX = (("lookup1", 0.1), ("lookup2", 0.25), ("count1", 0.1), ("count2", 0.1), ("count3", 0.1), ("argmax", 0.15),
+             ("argmax2", 0.2))
 SEEDS = {"train": 0, "dev": 10_000_000, "eval": 20_000_000}
 
 
@@ -48,18 +51,24 @@ def render(table):
 
 
 def question(rng, table, kind):
-    """(question, answer) of one kind ('lookup2' picks near or far at random; the returned kind says which)."""
+    """(kind, question, answer); 'lookup2' and 'argmax2' pick near or far at random, the returned kind says which."""
     names, cols, vals = table
     if kind == "lookup1":
         r, b = rng.randrange(ROWS), rng.randrange(NUMS)
         return kind, f"What is the {cols[b]} of {names[r]}?", str(vals[b][r])
-    if kind.startswith("lookup2"):
+    if kind.startswith(("lookup2", "argmax2")):
+        base = kind.split("-")[0]
         a, b = rng.sample(range(NUMS), 2)
-        if kind != "lookup2" and (a < b) != (kind == "lookup2-near"):
+        if kind != base and (a < b) != kind.endswith("-near"):
             a, b = b, a
-        r = rng.randrange(ROWS)
-        kind = "lookup2-near" if a < b else "lookup2-far"
-        return kind, f"In the row where {cols[a]} is {vals[a][r]}, what is the {cols[b]}?", str(vals[b][r])
+        kind = f"{base}-{'near' if a < b else 'far'}"
+        if base == "lookup2":
+            r = rng.randrange(ROWS)
+            return kind, f"In the row where {cols[a]} is {vals[a][r]}, what is the {cols[b]}?", str(vals[b][r])
+        big = rng.random() < 0.5
+        r = (max if big else min)(range(ROWS), key=lambda i: vals[a][i])
+        return kind, f"In the row with the {'largest' if big else 'smallest'} {cols[a]}, what is the {cols[b]}?", \
+            str(vals[b][r])
     if kind.startswith("count"):
         k = int(kind[-1])
         conds = []
