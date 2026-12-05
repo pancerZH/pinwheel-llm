@@ -540,8 +540,8 @@ export function create2048Game(host) {
     id: '2048',
     iconSvg: ICON_SVG,
     meta: {
-      zh: { title: '2048', sub: '91.5% · 均分 55.1k' },
-      en: { title: '2048', sub: '91.5% · 55.1k mean' },
+      zh: { title: '2048', sub: '94.0% · 均分 58.8k' },
+      en: { title: '2048', sub: '94.0% · 58.8k mean' },
     },
     mount(sPane, tPane, iPane) {
       stageRoot = sPane;

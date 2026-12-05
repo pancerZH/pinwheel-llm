@@ -541,8 +541,8 @@ export function createOthelloGame(host) {
     id: 'othello',
     iconSvg: ICON_SVG,
     meta: {
-      zh: { title: '黑白棋', sub: '8×8 · 对 ab4 40.3%' },
-      en: { title: 'Othello', sub: '8×8 · 40.3% vs ab4' },
+      zh: { title: '黑白棋', sub: '8×8 · 对 ab4 46.2%' },
+      en: { title: 'Othello', sub: '8×8 · 46.2% vs ab4' },
     },
     mount(sPane, tPane, iPane) {
       stageRoot = sPane;
