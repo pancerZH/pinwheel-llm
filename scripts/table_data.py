@@ -21,6 +21,11 @@ both, with the same ids and the same text apart from the order:
   table-{after,before}-eval                  4000 tables x all 7 question kinds, seeds from 20_000_000
 
     uv run python scripts/table_data.py
+    uv run python scripts/table_data.py --fixed --train 250000   # table-fixed-*: every row the same number of tokens
+
+--fixed writes fixed-width tables: numbers as two digits (07) and only names that are one token, so a cell's column is
+its offset from the row start instead of a count of the '|' before it (stage 12a: the prefix-LM runs on variable-width
+tables did not learn).
 """
 
 import argparse
@@ -34,6 +39,8 @@ NAMES = ("Alice", "Bob", "Carol", "David", "Emma", "Frank", "Grace", "Henry", "I
          "Dan", "Eva", "Fred", "Hugo", "Iris", "James", "Lily", "Max", "Nina", "Oscar", "Peter", "Ruby", "Sara", "Tim")
 COLUMNS = ("age", "score", "height", "weight", "price", "rank", "speed", "cost", "level", "power", "size", "points",
            "wins", "votes", "hours", "miles")
+FIXED_NAMES = ("Carol", "David", "Frank", "Henry", "Paul", "Sam", "Tom", "Victor", "Ben", "Dan", "James", "Peter", "Tim")
+NUM = str  # how a table value is written; --fixed: two digits
 ROWS, NUMS = 8, 5
 KINDS = ("lookup1", "lookup2-near", "lookup2-far", "count1", "count2", "count3", "argmax", "argmax2-near", "argmax2-far",
          "colcmp", "rank-early", "rank-late", "famax")
@@ -52,7 +59,7 @@ def make_table(rng):
 def render(table):
     names, cols, vals = table
     lines = ["| name | " + " | ".join(cols) + " |", "|" + "---|" * (NUMS + 1)]
-    lines += [f"| {n} | " + " | ".join(str(v[r]) for v in vals) + " |" for r, n in enumerate(names)]
+    lines += [f"| {n} | " + " | ".join(NUM(v[r]) for v in vals) + " |" for r, n in enumerate(names)]
     return "\n".join(lines)
 
 
@@ -61,7 +68,7 @@ def question(rng, table, kind):
     names, cols, vals = table
     if kind == "lookup1":
         r, b = rng.randrange(ROWS), rng.randrange(NUMS)
-        return kind, f"What is the {cols[b]} of {names[r]}?", str(vals[b][r])
+        return kind, f"What is the {cols[b]} of {names[r]}?", NUM(vals[b][r])
     if kind.startswith(("lookup2", "argmax2")):
         base = kind.split("-")[0]
         a, b = rng.sample(range(NUMS), 2)
@@ -70,18 +77,18 @@ def question(rng, table, kind):
         kind = f"{base}-{'near' if a < b else 'far'}"
         if base == "lookup2":
             r = rng.randrange(ROWS)
-            return kind, f"In the row where {cols[a]} is {vals[a][r]}, what is the {cols[b]}?", str(vals[b][r])
+            return kind, f"In the row where {cols[a]} is {NUM(vals[a][r])}, what is the {cols[b]}?", NUM(vals[b][r])
         big = rng.random() < 0.5
         r = (max if big else min)(range(ROWS), key=lambda i: vals[a][i])
         return kind, f"In the row with the {'largest' if big else 'smallest'} {cols[a]}, what is the {cols[b]}?", \
-            str(vals[b][r])
+            NUM(vals[b][r])
     if kind.startswith("count"):
         k = int(kind[-1])
         conds = []
         for c in rng.sample(range(NUMS), k):
             above = rng.random() < 0.5
             conds.append((c, above, rng.randrange(10, 90)))
-        text = " and ".join(f"{cols[c]} {'above' if up else 'below'} {t}" for c, up, t in conds)
+        text = " and ".join(f"{cols[c]} {'above' if up else 'below'} {NUM(t)}" for c, up, t in conds)
         n = sum(all((vals[c][r] > t) if up else (vals[c][r] < t) for c, up, t in conds) for r in range(ROWS))
         return kind, f"How many rows have {text}?", str(n)
     if kind == "argmax":
@@ -104,7 +111,7 @@ def question(rng, table, kind):
         t = rng.randrange(srt[ROWS - m - 1], srt[ROWS - m])  # exactly m rows have C above t
         rows = [r for r in range(ROWS) if vals[c][r] > t]
         r = (max if big else min)(rows, key=lambda i: vals[a][i])
-        return kind, (f"Among rows with {cols[c]} above {t}, which name has the "
+        return kind, (f"Among rows with {cols[c]} above {NUM(t)}, which name has the "
                       f"{'largest' if big else 'smallest'} {cols[a]}?"), names[r]
     raise ValueError(kind)
 
@@ -142,14 +149,19 @@ def write(name, rows, order):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--train", type=int, default=1_000_000)
+    ap.add_argument("--fixed", action="store_true")
     args = ap.parse_args()
+    prefix = "table"
+    if args.fixed:
+        global NAMES, NUM
+        NAMES, NUM, prefix = FIXED_NAMES, (lambda v: f"{v:02d}"), "table-fixed"
     splits = {"dev": items("dev", 2000), "eval": items("eval", 4000), "train": items("train", args.train)}
     for order in ("after", "before"):
-        write(f"table-{order}-dev", splits["dev"], order)
-        write(f"table-{order}-eval", splits["eval"], order)
+        write(f"{prefix}-{order}-dev", splits["dev"], order)
+        write(f"{prefix}-{order}-eval", splits["eval"], order)
         for size, n in (("20k", 20_000), ("250k", 250_000), ("1m", 1_000_000)):
             if n <= args.train:
-                write(f"table-{order}-train-{size}", splits["train"][:n], order)
+                write(f"{prefix}-{order}-train-{size}", splits["train"][:n], order)
     mix = {}
     for _, kind, *_ in splits["train"]:
         mix[kind] = mix.get(kind, 0) + 1

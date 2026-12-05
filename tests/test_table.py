@@ -99,3 +99,17 @@ def test_compare_of_a_file_with_itself_is_zero_and_gap_pairs_by_table(tmp_path, 
     assert all(v[k]["diff"] == 0 and v[k]["lo"] == 0 for v in res.values() for k in ("em", "miss"))
     E.gap(type("A", (), {"file": p, "x": "lookup2-near", "y": "lookup2-far", "keys": ["miss"]})())
     assert "n     20  miss 0.0000 +0.1000 [+0.1000, +0.1000]" in capsys.readouterr().out
+
+
+def test_fixed_width_tables_have_two_digit_cells_and_the_answers_still_check(monkeypatch):
+    monkeypatch.setattr(T, "NAMES", T.FIXED_NAMES)
+    monkeypatch.setattr(T, "NUM", lambda v: f"{v:02d}")
+    for tid, kind, table, q, a in T.items("eval", 40):
+        it = T.item(tid, kind, table, q, a, "before")
+        lines = [ln for ln in it["question"].splitlines() if ln.startswith("|") and "---" not in ln]
+        rows = [ln.strip("|").split("|") for ln in lines[1:]]
+        assert len(rows) == T.ROWS
+        assert all(c.strip() in T.FIXED_NAMES for c, *_ in rows)
+        assert all(len(v.strip()) == 2 for _, *vals in rows for v in vals)
+        assert all(len(x) == 2 for x in re.findall(r"\b\d+\b", q))  # values and thresholds in the question too
+        assert solve(*parse(it["question"]), question_of(it["question"])).lstrip("0") == a.lstrip("0")
