@@ -18,19 +18,16 @@ teacher's cell when that cell is near or far.
 import argparse
 import json
 import random
-import sys
 from pathlib import Path
 
 import torch
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from capacity_map import load_ckpt
-from mines_interp import answer_ids, cell_logp, cell_pos, labels, prompts, ready_times
-from othello_cell_legality import auroc, cohen
 from pinwheel import mines
 from pinwheel.probe import train_probe
 from pinwheel.qa import iter_set
+from pinwheel.interp.common import auroc, cohen, load_ckpt, prompts
+from pinwheel.interp.mines import answer_ids, cell_logp, cell_pos, labels, ready_times
 
 KINDS = ("unsafe", "near", "far", "coupled")
 

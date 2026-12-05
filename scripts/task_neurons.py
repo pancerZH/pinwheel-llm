@@ -23,12 +23,12 @@ from pathlib import Path
 
 import torch
 
-from capacity_map import load_ckpt, pruning_language_batches, sft_eval, split_game_examples
-from capacity_map4 import DEV_SETS, GAMES, TRAIN_SETS
 from pinwheel.data import TokenData
 from pinwheel.neurons import attribution, deactivate, exact_relevance, jaccard, random_like, top_fraction
 from pinwheel.qa import iter_set, load_set
 from pinwheel.sft import collate, encode
+from pinwheel.interp.common import load_ckpt
+from pinwheel.interp.fisher import DEV_SETS, TRAIN_SETS, pruning_language_batches, sft_eval, split_game_examples
 
 @torch.no_grad()
 def evaluate(model, lang, held, pad, micro_batch, device):

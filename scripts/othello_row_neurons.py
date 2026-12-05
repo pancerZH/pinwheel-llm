@@ -17,17 +17,14 @@ directions, 1-3 opponent discs):
 
 import argparse
 import json
-import sys
 from pathlib import Path
 
 import torch
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from capacity_map import load_ckpt
-from othello_probe import COLS, ROWS
-from othello_seal_patch import find_pairs, tokens
 from pinwheel.qa import iter_set
+from pinwheel.interp.common import load_ckpt
+from pinwheel.interp.othello import COLS, ROWS, find_pairs, tokens
 
 
 def main():

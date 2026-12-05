@@ -18,21 +18,16 @@ is legal and when it is illegal, and dlogP(row r).
 import argparse
 import json
 import random
-import sys
 from pathlib import Path
 
 import torch
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-
-from capacity_map import load_ckpt
-from othello_cell_legality import cell_labels, collect
-from othello_cell_steer import Steer
-from othello_probe import COLS, ROWS, boards, prompts
-from othello_seal_patch import cell_pos
 from pinwheel.othello import legal_moves
 from pinwheel.probe import train_probe
 from pinwheel.qa import iter_set
+from pinwheel.interp.common import load_ckpt, prompts
+from pinwheel.interp.hooks import random_directions, steer
+from pinwheel.interp.othello import COLS, ROWS, boards, cell_labels, cell_pos, collect_cells
 
 
 def main():
@@ -62,8 +57,8 @@ def main():
     dla = E @ (model.norm.weight.detach().float()[:, None] * W)
     dla = (dla - dla.mean(0)).cpu()  # (8, F)
 
-    res, _, _, _, _, legal = collect(model, tok, random.Random(0).sample(list(iter_set(args.train_set)),
-                                                                          args.n_train), args.device)
+    train = random.Random(0).sample(list(iter_set(args.train_set)), args.n_train)
+    res, _, _, _, _, legal = collect_cells(model, tok, train, args.device)
     idx = torch.randperm(len(legal), generator=torch.Generator().manual_seed(0))
     va, fi = idx[:len(idx) // 10], idx[len(idx) // 10:]
     x = res[:, args.layer].to(args.device)
@@ -96,7 +91,7 @@ def main():
             other.append(ot)
         return torch.tensor(own), torch.tensor(other)
 
-    def run(st, vec, kind, sign):
+    def run(vec, kind, sign):
         sq = torch.tensor(tgt[kind])
         keep = (sq >= 0).nonzero().squeeze(1)
         hs, lps = [], []
@@ -108,14 +103,12 @@ def main():
                     b = keep[i:i + args.batch_size]
                     s = sq[b]
                     xb = torch.cat([x_all[b], torch.tensor([col_ids[v % 8] for v in s.tolist()])[:, None]], 1)
-                    st.pos = torch.tensor([cell_pos(v) for v in s.tolist()], device=args.device)
-                    st.sign = torch.full((len(b),), float(sign), device=args.device)
-                    st.vec = vec
-                    lp = torch.log_softmax(model(xb.to(args.device))[:, -1].float(), -1)[:, row_ids].cpu()
+                    pos = torch.tensor([cell_pos(v) for v in s.tolist()], device=args.device)
+                    with steer(model, args.layer, None if vec is None else sign * vec, pos):
+                        lp = torch.log_softmax(model(xb.to(args.device))[:, -1].float(), -1)[:, row_ids].cpu()
                     lps.append(lp[torch.arange(len(b)), s // 8])
         finally:
             hook.remove()
-            st.vec = None
         rows = sq[keep] // 8
         own, other = gate_contrib(torch.cat(hs), rows)
         return own, other, torch.cat(lps)
@@ -123,33 +116,30 @@ def main():
     report = {"ckpt": args.ckpt, "layer": args.layer, "gates": gates, "runs": {}}
     print(f"--- Steering cell (r, c)'s token at layer {args.layer} (- on a legal square, + on a trap); at column c's row"
           " step: change in row r's gate contribution | the other rows' gates | log P(row r) ---")
-    with Steer(model, args.layer) as st:
-        base = {k: run(st, None, k, 0) for k in tgt}
-        # the scale: row r's gate contribution, legal squares minus traps, unsteered
-        span = base["legal"][0].mean() - base["trap"][0].mean()
-        print(f"  unsteered: row r's gates add {base['legal'][0].mean():+.1f} on legal squares, "
-              f"{base['trap'][0].mean():+.1f} on traps (log P(row r) {base['legal'][2].mean():+.2f} vs "
-              f"{base['trap'][2].mean():+.2f})")
-        for a in map(float, args.alphas.split(",")):
-            for kind, sign in (("legal", -1), ("trap", 1)):
-                out = {}
-                for name, vecs in (("probe", [direction]),
-                                   ("random", [torch.nn.functional.normalize(torch.randn(
-                                       cfg.d_model, generator=torch.Generator().manual_seed(s)), dim=0).to(args.device)
-                                       for s in range(args.n_random)])):
-                    d_own, d_other, d_lp = [], [], []
-                    for v in vecs:
-                        own, other, lp = run(st, a * norm * v, kind, sign)
-                        d_own.append((own - base[kind][0]).mean().item())
-                        d_other.append((other - base[kind][1]).mean().item())
-                        d_lp.append((lp - base[kind][2]).mean().item())
-                    out[name] = {"own_gates": sum(d_own) / len(vecs), "own_share_of_span": sum(d_own) / len(vecs) / span.item(),
-                                 "other_gates": sum(d_other) / len(vecs), "dlogp_row": sum(d_lp) / len(vecs)}
-                report["runs"][f"a{a} {kind}"] = out
-                print(f"  alpha {a:3g} {kind:5s}: probe {out['probe']['own_gates']:+7.1f} ({out['probe']['own_share_of_span']:+.2f}"
-                      f" of the legal-trap gap) | {out['probe']['other_gates']:+6.1f} | {out['probe']['dlogp_row']:+5.2f}"
-                      f"     random {out['random']['own_gates']:+7.1f} | {out['random']['other_gates']:+6.1f} |"
-                      f" {out['random']['dlogp_row']:+5.2f}", flush=True)
+    base = {k: run(None, k, 0) for k in tgt}
+    # the scale: row r's gate contribution, legal squares minus traps, unsteered
+    span = base["legal"][0].mean() - base["trap"][0].mean()
+    print(f"  unsteered: row r's gates add {base['legal'][0].mean():+.1f} on legal squares, "
+          f"{base['trap'][0].mean():+.1f} on traps (log P(row r) {base['legal'][2].mean():+.2f} vs "
+          f"{base['trap'][2].mean():+.2f})")
+    for a in map(float, args.alphas.split(",")):
+        for kind, sign in (("legal", -1), ("trap", 1)):
+            out = {}
+            for name, vecs in (("probe", [direction]),
+                               ("random", random_directions(args.n_random, cfg.d_model, args.device))):
+                d_own, d_other, d_lp = [], [], []
+                for v in vecs:
+                    own, other, lp = run(a * norm * v, kind, sign)
+                    d_own.append((own - base[kind][0]).mean().item())
+                    d_other.append((other - base[kind][1]).mean().item())
+                    d_lp.append((lp - base[kind][2]).mean().item())
+                out[name] = {"own_gates": sum(d_own) / len(vecs), "own_share_of_span": sum(d_own) / len(vecs) / span.item(),
+                             "other_gates": sum(d_other) / len(vecs), "dlogp_row": sum(d_lp) / len(vecs)}
+            report["runs"][f"a{a} {kind}"] = out
+            print(f"  alpha {a:3g} {kind:5s}: probe {out['probe']['own_gates']:+7.1f} ({out['probe']['own_share_of_span']:+.2f}"
+                  f" of the legal-trap gap) | {out['probe']['other_gates']:+6.1f} | {out['probe']['dlogp_row']:+5.2f}"
+                  f"     random {out['random']['own_gates']:+7.1f} | {out['random']['other_gates']:+6.1f} |"
+                  f" {out['random']['dlogp_row']:+5.2f}", flush=True)
     if args.out:
         Path(args.out).parent.mkdir(parents=True, exist_ok=True)
         Path(args.out).write_text(json.dumps(report, indent=1))

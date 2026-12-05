@@ -27,10 +27,10 @@ import torch.nn.functional as F
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from capacity_map import load_ckpt
 from table_eval import boot
 from pinwheel import model as M
 from pinwheel.qa import QA_DIR, answer_ids, load_set
+from pinwheel.interp.common import load_ckpt
 
 RUNS = {"causal-after": "squad-val", "bidir-after": "squad-val", "causal-before": "squad-before-val",
         "bidir-before": "squad-before-val"}

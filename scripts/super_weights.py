@@ -16,19 +16,16 @@ almost all RMSNorm gains and zeroing 0.01% of the block parameters broke every t
 
 import argparse
 import json
-import sys
 from pathlib import Path
 
 import torch
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from capacity_map import (_lang_sensitivity, _sft_sensitivity, load_ckpt, pruning_language_batches,
-                          split_game_examples)
-from capacity_map4 import DEV_SETS, LABELS, eval_losses
-from othello_probe import prompts
 from pinwheel.qa import load_set
 from pinwheel.sft import encode
+from pinwheel.interp.common import load_ckpt, prompts
+from pinwheel.interp.fisher import (DEV_SETS, LABELS, eval_losses, lang_sensitivity, pruning_language_batches,
+                                    sft_sensitivity, split_game_examples)
 
 GAMES = ("tiles", "cube", "mines", "othello")
 TASKS = ("lang", *GAMES)
@@ -96,9 +93,9 @@ def main():
     for g in GAMES:
         a, b = split_game_examples(load_set(DEV_SETS[g]), args.n_sft)
         held[g] = encode(tok, b)
-        s = _sft_sensitivity(model, encode(tok, a), len(a), 1, pad, args.device)[0]
+        s = sft_sensitivity(model, encode(tok, a), len(a), 1, pad, args.device)[0]
         fisher[g] = torch.cat([s[n].flatten() for n in names])
-    s = _lang_sensitivity(model, args.lang_dir, args.n_lang_seqs, args.seq_len, 1, args.device)[0]
+    s = lang_sensitivity(model, args.lang_dir, args.n_lang_seqs, args.seq_len, 1, args.device)[0]
     fisher["lang"] = torch.cat([s[n].flatten() for n in names])
     sizes = [params[n].numel() for n in names]
     starts = torch.tensor([0, *sizes]).cumsum(0)

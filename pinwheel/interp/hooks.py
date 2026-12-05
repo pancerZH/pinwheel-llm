@@ -143,7 +143,11 @@ def set_neurons(model, layer, idx, value, pos=-1):
 @contextmanager
 def steer(model, layer, vec, pos):
     """Add vec, (d_model,) or one per row (B, d_model), to the residual stream entering block `layer` at position
-    pos[i] of row i (pos: (B,)), in every forward pass."""
+    pos[i] of row i (pos: (B,)), in every forward pass; vec None adds nothing (the unsteered baseline)."""
+    if vec is None:
+        yield
+        return
+
     def edit(x):
         x = x.clone()
         x[torch.arange(len(x), device=x.device), pos] += vec

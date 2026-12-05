@@ -23,11 +23,11 @@ from pathlib import Path
 
 import torch
 
-from capacity_map import (_lang_sensitivity, _sft_sensitivity, load_ckpt, pruning_language_batches,
-                          split_game_examples, top_energy_mask)
-from capacity_map4 import DEV_SETS, LABELS, eval_losses
 from pinwheel.qa import load_set
 from pinwheel.sft import encode
+from pinwheel.interp.common import load_ckpt
+from pinwheel.interp.fisher import (DEV_SETS, LABELS, eval_losses, lang_sensitivity, pruning_language_batches,
+                                    sft_sensitivity, split_game_examples, top_energy_mask)
 
 TASKS = ("lang", "tiles", "cube", "mines", "othello")
 
@@ -96,10 +96,10 @@ def main():
         fit[g], held[g] = [encode(tok, a[h::2]) for h in (0, 1)], encode(tok, b)
     half = {}
     n_half = args.n_lang_seqs // 2
-    half["lang"] = [flat(_lang_sensitivity(model, args.lang_dir, n_half, args.seq_len, 1, args.device,
-                                           start_token=h * n_half * args.seq_len)[0]) for h in (0, 1)]
+    half["lang"] = [flat(lang_sensitivity(model, args.lang_dir, n_half, args.seq_len, 1, args.device,
+                                          start_token=h * n_half * args.seq_len)[0]) for h in (0, 1)]
     for g in TASKS[1:]:
-        half[g] = [flat(_sft_sensitivity(model, ex, len(ex), 1, pad, args.device)[0]) for ex in fit[g]]
+        half[g] = [flat(sft_sensitivity(model, ex, len(ex), 1, pad, args.device)[0]) for ex in fit[g]]
     whole = {t: (half[t][0] + half[t][1]) / 2 for t in TASKS}
     n = whole["lang"].numel()
     # Weight matrices; the rest are the RMSNorm gains (about 0.03% of the parameters), which hold half or more of

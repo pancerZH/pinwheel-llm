@@ -22,41 +22,18 @@ here with no board geometry to lean on.
 import argparse
 import json
 import random
-import sys
 from pathlib import Path
 
 import torch
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from capacity_map import load_ckpt
-from othello_cell_legality import auroc
-from othello_relay_attention import attention
-from othello_seal_paths import Paths
-from pinwheel import cube
 from pinwheel.probe import train_probe
 from pinwheel.qa import answer_ids, iter_set, prompt_ids
+from pinwheel.interp.common import auroc, load_ckpt
+from pinwheel.interp.hooks import Paths, attention
+from pinwheel.interp.cube import PIECES, TARGETS, pos, state, where
 
 SIDE = set("GRBO")
-TARGETS = {"Cross-1": [{"W", "G"}, {"W", "R"}], "Cross-2": [{"W", "B"}, {"W", "O"}],
-           "F2L-1": [{"W", "G", "R"}, {"G", "R"}], "F2L-2": [{"W", "G", "O"}, {"G", "O"}],
-           "F2L-3": [{"W", "B", "O"}, {"B", "O"}], "F2L-4": [{"W", "B", "R"}, {"B", "R"}]}
-PIECES = list(cube.EDGE_SLOTS) + list(cube.CORNER_SLOTS)
-
-
-def pos(k):
-    return 4 + 12 * (k // 9) + k % 9
-
-
-def state(item):
-    return "".join(line.split(":")[1].replace(" ", "") for line in item["context"].splitlines())
-
-
-def where(st, colours):
-    """Sticker indices of the piece with these colours."""
-    return next(p for p in PIECES if {st[k] for k in p} == colours)
-
-
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("ckpt")

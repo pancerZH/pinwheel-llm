@@ -15,20 +15,16 @@ against a uniform head.
 import argparse
 import json
 import random
-import sys
 from pathlib import Path
 
 import torch
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from capacity_map import load_ckpt
-from mines_interp import cell_pos as mines_pos
-from othello_probe import prompts
-from othello_relay_attention import attention
-from othello_seal_patch import cell_pos as othello_pos
-from othello_seal_paths import Paths
 from pinwheel.qa import iter_set
+from pinwheel.interp.common import load_ckpt, prompts
+from pinwheel.interp.hooks import Paths, attention
+from pinwheel.interp.mines import cell_pos as mines_pos
+from pinwheel.interp.othello import cell_pos as othello_pos
 
 OFFSETS = (1, 2, 10, 11, 12, 13, 14)
 NEIGHBOUR = {"othello": {"left": 1, "up-right": 10, "up": 11, "up-left": 12},

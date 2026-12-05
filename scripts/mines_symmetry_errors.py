@@ -17,17 +17,15 @@ the teacher's; averaged over orientations by the teacher cell's kind, on the boa
 import argparse
 import json
 import random
-import sys
 from pathlib import Path
 
 import torch
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from capacity_map import load_ckpt
-from mines_interp import answer_ids, cell_logp, labels, prompts, ready_times
 from pinwheel import mines
 from pinwheel.qa import iter_set
+from pinwheel.interp.common import load_ckpt, prompts
+from pinwheel.interp.mines import answer_ids, cell_logp, labels, ready_times
 
 
 def turn(s, t):

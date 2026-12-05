@@ -10,18 +10,12 @@ earlier checkpoints and the Othello models.
 """
 
 import sys
-from pathlib import Path
 
 import torch
+from pinwheel.interp.common import load_ckpt
+from pinwheel.interp.othello import COLS, ROWS
+from pinwheel.interp.othello import COL_GATES, ROW_GATES
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-
-from capacity_map import load_ckpt
-from othello_probe import COLS, ROWS
-
-ROW_GATES = {"1": [1017], "2": [351], "3": [484, 1720], "4": [898, 212], "5": [503], "6": [586], "7": [1422],
-             "8": [268, 1404]}
-COL_GATES = {"a": [1166], "b": [1541], "c": [1483], "d": [1358], "e": [1222], "f": [1411], "g": [974], "h": [1078]}
 
 
 def main():

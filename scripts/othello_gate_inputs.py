@@ -16,18 +16,16 @@ to earlier tokens (on the cell's own token, "near") or only through lines to lat
 import argparse
 import json
 import random
-import sys
 from pathlib import Path
 
 import torch
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from capacity_map import load_ckpt
-from othello_cell_legality import VISIBLE, cell_labels
-from othello_probe import COLS, ROWS, boards, prompts
 from pinwheel.othello import legal_moves
 from pinwheel.qa import iter_set
+from pinwheel.interp.common import load_ckpt, prompts
+from pinwheel.interp.hooks import mean_last, set_heads
+from pinwheel.interp.othello import COLS, ROWS, VISIBLE, boards, cell_labels
 
 
 def main():
@@ -44,7 +42,6 @@ def main():
     args = ap.parse_args()
 
     model, cfg, tok = load_ckpt(args.ckpt, args.device)
-    d = cfg.d_model // cfg.n_head
     groups = [[tuple(map(int, hd[1:].split("."))) for hd in g.split(",")] for g in args.groups.split(";") if g]
     layers = sorted({l for g in groups for l, _ in g}) if groups else [int(l) for l in args.layers.split(",")]
     col_ids = [tok.token_to_id("Ġ" + c) for c in COLS]
@@ -78,17 +75,11 @@ def main():
     near_, far_ = near[:, grow], far[:, grow]
 
     def run(heads=()):
-        hs, lps, hooks = [], [], [model.blocks[9].mlp.w_down.register_forward_pre_hook(
-            lambda m, a: hs.append(a[0][:, -1, gidx.to(args.device)].float().cpu()))]
-        for l in sorted({l for l, _ in heads}):
-            def pre(m, a, l=l, hh=[h for ll, h in heads if ll == l]):
-                y = a[0].clone()
-                for h in hh:
-                    y[:, -1, h * d:(h + 1) * d] = means[l][h * d:(h + 1) * d]
-                return (y,)
-            hooks.append(model.blocks[l].attn.wo.register_forward_pre_hook(pre))
+        hs, lps = [], []
+        hook = model.blocks[9].mlp.w_down.register_forward_pre_hook(
+            lambda m, a: hs.append(a[0][:, -1, gidx.to(args.device)].float().cpu()))
         try:
-            with torch.no_grad():
+            with torch.no_grad(), set_heads(model, heads, lambda l, z: means[l, z.size(1)]):
                 for i in range(0, len(items), args.batch_size):
                     x = x_all[i:i + args.batch_size].to(args.device)
                     B = len(x)
@@ -96,18 +87,12 @@ def main():
                                     torch.tensor(col_ids, device=args.device).repeat(B)[:, None]], 1)
                     lps.append(torch.log_softmax(model(xc)[:, -1].float(), -1)[:, row_ids].cpu())
         finally:
-            for hk in hooks:
-                hk.remove()
+            hook.remove()
         return torch.cat(hs) * dla, torch.cat(lps)
 
     # head means at the column token
-    means = {l: torch.zeros(cfg.d_model, device=args.device) for l in layers}
-    hooks = [model.blocks[l].attn.wo.register_forward_pre_hook(lambda m, a, l=l: (means[l].add_(a[0][:, -1].float().sum(0)), None)[1])
-             for l in layers]
-    base_c, base_lp = run()
-    for hk in hooks:
-        hk.remove()
-    means = {l: v / len(base_c) for l, v in means.items()}
+    with mean_last(model, "z", layers) as means:
+        base_c, base_lp = run()
     report = {"ckpt": args.ckpt, "gates": gates, "heads": {}}
     todo = ({spec: g for g, spec in zip(groups, args.groups.split(";"))} if groups else
             {f"L{l}.{h}": [(l, h)] for l in layers for h in range(cfg.n_head)})

@@ -14,20 +14,15 @@ log P(T).
 import argparse
 import json
 import random
-import sys
 from pathlib import Path
 
 import torch
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from capacity_map import load_ckpt
-from othello_cell_legality import NAMES, collect
-from othello_direction_ablation import square_lp
-from othello_probe import COLS, ROWS, prompts
-from othello_seal_patch import cell_pos, find_pairs, tokens
 from pinwheel.probe import train_probe
 from pinwheel.qa import iter_set
+from pinwheel.interp.common import load_ckpt
+from pinwheel.interp.othello import COLS, NAMES, ROWS, cell_pos, collect_cells, find_pairs, square_lp, tokens
 
 STEPS = ("up-left", "up", "up-right", "left")
 
@@ -63,8 +58,8 @@ def main():
     L = len(model.blocks)
     col_ids = [tok.token_to_id("Ġ" + c) for c in COLS]
     row_ids = [tok.token_to_id(r) for r in ROWS]
-    res, _, sq, adj, leg, legal = collect(model, tok, random.Random(0).sample(list(iter_set(args.train_set)),
-                                                                              args.n_train), args.device)
+    train = random.Random(0).sample(list(iter_set(args.train_set)), args.n_train)
+    res, _, sq, adj, leg, legal = collect_cells(model, tok, train, args.device)
     probes = {}
     for name in ("legal",) + STEPS:
         if name == "legal":

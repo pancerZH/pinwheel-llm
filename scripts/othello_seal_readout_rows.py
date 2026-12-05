@@ -15,19 +15,16 @@ the change in A's run when the late heads (L7-L9, all) take B's keys and values 
 
 import argparse
 import json
-import sys
 from pathlib import Path
 
 import torch
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from capacity_map import load_ckpt
-from othello_probe import COLS, ROWS
-from othello_seal_patch import cell_pos, find_pairs, tokens
-from othello_seal_paths import Paths
 from pinwheel.othello import legal_moves
 from pinwheel.qa import iter_set
+from pinwheel.interp.common import load_ckpt
+from pinwheel.interp.hooks import Paths
+from pinwheel.interp.othello import COLS, ROWS, cell_pos, find_pairs, tokens
 
 
 def main():

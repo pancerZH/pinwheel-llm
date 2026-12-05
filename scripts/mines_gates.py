@@ -18,18 +18,15 @@ order, a letter then a digit, but the letter is the row and the digit the column
 import argparse
 import json
 import random
-import sys
 from pathlib import Path
 
 import torch
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from capacity_map import load_ckpt
-from mines_interp import DIGITS, ROWS, answer_ids, cell_logp, labels, prompts
-from othello_cell_legality import auroc
-from othello_gate_origin import COL_GATES, ROW_GATES
 from pinwheel.qa import iter_set
+from pinwheel.interp.common import auroc, load_ckpt, prompts
+from pinwheel.interp.mines import DIGITS, ROWS, answer_ids, cell_logp, labels
+from pinwheel.interp.othello import COL_GATES, ROW_GATES
 
 
 def main():

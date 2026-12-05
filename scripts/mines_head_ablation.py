@@ -17,16 +17,15 @@ same layers as the control.
 import argparse
 import json
 import random
-import sys
 from pathlib import Path
 
 import torch
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from capacity_map import load_ckpt
-from mines_interp import answer_ids, labels, prompts, ready_times
 from pinwheel.qa import iter_set
+from pinwheel.interp.common import load_ckpt, prompts
+from pinwheel.interp.hooks import mean_last, set_heads
+from pinwheel.interp.mines import answer_ids, labels, ready_times
 
 
 def main():
@@ -42,7 +41,6 @@ def main():
     args = ap.parse_args()
 
     model, cfg, tok = load_ckpt(args.ckpt, args.device)
-    d = cfg.d_model // cfg.n_head
     row_ids, col_ids = answer_ids(tok)
     pool = [it for it in iter_set(args.set) if it["subset"] == "single"]
     items = random.Random(15).sample(pool, args.n_boards)
@@ -62,44 +60,22 @@ def main():
         choice = rng.sample([(l, h) for l in layers for h in range(cfg.n_head) if (l, h) not in named], size)
         groups[f"random {r}"] = choice
 
-    means = {}  # (step, layer) -> mean head outputs at the last position
-
-    def run(heads=(), collect=False):
-        """log P(cell) (N, 81): the row letter at the answer position, then every row's digit."""
+    def run(heads=()):
+        """log P(cell) (N, 81): the row letter at the answer position, then every row's digit; heads mean-ablated at
+        the last position of both steps (means keyed by layer and pass length)."""
         out = []
-        step = {"s": 0}
-        hooks = []
-        for l in sorted({l for l, _ in heads} | (set(layers) if collect else set())):
-            hh = [h for ll, h in heads if ll == l]
-
-            def pre(m, a, l=l, hh=hh):
-                key = (step["s"], l)
-                if collect:
-                    means[key] = means.get(key, 0) + a[0][:, -1].float().sum(0)
-                    return None
-                y = a[0].clone()
-                for h in hh:
-                    y[:, -1, h * d:(h + 1) * d] = means[key][h * d:(h + 1) * d]
-                return (y,)
-            hooks.append(model.blocks[l].attn.wo.register_forward_pre_hook(pre))
-        try:
-            with torch.no_grad():
-                for i in range(0, len(items), args.batch_size):
-                    x = x_all[i:i + args.batch_size].to(args.device)
-                    B = len(x)
-                    step["s"] = 0
-                    lr = torch.log_softmax(model(x)[:, -1].float(), -1)[:, row_ids]
-                    step["s"] = 1
-                    xr = torch.cat([x.repeat_interleave(9, 0), torch.tensor(row_ids, device=args.device).repeat(B)[:, None]], 1)
-                    lc = torch.log_softmax(model(xr)[:, -1].float(), -1)[:, col_ids].view(B, 9, 9)
-                    out.append((lr[:, :, None] + lc).reshape(B, 81).cpu())
-        finally:
-            for hk in hooks:
-                hk.remove()
+        with torch.no_grad(), set_heads(model, heads, lambda l, z: means[l, z.size(1)]):
+            for i in range(0, len(items), args.batch_size):
+                x = x_all[i:i + args.batch_size].to(args.device)
+                B = len(x)
+                lr = torch.log_softmax(model(x)[:, -1].float(), -1)[:, row_ids]
+                xr = torch.cat([x.repeat_interleave(9, 0), torch.tensor(row_ids, device=args.device).repeat(B)[:, None]], 1)
+                lc = torch.log_softmax(model(xr)[:, -1].float(), -1)[:, col_ids].view(B, 9, 9)
+                out.append((lr[:, :, None] + lc).reshape(B, 81).cpu())
         return torch.cat(out)
 
-    base = run(collect=True)
-    means = {k: v / (len(items) * (9 if k[0] == 1 else 1)) for k, v in means.items()}
+    with mean_last(model, "z", layers) as means:
+        base = run()
     kinds = {k: torch.tensor([z == k for z in kind]) for k in ("near", "far")}
     lp_t = lambda lp: lp[torch.arange(len(items)), tgt]
     mass_u = lambda lp: (lp.exp() * unsafe).sum(1)

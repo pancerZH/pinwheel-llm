@@ -18,88 +18,20 @@ column token, where the row is read out, through attention in layers 7 to 9 (hea
 
 import argparse
 import json
-import math
-import sys
 from pathlib import Path
 
 import torch
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from capacity_map import load_ckpt
-from othello_probe import COLS, ROWS
-from othello_seal_patch import CELL0, ROW_STRIDE, cell_pos, find_pairs, tokens
-from pinwheel.model import apply_rope
 from pinwheel.patching import significance
 from pinwheel.qa import iter_set
+from pinwheel.interp.common import load_ckpt
+from pinwheel.interp.othello import CELL0, COLS, ROW_STRIDE, ROWS, cell_pos, find_pairs, tokens
+from pinwheel.interp.hooks import Paths, head_at_last
 
 SETS = ("T", "seal", "line", "T column", "other cells", "T row text", "other rows' text", "rest", "all")
 LINE_TEXT = (-2, -1, 8)  # a board line's tokens around its cells: the row label, the colon and the newline
 DEFAULT_HEADS = "L9.6,L7.2,L7.3,L7.8,L9.5,L9.7,L8.3,L8.4,L8.5"
-
-
-def qkv(attn, x, cos, sin):
-    """q (B, H, T, d), and k, v (B, H_kv, T, d), as Attention.forward computes them."""
-    B, T, _ = x.shape
-    d = attn.head_dim
-    q = attn.wq(x).view(B, T, attn.n_head, d).transpose(1, 2)
-    k = attn.wk(x).view(B, T, attn.n_kv_head, d).transpose(1, 2)
-    v = attn.wv(x).view(B, T, attn.n_kv_head, d).transpose(1, 2)
-    if attn.q_norm is not None:
-        q, k = attn.q_norm(q), attn.k_norm(k)
-    if cos is not None:
-        q, k = apply_rope(q, cos, sin), apply_rope(k, cos, sin)
-    return q, k, v
-
-
-def head_at_last(q, k, v, h, group):
-    """Head h's output at the last position (B, d) and its attention weights (B, T); the sequence is causal and the
-    last position sees all of it."""
-    w = torch.softmax((q[:, h, -1:] @ k[:, h // group].transpose(1, 2)).squeeze(1) / math.sqrt(q.size(-1)), -1)
-    return (w[:, None] @ v[:, h // group]).squeeze(1), w
-
-
-class Paths:
-    """Forward passes of the model with hooks: save each layer's q, k, v, or recompute chosen heads' output at the
-    last position with keys and values of chosen positions taken from a saved run."""
-
-    def __init__(self, model):
-        self.model, self.attns = model, [b.attn for b in model.blocks]
-        self.group = model.cfg.n_head // model.cfg.n_kv_head
-
-    @torch.no_grad()
-    def run(self, x, save=False, patch=(), source=None, mask=None):
-        """Logits at the last position (B, V), and q, k, v of every layer if save. patch: (layer, head) pairs whose
-        output at the last position uses source's keys and values where mask (B, T) is True."""
-        saved, hooks, by_layer = {}, [], {}
-        for l, h in patch:
-            by_layer.setdefault(l, []).append(h)
-        for l, attn in enumerate(self.attns):
-            if not save and l not in by_layer:
-                continue
-
-            def pre(mod, args, l=l):
-                saved[l] = qkv(mod, *args[:3])
-            hooks.append(attn.register_forward_pre_hook(pre))
-            if l in by_layer:
-                def pre_wo(mod, args, l=l):
-                    (y,) = args
-                    q, k, v = saved[l]
-                    ks, vs = source[l][1], source[l][2]
-                    m = mask[:, None, :, None]
-                    k, v = torch.where(m, ks, k), torch.where(m, vs, v)
-                    y = y.clone()
-                    d = q.size(-1)
-                    for h in by_layer[l]:
-                        y[:, -1, h * d:(h + 1) * d] = head_at_last(q, k, v, h, self.group)[0]
-                    return (y,)
-                hooks.append(attn.wo.register_forward_pre_hook(pre_wo))
-        try:
-            logits = self.model(x)[:, -1]
-        finally:
-            for hk in hooks:
-                hk.remove()
-        return logits, saved
 
 
 def main():

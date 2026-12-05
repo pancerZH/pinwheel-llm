@@ -21,19 +21,17 @@ answer about as much as its last one. Two questions:
 import argparse
 import json
 import random
-import sys
 from pathlib import Path
 
 import torch
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from capacity_map import load_ckpt
-from cube_interp import PIECES, TARGETS, pos, state, where
-from othello_seal_paths import Paths
 from pinwheel import cube
 from pinwheel.probe import train_probe
 from pinwheel.qa import answer_ids, iter_set, prompt_ids
+from pinwheel.interp.common import load_ckpt
+from pinwheel.interp.cube import PIECES, TARGETS, pos, state, where
+from pinwheel.interp.hooks import Paths
 
 IDS = {frozenset(c): i for i, c in enumerate(cube.EDGE_COLORS)} | {frozenset(c): i for i, c in enumerate(cube.CORNER_COLORS)}
 UD = set("WY")

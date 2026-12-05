@@ -14,20 +14,19 @@ moves P.
 """
 
 import argparse
+from contextlib import nullcontext
 import json
 import random
-import sys
 from pathlib import Path
 
 import torch
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from capacity_map import load_ckpt
-from mines_interp import DIGITS, ROWS, answer_ids, labels, prompts
-from othello_cell_legality import auroc
-from othello_gate_origin import COL_GATES, ROW_GATES
 from pinwheel.qa import iter_set
+from pinwheel.interp.common import auroc, load_ckpt, prompts
+from pinwheel.interp.hooks import set_neurons
+from pinwheel.interp.mines import DIGITS, ROWS, answer_ids, labels
+from pinwheel.interp.othello import COL_GATES, ROW_GATES
 
 
 def main():
@@ -58,19 +57,16 @@ def main():
     W = model.blocks[9].mlp.w_down.weight.detach().float()
     E = model.tok_emb.weight.detach().float()
 
-    def probs(x, ids, over=None):
+    def probs(x, ids, edit=None):
         out, hs = [], []
-        hooks = [model.blocks[9].mlp.w_down.register_forward_pre_hook(lambda m, a: hs.append(a[0][:, -1].float().cpu()))]
-        if over is not None:
-            hooks.append(model.blocks[9].mlp.w_down.register_forward_pre_hook(over))
+        hook = model.blocks[9].mlp.w_down.register_forward_pre_hook(lambda m, a: hs.append(a[0][:, -1].float().cpu()))
         try:
-            with torch.no_grad():
+            with torch.no_grad(), edit or nullcontext():
                 for i in range(0, N, args.batch_size):
                     lg = model(x[i:i + args.batch_size].to(args.device))[:, -1].float()
                     out.append(torch.cat([torch.softmax(lg, -1)[:, ids], lg[:, ids] - lg[:, ids].mean(1, keepdim=True)], 1).cpu())
         finally:
-            for hk in hooks:
-                hk.remove()
+            hook.remove()
         o = torch.cat(out)
         return o[:, :len(ids)], o[:, len(ids):], torch.cat(hs)
 
@@ -101,12 +97,7 @@ def main():
                 idx = torch.tensor(idxs)
                 for mode, cond in (("open", y & m), ("closed", ~y & m)):
                     val = h[cond][:, idx].mean(0).to(args.device)
-
-                    def over(mod, a, idx=idx.to(args.device), val=val):
-                        z = a[0].clone()
-                        z[:, -1, idx] = val
-                        return (z,)
-                    p, lg, _ = probs(x, ids, over)
+                    p, lg, _ = probs(x, ids, set_neurons(model, 9, idx.to(args.device), val))
                     res[f"{which} {mode}"] = {"pos": p[y & m, k].mean().item(), "neg": p[~y & m, k].mean().item(),
                                               "logit_pos": lg[y & m, k].mean().item(), "logit_neg": lg[~y & m, k].mean().item()}
             res["base"] = {"pos": base[y & m, k].mean().item(), "neg": base[~y & m, k].mean().item(),

@@ -16,17 +16,15 @@ Masked to the legal moves: agreement with the teacher, and log P(teacher's move)
 import argparse
 import json
 import math
-import sys
 from pathlib import Path
 
 import torch
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from capacity_map import load_ckpt
 from pinwheel import tiles
 from pinwheel.qa import iter_set, prompt_ids
-from tiles_interp import SYMS, turn_board, turn_move
+from pinwheel.interp.common import load_ckpt
+from pinwheel.interp.tiles import SYMS, turn_board, turn_move
 
 
 def main():

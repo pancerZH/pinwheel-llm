@@ -17,32 +17,19 @@ it reaches T by layer 2; along a column, the layer 0-1 writes into the line and 
 
 import argparse
 import json
-import math
-import sys
 from pathlib import Path
 
 import torch
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from capacity_map import load_ckpt
-from othello_probe import COLS
-from othello_seal_patch import cell_pos, find_pairs, tokens
-from othello_seal_paths import Paths
 from pinwheel.qa import iter_set
+from pinwheel.interp.common import load_ckpt
+from pinwheel.interp.hooks import Paths
+from pinwheel.interp.othello import COLS, cell_pos, find_pairs, tokens
+from pinwheel.interp.hooks import attention
 
 OFFSETS = (1, 10, 11, 12, 2, 20, 22, 24)
 SEAL_FIRST = ("up", "up-left", "up-right", "left")
-
-
-def attention(cache, l, group):
-    """Causal attention weights of layer l (B, H, T, T)."""
-    q, k, _ = cache[l]
-    k = k.repeat_interleave(group, 1)
-    s = q @ k.transpose(-1, -2) / math.sqrt(q.size(-1))
-    T = s.size(-1)
-    s = s.masked_fill(torch.ones(T, T, dtype=torch.bool, device=s.device).triu(1), float("-inf"))
-    return s.softmax(-1).float().cpu()
 
 
 def main():

@@ -26,12 +26,12 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from capacity_map import load_ckpt
-from capacity_map4 import DEV_SETS, TRAIN_SETS
 from pinwheel.crosscoder import Crosscoder, evaluate, latent_scaling, norm_scales, train
 from pinwheel.data import TokenData
 from pinwheel.qa import iter_set
 from pinwheel.sft import collate, encode
+from pinwheel.interp.common import load_ckpt
+from pinwheel.interp.fisher import DEV_SETS, TRAIN_SETS
 
 SOURCES = ["lang", "tiles", "cube", "mines", "othello"]
 

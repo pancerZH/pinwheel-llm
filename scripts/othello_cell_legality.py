@@ -21,109 +21,16 @@ over whole boards rather than seal pairs:
 import argparse
 import json
 import random
-import sys
 from pathlib import Path
 
 import torch
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from capacity_map import load_ckpt
-from othello_probe import boards, prompts
-from othello_seal_patch import DIRS, cell_pos, step_name
-from pinwheel.othello import legal_moves
 from pinwheel.probe import train_probe
 from pinwheel.qa import iter_set
-
-NAMES = [step_name(dr, dc) for dr, dc in DIRS]
-VISIBLE = [dr < 0 or (dr == 0 and dc < 0) for dr, dc in DIRS]  # the line runs to earlier tokens
-
-
-def cell_labels(me, opp):
-    """Per empty cell: (square, adj (8,), leg (8,)): the next cell in direction d is an opponent disc; the cell is
-    legal through d."""
-    out = []
-    for s in range(64):
-        if (me | opp) >> s & 1:
-            continue
-        r, c = divmod(s, 8)
-        adj, leg = [], []
-        for dr, dc in DIRS:
-            rr, cc, n = r + dr, c + dc, 0
-            while 0 <= rr < 8 and 0 <= cc < 8 and opp >> (rr * 8 + cc) & 1:
-                rr, cc, n = rr + dr, cc + dc, n + 1
-            adj.append(n > 0)
-            leg.append(n > 0 and 0 <= rr < 8 and 0 <= cc < 8 and bool(me >> (rr * 8 + cc) & 1))
-        out.append((s, adj, leg))
-    return out
-
-
-def auroc(score, y):
-    """Area under the ROC curve (ties averaged)."""
-    y = y.bool()
-    n1, n0 = y.sum().item(), (~y).sum().item()
-    if not n1 or not n0:
-        return float("nan")
-    ranks = torch.empty_like(score, dtype=torch.float)
-    order = score.argsort()
-    ranks[order] = torch.arange(1, len(score) + 1, dtype=torch.float)
-    s_sorted = score[order]
-    # average ranks over ties
-    uniq, inv, counts = torch.unique(s_sorted, return_inverse=True, return_counts=True)
-    if len(uniq) < len(score):
-        sums = torch.zeros(len(uniq)).scatter_add_(0, inv, ranks[order])
-        ranks[order] = (sums / counts)[inv]
-    return ((ranks[y].sum() - n1 * (n1 + 1) / 2) / (n1 * n0)).item()
-
-
-@torch.no_grad()
-def collect(model, tok, items, device, batch_size=128):
-    """Residual stream entering each layer and after the last (n_tokens, L + 1, D) at empty cells, the SwiGLU hidden
-    of every layer (n_tokens, L, F) as float16, and the labels."""
-    L = len(model.blocks)
-    bb = boards(items)
-    x_all = prompts(tok, items)
-    res, hid, labs = [], [], []
-    for i in range(0, len(items), batch_size):
-        x = x_all[i:i + batch_size].to(device)
-        rs, hs, hooks = {}, {}, []
-        for l, b in enumerate(model.blocks):
-            hooks.append(b.register_forward_pre_hook(lambda m, a, l=l: rs.__setitem__(l, a[0])))
-            hooks.append(b.mlp.w_down.register_forward_pre_hook(lambda m, a, l=l: hs.__setitem__(l, a[0])))
-        hooks.append(model.blocks[-1].register_forward_hook(lambda m, a, o: rs.__setitem__(L, o)))
-        try:
-            model(x)
-        finally:
-            for h in hooks:
-                h.remove()
-        bi, pi = [], []
-        for j, (me, opp) in enumerate(bb[i:i + batch_size]):
-            for s, adj, leg in cell_labels(me, opp):
-                bi.append(j)
-                pi.append(cell_pos(s))
-                labs.append((s, adj, leg, legal_moves(me, opp) >> s & 1))
-        bi, pi = torch.tensor(bi, device=device), torch.tensor(pi, device=device)
-        res.append(torch.stack([rs[l][bi, pi] for l in range(L + 1)], 1).half().cpu())
-        hid.append(torch.stack([hs[l][bi, pi] for l in range(L)], 1).half().cpu())
-    sq = torch.tensor([s for s, _, _, _ in labs])
-    adj = torch.tensor([a for _, a, _, _ in labs])
-    leg = torch.tensor([g for _, _, g, _ in labs])
-    legal = torch.tensor([bool(z) for _, _, _, z in labs])
-    assert torch.equal(legal, leg.any(1)), "per-direction legality adds up to the engine's"
-    return torch.cat(res), torch.cat(hid), sq, adj, leg, legal
-
-
-def cohen(h, m, y):
-    """Standardized mean difference per neuron of h (N, L, F) between y and not y among the rows m, a layer at a
-    time to keep memory down."""
-    out = []
-    for l in range(h.size(1)):
-        x = h[m, l].float()
-        a, b = x[y[m]], x[~y[m]]
-        sd = ((a.var(0) * (len(a) - 1) + b.var(0) * (len(b) - 1)) / (len(a) + len(b) - 2)).sqrt()
-        out.append((a.mean(0) - b.mean(0)) / sd.clamp(min=1e-6))
-    return torch.stack(out)
-
+from pinwheel.interp.common import load_ckpt
+from pinwheel.interp.common import auroc, cohen
+from pinwheel.interp.othello import NAMES, VISIBLE, collect_cells
 
 def main():
     ap = argparse.ArgumentParser()
@@ -148,7 +55,7 @@ def main():
     rng = random.Random(0)
     train = rng.sample(list(iter_set(args.train_set)), args.n_train)
     test = rng.sample(list(iter_set(args.test_set)), args.n_test)
-    tr, te = collect(model, tok, train, args.device), collect(model, tok, test, args.device)
+    tr, te = collect_cells(model, tok, train, args.device), collect_cells(model, tok, test, args.device)
     L = len(model.blocks)
     print(f"{len(tr[0])} empty cells on {args.n_train} training boards, {len(te[0])} on {args.n_test} held-out boards;"
           f" legal {te[5].float().mean():.3f} of the held-out cells", flush=True)

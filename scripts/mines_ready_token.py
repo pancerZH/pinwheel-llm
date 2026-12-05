@@ -18,21 +18,17 @@ it.
 import argparse
 import json
 import random
-import sys
 from pathlib import Path
 
 import torch
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from capacity_map import load_ckpt
-from mines_interp import answer_ids, cell_pos, labels, prompts, ready_times
-from othello_cell_legality import auroc
-from othello_relay_attention import attention
-from othello_seal_paths import Paths
 from pinwheel import mines
 from pinwheel.probe import train_probe
 from pinwheel.qa import iter_set
+from pinwheel.interp.common import auroc, load_ckpt, prompts
+from pinwheel.interp.hooks import Paths, attention
+from pinwheel.interp.mines import answer_ids, cell_pos, labels, ready_times
 
 
 def candidates(lab):

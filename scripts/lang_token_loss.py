@@ -12,17 +12,15 @@ the total excess; then the excess by the position in the window, and the tokens 
 import argparse
 import itertools
 import json
-import sys
 from collections import Counter
 from pathlib import Path
 
 import torch
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from capacity_map import load_ckpt
 from pinwheel.data import TokenData
 from pinwheel.qa import iter_set, prompt_ids
+from pinwheel.interp.common import load_ckpt
 
 GAME_SETS = ("tiles-dev-after", "cube8-dev", "mines-dev", "othello-canon-dev")
 POS_BUCKETS = ((0, 64), (64, 256), (256, 1024))

@@ -23,11 +23,11 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from capacity_map import load_ckpt
 from mines_eval import EVAL_SEED_START
-from mines_interp import answer_ids, cell_logp
 from pinwheel import mines
 from pinwheel.qa import prompt_ids
+from pinwheel.interp.common import cluster_boot, load_ckpt
+from pinwheel.interp.mines import answer_ids, cell_logp
 
 
 def boards(n_games, max_single, seed_start):
@@ -105,17 +105,9 @@ def main():
         report["vs_base"][ck] = {}
         for t in tiers:
             m = torch.tensor([b[1] == t for b in items])
-            d, g = res[ck][m] - res[base][m], game[m]
-            gs = g.unique()
-            per = torch.stack([d[g == k].sum(0) for k in gs])  # per game sums, and board counts
-            cnt = torch.tensor([float((g == k).sum()) for k in gs])
-            boot = []
-            for _ in range(1000):
-                ix = torch.randint(len(gs), (len(gs),), generator=gen)
-                boot.append(per[ix].sum(0) / cnt[ix].sum())
-            boot = torch.stack(boot)
+            d = res[ck][m] - res[base][m]
             mean = d.mean(0)
-            lo, hi = boot.quantile(0.025, 0), boot.quantile(0.975, 0)
+            lo, hi = cluster_boot(d, game[m], gen)
             rel = mean[0] / res[base][m][:, 0].mean()
             report["vs_base"][ck][t] = {"diff": mean.tolist(), "lo": lo.tolist(), "hi": hi.tolist(), "rel": float(rel)}
             print(f"  {t:8s} mass/risk {mean[0]:+.5f} [{lo[0]:+.5f}, {hi[0]:+.5f}] ({100 * rel:+.0f}%)   "

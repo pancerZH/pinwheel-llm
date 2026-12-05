@@ -1,16 +1,9 @@
 """Path patching by hooks: recomputing a head from its own run changes nothing; taking every key and value of the
 only layer's heads from another run gives that run's attention output at the last position."""
 
-import sys
-from pathlib import Path
-
-import pytest
 import torch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-pytest.importorskip("nnsight")
-
-from othello_seal_paths import Paths
+from pinwheel.interp.hooks import Paths
 from pinwheel.model import GPT, GPTConfig
 
 

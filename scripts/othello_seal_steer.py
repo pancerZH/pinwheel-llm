@@ -19,23 +19,17 @@ contribution (row-gates JSON, AUROC >= 0.9).
 import argparse
 import json
 import random
-import sys
 from pathlib import Path
 
 import torch
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-
-from capacity_map import load_ckpt
-from othello_cell_legality import DIRS, VISIBLE, cell_labels
-from othello_cell_legality import collect as collect_cells
-from othello_cell_steer import Steer
-from othello_probe import COLS, ROWS, boards, prompts
-from othello_seal_patch import cell_pos
-from othello_seal_side import collect as collect_discs
 from pinwheel.othello import legal_moves
 from pinwheel.probe import train_probe
 from pinwheel.qa import iter_set
+from pinwheel.interp.common import load_ckpt, prompts
+from pinwheel.interp.hooks import random_directions, steer
+from pinwheel.interp.othello import (COLS, DIRS, ROWS, VISIBLE, boards, cell_labels, cell_pos, collect_cells,
+                                     collect_discs)
 
 
 def seal_squares(me, opp, s, leg):
@@ -92,8 +86,7 @@ def main():
     res, _, _, seal = collect_discs(model, tok, train, args.device)
     seal_dir, seal_norm = probe_dir(res, seal.any(1), args.layer, args.device)
     del res
-    rand = [torch.nn.functional.normalize(torch.randn(cfg.d_model, generator=torch.Generator().manual_seed(s)), dim=0)
-            .to(args.device) for s in range(args.n_random)]
+    rand = random_directions(args.n_random, cfg.d_model, args.device)
 
     rng = random.Random(9)
     items = rng.sample(list(iter_set(args.test_set)), args.n_boards)
@@ -117,7 +110,7 @@ def main():
             if cand[k]:
                 tgt[k].append(rng.choice(cand[k]))
 
-    def run(st, vec, rows, where):
+    def run(vec, rows, where):
         """log P(T) and T's row gate contribution, for (board, T, S) rows, steering at T's or S's token."""
         out_lp, out_g = [], []
         for i in range(0, len(rows), args.batch_size):
@@ -125,20 +118,17 @@ def main():
             bi = torch.tensor([z[0] for z in b])
             t = torch.tensor([z[1] for z in b])
             x = x_all[bi].to(args.device)
-            st.pos = torch.tensor([cell_pos(z[1] if where == "T" else z[2]) for z in b], device=args.device)
-            st.sign = torch.full((len(b),), -1.0, device=args.device)
-            st.vec = vec
+            pos = torch.tensor([cell_pos(z[1] if where == "T" else z[2]) for z in b], device=args.device)
             hs = []
             hook = model.blocks[9].mlp.w_down.register_forward_pre_hook(lambda m, a: hs.append(a[0][:, -1].float().cpu()))
             try:
-                with torch.no_grad():
+                with torch.no_grad(), steer(model, args.layer, None if vec is None else -vec, pos):
                     lc = torch.log_softmax(model(x)[:, -1].float(), -1)[:, col_ids].cpu()[torch.arange(len(b)), t % 8]
                     hs.clear()
                     xc = torch.cat([x, torch.tensor([col_ids[v % 8] for v in t.tolist()], device=args.device)[:, None]], 1)
                     lr = torch.log_softmax(model(xc)[:, -1].float(), -1)[:, row_ids].cpu()[torch.arange(len(b)), t // 8]
             finally:
                 hook.remove()
-                st.vec = None
             h = hs[0]
             out_lp.append(lc + lr)
             out_g.append(torch.tensor([sum((h[j, n] * dla[r, n]).item() for n in gates[r])
@@ -149,21 +139,20 @@ def main():
     print(f"{len(tgt['near'])} squares legal only through lines ending earlier (near), {len(tgt['far'])} only through"
           f" lines ending later (far), one sealing disc each. Steering down at layer {args.layer}: dlog P(T) | d(T's row"
           " gates) ---")
-    with Steer(model, args.layer) as st:
-        for kind, rows in tgt.items():
-            base_lp, base_g = run(st, None, rows, "T")
-            print(f"  {kind}: unsteered log P(T) {base_lp.mean():+.2f}, row gates {base_g.mean():+.1f}")
-            for a in map(float, args.alphas.split(",")):
-                for where, vec, nrm in (("T", cell_dir, cell_norm), ("S", seal_dir, seal_norm)):
-                    lp, gg = run(st, a * nrm * vec, rows, where)
-                    rl = [run(st, a * nrm * v, rows, where) for v in rand]
-                    r_lp = sum((z[0] - base_lp).mean().item() for z in rl) / len(rl)
-                    r_g = sum((z[1] - base_g).mean().item() for z in rl) / len(rl)
-                    r = {"dlogp": (lp - base_lp).mean().item(), "dgates": (gg - base_g).mean().item(),
-                         "random_dlogp": r_lp, "random_dgates": r_g}
-                    report["runs"][f"{kind} a{a} at {where}"] = r
-                    print(f"    alpha {a:g} at {'the cell' if where == 'T' else 'its seal'}: probe {r['dlogp']:+.2f} |"
-                          f" {r['dgates']:+7.1f}    random {r_lp:+.2f} | {r_g:+7.1f}", flush=True)
+    for kind, rows in tgt.items():
+        base_lp, base_g = run(None, rows, "T")
+        print(f"  {kind}: unsteered log P(T) {base_lp.mean():+.2f}, row gates {base_g.mean():+.1f}")
+        for a in map(float, args.alphas.split(",")):
+            for where, vec, nrm in (("T", cell_dir, cell_norm), ("S", seal_dir, seal_norm)):
+                lp, gg = run(a * nrm * vec, rows, where)
+                rl = [run(a * nrm * v, rows, where) for v in rand]
+                r_lp = sum((z[0] - base_lp).mean().item() for z in rl) / len(rl)
+                r_g = sum((z[1] - base_g).mean().item() for z in rl) / len(rl)
+                r = {"dlogp": (lp - base_lp).mean().item(), "dgates": (gg - base_g).mean().item(),
+                     "random_dlogp": r_lp, "random_dgates": r_g}
+                report["runs"][f"{kind} a{a} at {where}"] = r
+                print(f"    alpha {a:g} at {'the cell' if where == 'T' else 'its seal'}: probe {r['dlogp']:+.2f} |"
+                      f" {r['dgates']:+7.1f}    random {r_lp:+.2f} | {r_g:+7.1f}", flush=True)
     if args.out:
         Path(args.out).parent.mkdir(parents=True, exist_ok=True)
         Path(args.out).write_text(json.dumps(report, indent=1))

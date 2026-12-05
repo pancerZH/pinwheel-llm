@@ -19,19 +19,16 @@ Reported: change in log P(teacher's move) and the share of positions where the m
 import argparse
 import json
 import random
-import sys
 from pathlib import Path
 
 import torch
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from capacity_map import load_ckpt
-from othello_relay_attention import attention
-from othello_seal_paths import Paths
 from pinwheel import tiles
 from pinwheel.qa import iter_set
-from tiles_interp import layout
+from pinwheel.interp.common import load_ckpt
+from pinwheel.interp.hooks import Paths, attention, mean_last, set_heads
+from pinwheel.interp.tiles import layout
 
 
 def main():
@@ -47,7 +44,7 @@ def main():
     args = ap.parse_args()
 
     model, cfg, tok = load_ckpt(args.ckpt, args.device)
-    L, d = len(model.blocks), cfg.d_model // cfg.n_head
+    L = len(model.blocks)
     move_ids = [tok.token_to_id("Ġ" + m) for m in tiles.MOVES]
     pool = [it for it in iter_set(args.set) if ": -" not in it["context"]]
     items = random.Random(18).sample(pool, min(args.n, len(pool)))
@@ -62,28 +59,21 @@ def main():
         return lp[torch.arange(len(yb)), torch.tensor(move_ids)[yb]], lp[:, move_ids].argmax(-1) == yb
 
     # base, attention to the teacher's block, and mean head outputs at the answer position
-    base_lp, base_ok, means = [], [], {}
+    base_lp, base_ok = [], []
     att = torch.zeros(L - 5, cfg.n_head)
-    hooks = [model.blocks[l].attn.wo.register_forward_pre_hook(
-        lambda m, a, l=l: means.__setitem__(l, means.get(l, 0) + a[0][:, -1].float().sum(0))) for l in range(5, L)]
-    try:
-        with torch.no_grad():
-            for sl in batches:
-                lg, cache = P.run(x_all[sl].to(args.device), save=True)
-                a, b = score(lg, y[sl])
-                base_lp.append(a)
-                base_ok.append(b)
-                yb = y[sl]
-                for l in range(5, L):
-                    at = attention(cache, l, P.group)[:, :, -1].cpu()
-                    pb = torch.stack([at[:, :, blocks[k]["cells"]].sum(-1) for k in range(4)], -1)
-                    t = pb[torch.arange(len(yb)), :, yb]
-                    att[l - 5] += (t - (pb.sum(-1) - t) / 3).sum(0)
-    finally:
-        for h in hooks:
-            h.remove()
+    with torch.no_grad(), mean_last(model, "z", range(5, L)) as means:
+        for sl in batches:
+            lg, cache = P.run(x_all[sl].to(args.device), save=True)
+            a, b = score(lg, y[sl])
+            base_lp.append(a)
+            base_ok.append(b)
+            yb = y[sl]
+            for l in range(5, L):
+                at = attention(cache, l, P.group)[:, :, -1].cpu()
+                pb = torch.stack([at[:, :, blocks[k]["cells"]].sum(-1) for k in range(4)], -1)
+                t = pb[torch.arange(len(yb)), :, yb]
+                att[l - 5] += (t - (pb.sum(-1) - t) / 3).sum(0)
     base_lp, base_ok = torch.cat(base_lp), torch.cat(base_ok)
-    means = {l: v / N for l, v in means.items()}
     order = sorted(((att[l - 5, h].item(), l, h) for l in range(5, L) for h in range(cfg.n_head)), reverse=True)
     top = [(l, h) for _, l, h in order[:args.n_heads]]
     report = {"ckpt": args.ckpt, "n": N, "base": {"logp": base_lp.mean().item(), "agree": base_ok.float().mean().item()},
@@ -92,25 +82,12 @@ def main():
           f" {base_ok.float().mean():.3f} ---")
 
     def ablate(heads):
-        lps, oks, hs = [], [], []
-        for l in sorted({l for l, _ in heads}):
-            hh = [h for ll, h in heads if ll == l]
-
-            def pre(m, a, l=l, hh=hh):
-                z = a[0].clone()
-                for h in hh:
-                    z[:, -1, h * d:(h + 1) * d] = means[l][h * d:(h + 1) * d]
-                return (z,)
-            hs.append(model.blocks[l].attn.wo.register_forward_pre_hook(pre))
-        try:
-            with torch.no_grad():
-                for sl in batches:
-                    a, b = score(model(x_all[sl].to(args.device))[:, -1], y[sl])
-                    lps.append(a)
-                    oks.append(b)
-        finally:
-            for hk in hs:
-                hk.remove()
+        lps, oks = [], []
+        with torch.no_grad(), set_heads(model, heads, lambda l, z: means[l, z.size(1)]):
+            for sl in batches:
+                a, b = score(model(x_all[sl].to(args.device))[:, -1], y[sl])
+                lps.append(a)
+                oks.append(b)
         return (torch.cat(lps) - base_lp).mean().item(), torch.cat(oks).float().mean().item()
 
     groups = {"top readers": top}

@@ -12,20 +12,19 @@ log-probability it accounts for.
 """
 
 import argparse
+from contextlib import nullcontext
 import json
 import random
-import sys
 from pathlib import Path
 
 import torch
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from capacity_map import load_ckpt
-from othello_cell_legality import auroc
-from othello_probe import COLS, ROWS, boards, prompts
 from pinwheel.othello import legal_moves
 from pinwheel.qa import iter_set
+from pinwheel.interp.common import auroc, load_ckpt, prompts
+from pinwheel.interp.hooks import set_neurons
+from pinwheel.interp.othello import COLS, ROWS, boards
 
 
 def main():
@@ -111,22 +110,15 @@ def main():
     print("\n--- Forcing a row's gates (AUROC >= 0.9) open (their mean when the cell is legal) or closed (mean when"
           " illegal): mean P(row) where the cell is illegal | legal ---")
 
-    def row_probs(over):
+    def row_probs(edit=None):
         out = []
-        hk = model.blocks[args.layer].mlp.w_down.register_forward_pre_hook(over) if over else None
-        try:
-            with torch.no_grad():
-                for i in range(0, len(items), args.batch_size):
-                    x = x_all[i:i + args.batch_size].to(args.device)
-                    B = len(x)
-                    xc = inputs(x)
-                    out.append(torch.softmax(model(xc)[:, -1].float(), -1)[:, row_ids].cpu())
-        finally:
-            if hk:
-                hk.remove()
+        with torch.no_grad(), edit or nullcontext():
+            for i in range(0, len(items), args.batch_size):
+                xc = inputs(x_all[i:i + args.batch_size].to(args.device))
+                out.append(torch.softmax(model(xc)[:, -1].float(), -1)[:, row_ids].cpu())
         return torch.cat(out)
 
-    base_p = row_probs(None)
+    base_p = row_probs()
     report["causal"] = {}
     for r in range(8):
         gates = [n for n, au, _ in rows_out[r] if au >= 0.9]
@@ -136,12 +128,7 @@ def main():
         res = {"gates": gates}
         for mode, cond in (("open", legal[:, r]), ("closed", ~legal[:, r])):
             val = h[cond][:, idx].mean(0).to(args.device)
-
-            def over(m, a, idx=idx.to(args.device), val=val):
-                x = a[0].clone()
-                x[:, -1, idx] = val
-                return (x,)
-            p = row_probs(over)
+            p = row_probs(set_neurons(model, args.layer, idx.to(args.device), val))
             res[mode] = {"illegal": p[~legal[:, r], r].mean().item(), "legal": p[legal[:, r], r].mean().item()}
         res["base"] = {"illegal": base_p[~legal[:, r], r].mean().item(), "legal": base_p[legal[:, r], r].mean().item()}
         report["causal"][f"row{r + 1}"] = res

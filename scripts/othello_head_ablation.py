@@ -13,19 +13,16 @@ or row ablates at one step only. With --groups, each group of heads (e.g. "L9.6,
 import argparse
 import json
 import random
-import sys
 from pathlib import Path
 
 import torch
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from capacity_map import load_ckpt
-from othello_cell_legality import VISIBLE, cell_labels
-from othello_direction_ablation import square_lp
-from othello_probe import COLS, ROWS, boards, prompts
 from pinwheel.othello import legal_moves
 from pinwheel.qa import iter_set
+from pinwheel.interp.common import load_ckpt, prompts
+from pinwheel.interp.hooks import mean_last, set_heads
+from pinwheel.interp.othello import COLS, ROWS, VISIBLE, boards, cell_labels, square_lp
 
 
 def main():
@@ -44,7 +41,6 @@ def main():
     model, cfg, tok = load_ckpt(args.ckpt, args.device)
     col_ids = [tok.token_to_id("Ġ" + c) for c in COLS]
     row_ids = [tok.token_to_id(r) for r in ROWS]
-    d = cfg.d_model // cfg.n_head
     groups = [[tuple(map(int, hd[1:].split("."))) for hd in g.split(",")] for g in args.groups.split(";") if g]
     layers = sorted({l for g in groups for l, _ in g}) if groups else [int(l) for l in args.layers.split(",")]
     items = random.Random(7).sample(list(iter_set(args.set)), args.n_boards)
@@ -62,45 +58,19 @@ def main():
                 near[i, s] = all(VISIBLE[k] for k in ks)
                 far[i, s] = not any(VISIBLE[k] for k in ks)
 
-    # Each head's mean output (the input of wo) at the last position, per step: index 0 the answer position (the
-    # prompt alone), 1 the column token (the prompt and one more token).
+    # Each head's mean output (the input of wo) at the last position, per step: the answer position (the prompt
+    # alone, T0 tokens) and the column token (the prompt and one more token).
     T0 = x_all.size(1)
-    means, hooks = {l: torch.zeros(2, cfg.d_model, device=args.device) for l in layers}, []
-    cnt = torch.zeros(2)
-    for l in layers:
-        hooks.append(model.blocks[l].attn.wo.register_forward_pre_hook(
-            lambda m, a, l=l: (means[l][a[0].size(1) - T0].add_(a[0][:, -1].float().sum(0)), None)[1]))
-    with torch.no_grad():
+    with torch.no_grad(), mean_last(model, "z", layers) as means:
         for i in range(0, len(items), args.batch_size):
-            x = x_all[i:i + args.batch_size].to(args.device)
-            square_lp(model, x, col_ids, row_ids)
-            cnt += torch.tensor([len(x), 8 * len(x)])
-    for h in hooks:
-        h.remove()
-    means = {l: v / cnt[:, None].to(v.device) for l, v in means.items()}
+            square_lp(model, x_all[i:i + args.batch_size].to(args.device), col_ids, row_ids)
     steps = {"both": (0, 1), "column": (0,), "row": (1,)}[args.step]
 
     def measure(heads=()):
-        hks = []
-        for l in sorted({l for l, _ in heads}):
-            hs = [h for ll, h in heads if ll == l]
-
-            def pre(m, a, l=l, hs=hs):
-                st = a[0].size(1) - T0
-                if st not in steps:
-                    return None
-                y = a[0].clone()
-                for h in hs:
-                    y[:, -1, h * d:(h + 1) * d] = means[l][st, h * d:(h + 1) * d].to(y.dtype)
-                return (y,)
-            hks.append(model.blocks[l].attn.wo.register_forward_pre_hook(pre))
-        try:
-            with torch.no_grad():
-                p = torch.cat([square_lp(model, x_all[i:i + args.batch_size].to(args.device), col_ids, row_ids).cpu()
-                               for i in range(0, len(items), args.batch_size)]).exp()
-        finally:
-            for hk in hks:
-                hk.remove()
+        with torch.no_grad(), set_heads(model, heads, lambda l, z: means[l, z.size(1)] if z.size(1) - T0 in steps
+                                        else None):
+            p = torch.cat([square_lp(model, x_all[i:i + args.batch_size].to(args.device), col_ids, row_ids).cpu()
+                           for i in range(0, len(items), args.batch_size)]).exp()
         return {"legal": (p * legal).sum(1).mean().item(), "near": (p * near).sum(1).mean().item(),
                 "far": (p * far).sum(1).mean().item()}
 

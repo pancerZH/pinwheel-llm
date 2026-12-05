@@ -2,16 +2,11 @@
 after the null edit, every board canonical."""
 
 import random
-import sys
-from pathlib import Path
 
 import pytest
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-pytest.importorskip("nnsight")
-
-from othello_seal_patch import find_pair, is_canonical, on_a_line
 from pinwheel import othello
+from pinwheel.interp.othello import find_pair, is_canonical, on_a_line
 
 
 def random_boards(n, seed=0):

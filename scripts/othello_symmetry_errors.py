@@ -21,19 +21,15 @@ same length): does a model trained on it still err more on far lines (stage 11c)
 import argparse
 import json
 import random
-import sys
 from pathlib import Path
 
 import torch
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from capacity_map import load_ckpt
-from othello_cell_legality import NAMES, VISIBLE, cell_labels
-from othello_direction_ablation import square_lp
-from othello_probe import COLS, ROWS, boards, prompts
 from pinwheel.othello import SYM_SQ, legal_moves, prompt_text, transform
 from pinwheel.qa import iter_set
+from pinwheel.interp.common import load_ckpt, prompts
+from pinwheel.interp.othello import COLS, NAMES, ROWS, VISIBLE, boards, cell_labels, square_lp
 
 SYMS = {0: "identity", 3: "180-degree turn", 4: "transpose", 7: "anti-transpose"}
 

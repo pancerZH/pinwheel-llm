@@ -15,21 +15,16 @@ other empty; own disc that seals a legal move; other own; opponent), and its rat
 import argparse
 import json
 import random
-import sys
 from pathlib import Path
 
 import torch
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from capacity_map import load_ckpt
-from othello_cell_legality import cell_labels
-from othello_probe import COLS, boards, prompts
-from othello_seal_paths import Paths, head_at_last
-from othello_seal_patch import cell_pos
-from othello_seal_side import seal_labels
 from pinwheel.othello import legal_moves
 from pinwheel.qa import iter_set
+from pinwheel.interp.common import load_ckpt, prompts
+from pinwheel.interp.hooks import Paths, head_at_last
+from pinwheel.interp.othello import COLS, boards, cell_labels, cell_pos, seal_labels
 
 CLASSES = ("legal", "trap", "other empty", "sealing own", "other own", "opponent")
 

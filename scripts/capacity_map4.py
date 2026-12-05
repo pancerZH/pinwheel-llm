@@ -33,24 +33,11 @@ import torch
 
 from pinwheel.qa import iter_set, load_set
 from pinwheel.sft import encode
-from capacity_map import (
-    _lang_sensitivity,
-    _sft_sensitivity,
-    cosine_sim,
-    extract_unit_scores,
-    load_ckpt,
-    evaluate_random_controls,
-    pruning_language_batches,
-    split_game_examples,
-    sft_eval,
-    top_energy_mask,
-)
+from pinwheel.interp.common import load_ckpt
+from pinwheel.interp.fisher import (GAMES, LABELS, TRAIN_SETS, cosine_sim, eval_losses, evaluate_random_controls,
+                                    extract_unit_scores, lang_sensitivity, pruning_language_batches, sft_sensitivity,
+                                    split_game_examples, top_energy_mask)
 
-GAMES = {"tiles": "2048", "cube": "Cube", "mines": "Mines", "othello": "Othello"}
-DEV_SETS = {"tiles": "tiles-dev-after", "cube": "cube8-dev", "mines": "mines-dev", "othello": "othello-canon-dev"}
-TRAIN_SETS = {"tiles": "tiles-train-fresh-after", "cube": "cube8-train-300k", "mines": "mines-train-160k",
-              "othello": "othello-canon-train-60k"}
-LABELS = {"lang": "Lang", **GAMES}
 TASKS: tuple[str, ...] = ()  # "lang" then the games in use, set in main()
 
 
@@ -114,19 +101,6 @@ def print_venn(title: str, st: dict):
     print("  Jaccard         : " + " | ".join(f"{k} {v:.3f}" for k, v in st["jaccard"].items()))
 
 
-@torch.no_grad()
-def eval_losses(model, lang_batches, sft_map: dict[str, list], pad: int, micro_batch: int, device: str):
-    autocast = torch.autocast("cuda", dtype=torch.bfloat16) if device == "cuda" else torch.autocast("cpu", enabled=False)
-    ll = 0.0
-    for x, y in lang_batches:
-        with autocast:
-            ll += model(x, y).item()
-    out = {"lang": ll / len(lang_batches)}
-    for name, ex in sft_map.items():
-        out[name], out[f"{name}_em"] = sft_eval(model, ex, pad, micro_batch, device)
-    return out
-
-
 def main():
     global TASKS
     ap = argparse.ArgumentParser()
@@ -166,9 +140,9 @@ def main():
     s_map = {}
     l_map = {}
     fb = args.fisher_batch
-    s_map["lang"], l_map["lang"] = _lang_sensitivity(model, args.lang_dir, args.n_lang_seqs, args.seq_len, fb, args.device)
+    s_map["lang"], l_map["lang"] = lang_sensitivity(model, args.lang_dir, args.n_lang_seqs, args.seq_len, fb, args.device)
     for g in games:
-        s_map[g], l_map[g] = _sft_sensitivity(model, fit_ex[g], args.n_sft, fb, pad, args.device)
+        s_map[g], l_map[g] = sft_sensitivity(model, fit_ex[g], args.n_sft, fb, pad, args.device)
     print("Baseline dev losses: " + " | ".join(f"{t}={l_map[t]:.5f}" for t in TASKS))
 
     block_names = [n for n, _ in model.named_parameters() if n.startswith("blocks.")]
@@ -244,10 +218,10 @@ def main():
 
     print(f"\nMean gradients: {args.grad_n} training examples per game, {args.grad_lang_seqs} language windows ...")
     halves = {t: ({}, {}) for t in TASKS}
-    _lang_sensitivity(model, args.lang_dir, args.grad_lang_seqs, args.seq_len, 16, args.device, halves["lang"])
+    lang_sensitivity(model, args.lang_dir, args.grad_lang_seqs, args.seq_len, 16, args.device, halves["lang"])
     for g in games:
         ex = encode(tok, itertools.islice(iter_set(TRAIN_SETS[g]), args.grad_n))
-        _sft_sensitivity(model, ex, len(ex), args.micro_batch, pad, args.device, halves[g])
+        sft_sensitivity(model, ex, len(ex), args.micro_batch, pad, args.device, halves[g])
     grad = {t: {n: halves[t][0][n] + halves[t][1][n] for n in block_names} for t in TASKS}
     reliability = {t: cos(flat(halves[t][0], block_names), flat(halves[t][1], block_names)) for t in TASKS}
     print("\n--- Gradient conflict: cosine of mean gradients over block params (negative = conflict) ---")

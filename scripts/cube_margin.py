@@ -25,10 +25,10 @@ import torch.nn.functional as F
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from capacity_map import load_ckpt
 from cube_eval import EVAL_SEED_START
 from pinwheel import cube
 from pinwheel.qa import answer_ids, prompt_ids
+from pinwheel.interp.common import cluster_boot, load_ckpt
 
 MEASURES = ("miss", "nll", "margin")
 
@@ -65,19 +65,6 @@ def measures(model, rows, batch_size, device):
             margin = (lg.gather(1, tgt[:, None])[:, 0] - other).min()
             out.append((float(-torch.expm1(-nll)), float(nll), float(margin)))
     return torch.tensor(out, dtype=torch.float64)
-
-
-def boot_diff(d, cubes, gen, n=1000):
-    """95% interval of the mean difference, resampling cubes."""
-    ids = cubes.unique()
-    per = torch.stack([d[cubes == c].sum(0) for c in ids])
-    cnt = torch.tensor([float((cubes == c).sum()) for c in ids], dtype=torch.float64)
-    boot = []
-    for _ in range(n):
-        ix = torch.randint(len(ids), (len(ids),), generator=gen)
-        boot.append(per[ix].sum(0) / cnt[ix].sum())
-    boot = torch.stack(boot)
-    return boot.quantile(0.025, 0), boot.quantile(0.975, 0)
 
 
 def main():
@@ -119,7 +106,7 @@ def main():
         report["vs_base"][ck] = {}
         for g, m in groups.items():
             d = res[ck][m] - res[base][m]
-            lo, hi = boot_diff(d, cubes[m], gen)
+            lo, hi = cluster_boot(d, cubes[m], gen)
             mean = d.mean(0)
             report["vs_base"][ck][g] = {"diff": mean.tolist(), "lo": lo.tolist(), "hi": hi.tolist()}
             print(f"    {g:8s} " + "   ".join(f"{k} {mean[i]:+.2e} [{lo[i]:+.2e}, {hi[i]:+.2e}]"

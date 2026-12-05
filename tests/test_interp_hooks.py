@@ -223,6 +223,8 @@ def test_steer_matches_the_reference(model):
     base = model(x)
     with steer(model, 0, torch.zeros(model.cfg.d_model), pos):
         assert torch.equal(model(x), base)
+    with steer(model, 0, None, pos):
+        assert torch.equal(model(x), base) and not model.blocks[0]._forward_pre_hooks
 
 
 @torch.no_grad()

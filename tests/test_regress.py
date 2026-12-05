@@ -1,7 +1,7 @@
 import numpy as np
 
 from scripts import regress
-from scripts.capacity_map import split_game_examples
+from pinwheel.interp.fisher import split_game_examples
 from scripts.move_leak import coordinate_runs
 
 

@@ -31,16 +31,14 @@ import random
 
 import torch
 
-from capacity_map import load_ckpt
 from pinwheel.model import GPT
 from pinwheel.othello import legal_moves
 from pinwheel.patching import Patcher, Run
 from pinwheel.probe import accuracy, f1, majority, train_probe
 from pinwheel.qa import QA_DIR
-from pinwheel.sft import encode
-
-COLS, ROWS = "abcdefgh", "12345678"
-
+from pinwheel.interp.common import load_ckpt
+from pinwheel.interp.common import prompts
+from pinwheel.interp.othello import COLS, ROWS, boards, square_logprobs
 
 def game_id(item):
     return item["id"].split("-", 1)[0]
@@ -122,22 +120,6 @@ def legal_scores(pred, true, weights):
             "legal_f1": (2 * tp.sum(0) / den.sum(0).clamp(min=1)).mean().item(), "legal_f1_ci95": ci}
 
 
-def boards(items):
-    """(me, opp) bitboards from the text board: row r = '1'..'8', column c = 'a'..'h', square r * 8 + c."""
-    out = []
-    for it in items:
-        lines = [l for l in it["context"].splitlines() if l[:1] in ROWS and l[1:2] == ":"]
-        me = opp = 0
-        for r, line in enumerate(lines):
-            for c, ch in enumerate(line[2:10]):
-                if ch == "X":
-                    me |= 1 << (r * 8 + c)
-                elif ch == "O":
-                    opp |= 1 << (r * 8 + c)
-        out.append((me, opp))
-    return out
-
-
 def labels(bb):
     state = torch.zeros(len(bb), 64, dtype=torch.long)
     legal = torch.zeros(len(bb), 64, dtype=torch.long)
@@ -147,13 +129,6 @@ def labels(bb):
             state[i, sq] = 1 if me >> sq & 1 else 2 if opp >> sq & 1 else 0
             legal[i, sq] = lm >> sq & 1
     return state, legal
-
-
-def prompts(tok, items):
-    ex = encode(tok, items)
-    rows = [ex[i][0][: ex[i][1]] for i in range(len(ex))]
-    assert len({len(r) for r in rows}) == 1, "Othello prompts should all be the same length"
-    return torch.tensor([list(map(int, r)) for r in rows])
 
 
 @torch.no_grad()
@@ -167,20 +142,6 @@ def collect(patcher, tokens, batch_size, device):
         _, saved = patcher.run(Run(x, end), save=sites)
         out.append(torch.stack([saved[s][:, -1].float().cpu() for s in sites], 1))
     return torch.cat(out)
-
-
-@torch.no_grad()
-def square_logprobs(patcher, tokens, col_ids, row_ids, steer=()):
-    """log P(square) (B, 64) = log P(column) + log P(row | column), with the same steering in all 9 passes."""
-    B, T = tokens.shape
-    end = torch.full((B,), T - 1, device=tokens.device)
-    col = torch.log_softmax(patcher.run(Run(tokens, end), steer=steer)[0], -1)[:, col_ids]  # (B, 8)
-    out = torch.zeros(B, 64, device=tokens.device)
-    for c, cid in enumerate(col_ids):
-        x = torch.cat([tokens, torch.full((B, 1), cid, device=tokens.device)], 1)
-        row = torch.log_softmax(patcher.run(Run(x, end + 1), steer=steer)[0], -1)[:, row_ids]
-        out[:, [r * 8 + c for r in range(8)]] = col[:, c : c + 1] + row
-    return out
 
 
 def main():

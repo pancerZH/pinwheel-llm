@@ -11,18 +11,14 @@ next token is one of the 8 (which digit, which letter: the choice the gate makes
 
 import argparse
 import json
-import sys
 from pathlib import Path
 
 import torch
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from capacity_map import load_ckpt
-from othello_cell_legality import auroc
-from othello_gate_origin import COL_GATES, ROW_GATES
-from othello_probe import COLS, ROWS
 from pinwheel.data import TokenData
+from pinwheel.interp.common import auroc, load_ckpt
+from pinwheel.interp.othello import COL_GATES, COLS, ROW_GATES, ROWS
 
 
 def main():

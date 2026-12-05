@@ -15,68 +15,16 @@ down or right from it) the disc can see the whole line; for e down or right it c
 import argparse
 import json
 import random
-import sys
 from pathlib import Path
 
 import torch
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from capacity_map import load_ckpt
-from othello_cell_legality import NAMES, VISIBLE, auroc, cohen
-from othello_probe import boards, prompts
-from othello_seal_patch import DIRS, cell_pos
 from pinwheel.probe import train_probe
 from pinwheel.qa import iter_set
-
-
-def seal_labels(me, opp):
-    """Per own disc: (square, adj (8,), seals (8,)): the next cell in e is an opponent disc; the run ends at an empty
-    cell."""
-    out = []
-    for s in range(64):
-        if not me >> s & 1:
-            continue
-        r, c = divmod(s, 8)
-        adj, seal = [], []
-        for dr, dc in DIRS:
-            rr, cc, n = r + dr, c + dc, 0
-            while 0 <= rr < 8 and 0 <= cc < 8 and opp >> (rr * 8 + cc) & 1:
-                rr, cc, n = rr + dr, cc + dc, n + 1
-            adj.append(n > 0)
-            seal.append(n > 0 and 0 <= rr < 8 and 0 <= cc < 8 and not (me | opp) >> (rr * 8 + cc) & 1)
-        out.append((s, adj, seal))
-    return out
-
-
-@torch.no_grad()
-def collect(model, tok, items, device, batch_size=128):
-    L = len(model.blocks)
-    bb, x_all = boards(items), prompts(tok, items)
-    res, hid, adj, seal = [], [], [], []
-    for i in range(0, len(items), batch_size):
-        x = x_all[i:i + batch_size].to(device)
-        rs, hs, hooks = {}, {}, []
-        for l, b in enumerate(model.blocks):
-            hooks.append(b.register_forward_pre_hook(lambda m, a, l=l: rs.__setitem__(l, a[0])))
-            hooks.append(b.mlp.w_down.register_forward_pre_hook(lambda m, a, l=l: hs.__setitem__(l, a[0])))
-        hooks.append(model.blocks[-1].register_forward_hook(lambda m, a, o: rs.__setitem__(L, o)))
-        try:
-            model(x)
-        finally:
-            for h in hooks:
-                h.remove()
-        bi, pi = [], []
-        for j, (me, opp) in enumerate(bb[i:i + batch_size]):
-            for s, a, z in seal_labels(me, opp):
-                bi.append(j)
-                pi.append(cell_pos(s))
-                adj.append(a)
-                seal.append(z)
-        bi, pi = torch.tensor(bi, device=device), torch.tensor(pi, device=device)
-        res.append(torch.stack([rs[l][bi, pi] for l in range(L + 1)], 1).half().cpu())
-        hid.append(torch.stack([hs[l][bi, pi] for l in range(L)], 1).half().cpu())
-    return torch.cat(res), torch.cat(hid), torch.tensor(adj), torch.tensor(seal)
+from pinwheel.interp.common import auroc, cohen, load_ckpt
+from pinwheel.interp.othello import NAMES, VISIBLE
+from pinwheel.interp.othello import collect_discs
 
 
 def main():
@@ -94,8 +42,8 @@ def main():
     model, cfg, tok = load_ckpt(args.ckpt, args.device)
     L = len(model.blocks)
     rng = random.Random(0)
-    tr = collect(model, tok, rng.sample(list(iter_set(args.train_set)), args.n_train), args.device)
-    te = collect(model, tok, rng.sample(list(iter_set(args.test_set)), args.n_test), args.device)
+    tr = collect_discs(model, tok, rng.sample(list(iter_set(args.train_set)), args.n_train), args.device)
+    te = collect_discs(model, tok, rng.sample(list(iter_set(args.test_set)), args.n_test), args.device)
     print(f"{len(tr[0])} own discs on {args.n_train} training boards, {len(te[0])} on {args.n_test} held-out boards",
           flush=True)
     report = {"ckpt": args.ckpt, "probe": {}, "neurons": {}}

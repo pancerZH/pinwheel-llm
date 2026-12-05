@@ -16,19 +16,14 @@ illegal squares (next cell in d an opponent disc, illegal), from 9 forward passe
 import argparse
 import json
 import random
-import sys
 from pathlib import Path
 
 import torch
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from capacity_map import load_ckpt
-from othello_cell_legality import NAMES, auroc
-from othello_direction_ablation import square_lp
-from othello_probe import COLS, ROWS, boards, prompts
-from othello_seal_patch import DIRS, cell_pos
 from pinwheel.qa import iter_set
+from pinwheel.interp.common import auroc, load_ckpt, prompts
+from pinwheel.interp.othello import COLS, DIRS, NAMES, ROWS, boards, cell_pos, square_lp
 
 ENDS = ("own", "empty", "edge")
 

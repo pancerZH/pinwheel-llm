@@ -23,18 +23,15 @@ opposite directions, the lines that end on the disc.
 import argparse
 import json
 import random
-import sys
 from pathlib import Path
 
 import torch
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from capacity_map import load_ckpt
-from othello_cell_legality import NAMES, cell_labels
-from othello_probe import COLS, ROWS, boards, prompts
-from othello_seal_patch import cell_pos, find_pairs, tokens
 from pinwheel.qa import iter_set
+from pinwheel.interp.common import load_ckpt, prompts
+from pinwheel.interp.othello import COLS, NAMES, ROWS, boards, cell_labels, cell_pos, find_pairs, tokens
+from pinwheel.interp.othello import square_lp
 
 VISIBLE = ("up-left", "up", "up-right", "left")
 OPPOSITE = {"up-left": "down-right", "up": "down", "up-right": "down-left", "left": "right"}
@@ -77,19 +74,6 @@ def empty_mask(bb, T, device, own=False):
             if (me >> s & 1 if own else not (me | opp) >> s & 1):
                 m[i, cell_pos(s)] = True
     return m.to(device)
-
-
-@torch.no_grad()
-def square_lp(model, x, col_ids, row_ids):
-    """log P(square) (B, 64) from 9 passes."""
-    B = len(x)
-    col = torch.log_softmax(model(x)[:, -1].float(), -1)[:, col_ids]
-    out = torch.zeros(B, 64, device=x.device)
-    for c, cid in enumerate(col_ids):
-        xc = torch.cat([x, torch.full((B, 1), cid, device=x.device)], 1)
-        row = torch.log_softmax(model(xc)[:, -1].float(), -1)[:, row_ids]
-        out[:, [r * 8 + c for r in range(8)]] = col[:, c:c + 1] + row
-    return out
 
 
 def main():

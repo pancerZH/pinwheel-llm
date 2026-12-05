@@ -30,9 +30,9 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from capacity_map import load_ckpt
 from cube_margin import measures
 from pinwheel.qa import answer_ids, greedy_answers, load_set, prompt_ids
+from pinwheel.interp.common import cluster_boot, load_ckpt
 
 
 def run(args):
@@ -67,18 +67,8 @@ def summary(path, keys):
 
 def boot(diffs, clusters, gen, n=1000):
     """Mean of diffs (items x keys) and its 95% interval, resampling clusters."""
-    ids = sorted(set(clusters))
-    index = {c: i for i, c in enumerate(ids)}
-    cl = torch.tensor([index[c] for c in clusters])
-    d = torch.tensor(diffs, dtype=torch.float64)
-    per = torch.zeros(len(ids), d.shape[1], dtype=torch.float64).index_add_(0, cl, d)
-    cnt = torch.zeros(len(ids), dtype=torch.float64).index_add_(0, cl, torch.ones(len(cl), dtype=torch.float64))
-    bs = []
-    for _ in range(n):
-        ix = torch.randint(len(ids), (len(ids),), generator=gen)
-        bs.append(per[ix].sum(0) / cnt[ix].sum())
-    bs = torch.stack(bs)
-    return d.mean(0), bs.quantile(0.025, 0), bs.quantile(0.975, 0)
+    lo, hi = cluster_boot(diffs, clusters, gen, n)
+    return torch.tensor(diffs, dtype=torch.float64).mean(0), lo, hi
 
 
 def report(label, pairs, keys, gen):

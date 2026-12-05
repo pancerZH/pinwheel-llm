@@ -17,42 +17,17 @@ legal squares, from 9 forward passes per board.
 import argparse
 import json
 import random
-import sys
 from pathlib import Path
 
 import torch
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from capacity_map import load_ckpt
-from othello_cell_legality import cell_labels, collect
-from othello_direction_ablation import square_lp
-from othello_probe import COLS, ROWS, boards, prompts
-from othello_seal_patch import cell_pos
 from pinwheel.othello import legal_moves
 from pinwheel.probe import train_probe
 from pinwheel.qa import iter_set
-
-
-class Steer:
-    """Add vec (D,) times sign (B,) at position pos (B,) of the residual stream entering layer l."""
-
-    def __init__(self, model, l):
-        self.block, self.vec, self.pos, self.sign = model.blocks[l], None, None, None
-
-    def __enter__(self):
-        def pre(m, a):
-            if self.vec is None:
-                return None
-            x = a[0].clone()
-            i = torch.arange(len(x), device=x.device)
-            x[i, self.pos] += self.sign[:, None] * self.vec
-            return (x, *a[1:])
-        self.hook = self.block.register_forward_pre_hook(pre)
-        return self
-
-    def __exit__(self, *exc):
-        self.hook.remove()
+from pinwheel.interp.common import load_ckpt, prompts
+from pinwheel.interp.othello import COLS, ROWS, boards, cell_labels, cell_pos, collect_cells, square_lp
+from pinwheel.interp.hooks import random_directions, steer
 
 
 def main():
@@ -74,8 +49,8 @@ def main():
     col_ids = [tok.token_to_id("Ġ" + c) for c in COLS]
     row_ids = [tok.token_to_id(r) for r in ROWS]
     layers = [int(l) for l in args.layers.split(",")]
-    res, _, _, _, _, legal = collect(model, tok, random.Random(0).sample(list(iter_set(args.train_set)),
-                                                                          args.n_train), args.device)
+    train = random.Random(0).sample(list(iter_set(args.train_set)), args.n_train)
+    res, _, _, _, _, legal = collect_cells(model, tok, train, args.device)
     idx = torch.randperm(len(legal), generator=torch.Generator().manual_seed(0))
     va, fi = idx[:len(idx) // 10], idx[len(idx) // 10:]
     dirs, norms = {}, {}
@@ -101,49 +76,44 @@ def main():
         tgt["trap"].append(rng.choice(traps) if traps else -1)
     legal_mask = torch.tensor([[bool(legal_moves(me, opp) >> s & 1) for s in range(64)] for me, opp in bb])
 
-    def run(st, vec, kind, sign):
+    def run(l, vec, kind, sign):
         sq = torch.tensor(tgt[kind])
         keep = sq >= 0
         lp = []
         for i in range(0, len(items), args.batch_size):
             s = sq[i:i + args.batch_size].clamp(min=0)
-            st.pos = torch.tensor([cell_pos(v) for v in s.tolist()], device=args.device)
-            st.sign = torch.full((len(s),), float(sign), device=args.device)
-            st.vec = vec
-            lp.append(square_lp(model, x_all[i:i + args.batch_size].to(args.device), col_ids, row_ids).cpu())
-        st.vec = None
+            pos = torch.tensor([cell_pos(v) for v in s.tolist()], device=args.device)
+            with steer(model, l, None if vec is None else sign * vec, pos):
+                lp.append(square_lp(model, x_all[i:i + args.batch_size].to(args.device), col_ids, row_ids).cpu())
         return torch.cat(lp), sq, keep
 
     report = {"ckpt": args.ckpt, "runs": {}}
     print("--- Steering one cell's token along the legality probe direction (- on a legal square, + on a trap):"
           " dlogP(that square) | mean dlogP(the other legal squares); random unit directions alongside ---")
     for l in layers:
-        with Steer(model, l) as st:
-            base = {}
-            for kind in tgt:
-                base[kind] = run(st, None, kind, 0)[0]
-            for a in map(float, args.alphas.split(",")):
-                for kind, sign in (("legal", -1), ("trap", 1)):
-                    out = {}
-                    for name, vecs in (("probe", [dirs[l]]),
-                                       ("random", [torch.nn.functional.normalize(torch.randn(cfg.d_model,
-                                                   generator=torch.Generator().manual_seed(s)), dim=0).to(args.device)
-                                                   for s in range(args.n_random)])):
-                        dself, dother = [], []
-                        for v in vecs:
-                            lp, sq, keep = run(st, a * norms[l] * v, kind, sign)
-                            d = lp - base[kind]
-                            rows = torch.arange(len(sq))[keep]
-                            dself.append(d[rows, sq[keep]].mean().item())
-                            other = legal_mask.clone()
-                            other[rows, sq[keep]] = False
-                            other[~keep] = False
-                            dother.append((d * other).sum().item() / other.sum().item())
-                        out[name] = {"self": sum(dself) / len(dself), "other_legal": sum(dother) / len(dother)}
-                    report["runs"][f"L{l} a{a} {kind}"] = out
-                    print(f"  L{l} alpha {a:3g} {kind:5s}: probe {out['probe']['self']:+6.2f} | "
-                          f"{out['probe']['other_legal']:+5.2f}    random {out['random']['self']:+6.2f} | "
-                          f"{out['random']['other_legal']:+5.2f}", flush=True)
+        base = {}
+        for kind in tgt:
+            base[kind] = run(l, None, kind, 0)[0]
+        for a in map(float, args.alphas.split(",")):
+            for kind, sign in (("legal", -1), ("trap", 1)):
+                out = {}
+                for name, vecs in (("probe", [dirs[l]]),
+                                   ("random", random_directions(args.n_random, cfg.d_model, args.device))):
+                    dself, dother = [], []
+                    for v in vecs:
+                        lp, sq, keep = run(l, a * norms[l] * v, kind, sign)
+                        d = lp - base[kind]
+                        rows = torch.arange(len(sq))[keep]
+                        dself.append(d[rows, sq[keep]].mean().item())
+                        other = legal_mask.clone()
+                        other[rows, sq[keep]] = False
+                        other[~keep] = False
+                        dother.append((d * other).sum().item() / other.sum().item())
+                    out[name] = {"self": sum(dself) / len(dself), "other_legal": sum(dother) / len(dother)}
+                report["runs"][f"L{l} a{a} {kind}"] = out
+                print(f"  L{l} alpha {a:3g} {kind:5s}: probe {out['probe']['self']:+6.2f} | "
+                      f"{out['probe']['other_legal']:+5.2f}    random {out['random']['self']:+6.2f} | "
+                      f"{out['random']['other_legal']:+5.2f}", flush=True)
     if args.out:
         Path(args.out).parent.mkdir(parents=True, exist_ok=True)
         Path(args.out).write_text(json.dumps(report, indent=1))

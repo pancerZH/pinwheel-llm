@@ -15,17 +15,16 @@ the two models, W_base + a (W - W_base): is there a point that keeps the games a
 
 import argparse
 import json
-import sys
 from pathlib import Path
 
 import torch
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from capacity_map import load_ckpt, sft_eval, split_game_examples
 from pinwheel.data import TokenData
 from pinwheel.qa import load_set
 from pinwheel.sft import encode
+from pinwheel.interp.common import load_ckpt
+from pinwheel.interp.fisher import sft_eval, split_game_examples
 
 DEV_SETS = {"tiles": "tiles-dev-after", "cube": "cube8-dev", "mines": "mines-dev", "othello": "othello-canon-dev"}
 GROUPS = {"qk": ("attn.wq", "attn.wk", "attn.q_norm", "attn.k_norm"), "vo": ("attn.wv", "attn.wo"),
