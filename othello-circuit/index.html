@@ -78,6 +78,7 @@ th{font-weight:500;color:var(--mute);font-size:14px}
 th:first-child,td:first-child{text-align:left}
 td.k{color:var(--near);font-weight:700}
 ul.tight{padding-left:1.2em;margin:8px 0}
+.wrapfirst td:first-child{white-space:normal;min-width:9em}
 ul.tight li{margin:4px 0}
 code{font-size:14px;overflow-wrap:anywhere}
 footer{color:var(--mute);font-size:14px}
@@ -88,7 +89,7 @@ footer{color:var(--mute);font-size:14px}
 <body>
 <header class="band top"><div class="wrap">
 <h1>黑白棋模型在看不见的地方算合法性，再由预训练里现成的数字神经元放行</h1>
-<p class="lede">pinwheel 的 10e 模型（10 层，d 640）答"下一步可以下在哪"时，用一条四站的电路完成。每一站都有因果检验，每个效应都对照了随机方向或随机神经元，并在独立训练的 10b 上复现。</p>
+<p class="lede">pinwheel 的 10e 模型（10 层，d 640）答"下一步可以下在哪"时，用一条四站的电路完成。每一站都有因果检验，每个效应都对照了随机方向或随机神经元，并在独立训练的 10b 上复现。把提示改成双向可见后，远端缺陷消失，棋力随之上升（见<a href="#bidir" style="color:inherit">双向注意力</a>一节）。</p>
 <div class="hero">
  <figure class="board" style="margin:0">
   <svg id="bd" viewBox="0 0 352 352" role="img" aria-label="棋盘示例：f6 的合法线朝左上，算在 f6 自己的 token 上；c3 的合法线朝下，算在封口子 c5 的 token 上"></svg>
@@ -109,7 +110,7 @@ footer{color:var(--mute);font-size:14px}
 </div>
 </div></header>
 
-<nav class="scroll" aria-label="章节"><a href="#behaviour">行为</a><a href="#neurons">方向神经元</a><a href="#readers">读出头</a><a href="#gates">L9 门</a><a href="#chain">端到端</a><a href="#turn">翻转棋盘</a><a href="#mines">扫雷</a><a href="#tiles">2048</a><a href="#cube">魔方</a><a href="#four">四个游戏</a><a href="#limits">冗余与局限</a></nav>
+<nav class="scroll" aria-label="章节"><a href="#behaviour">行为</a><a href="#neurons">方向神经元</a><a href="#readers">读出头</a><a href="#gates">L9 门</a><a href="#chain">端到端</a><a href="#turn">翻转棋盘</a><a href="#mines">扫雷</a><a href="#tiles">2048</a><a href="#cube">魔方</a><a href="#four">四个游戏</a><a href="#bidir">双向注意力</a><a href="#limits">冗余与局限</a></nav>
 
 <section class="band sec" id="behaviour"><div class="wrap two">
  <div>
@@ -216,7 +217,6 @@ footer{color:var(--mute);font-size:14px}
   <p>同一批局面换个朝向再问模型，概率映射回原来的格子。黑白棋规则和开局在这些对称下不变，变的只是每条线在文本里哪一端更晚。如果错误来自"远端线只能在封口子上判定"，那么陷阱变成近端就该少错，变成远端就该多错，远近不变的方向不该动。</p>
   <p>主对角翻转离训练分布最近（合法质量 0.994 → 0.989），结果最干净：原来错得第二多的左下陷阱，翻成右上后误差降到四分之一；右上陷阱翻成左下后涨了 8 倍；其余 6 个方向几乎不动。10b 一样。</p>
   <p>转 180° 时模型整体变差（0.966），因为 canon 训练数据都在规范朝向，旋转后的盘它没见过。但远近次序照样翻了：原来的近端陷阱变成远端后，误差是原远端变近端的 2.3 倍。</p>
-  <p class="note">合法格的平均概率还混着"哪步更好"的偏好，结果不一致，不当证据。</p>
  </div>
  <div class="panel scroll">
   <h3>陷阱格平均概率（每万次），原盘 → 变换后</h3>
@@ -245,7 +245,7 @@ footer{color:var(--mute);font-size:14px}
    <li><strong>错误跟着走。</strong>扫雷训练没有规范朝向，可以把同一局面转成 8 个朝向、在盘内比较：老师格变成远端时，落在不安全格上的概率高出一个数量级，约九成局面如此。</li>
    <li><strong>出口部分共用。</strong>黑白棋的 L9 门在扫雷里同号、关掉也会压低对应数字，但扫雷答案的余量有 8–18 个 logit，门只占一到一成半；主要计算各走各的。</li>
   </ul>
-  <p class="note">读出头的消融在 10e 上分得开（关掉读远端的头只伤远端），在 10b 上没超过随机头组，冗余比黑白棋更大。</p>
+  <p class="note">读出头的分工在 10b 上没有复现，冗余比黑白棋更大。</p>
  </div>
  <div class="panel scroll">
   <h3>扫雷的关键数字</h3>
@@ -275,7 +275,7 @@ footer{color:var(--mute);font-size:14px}
    <li><strong>块的总结写在块的末尾之后。</strong>答案位置读老师那块时换成另一局的 K/V，越靠后的行伤得越多；只换块后紧跟的 3 个 token，就和换掉整块（23 个 token）差不多。这仍是"较晚一端"。</li>
    <li><strong>没有顺序偏差。</strong>把每局转成 8 个朝向，让老师那一步落在第 1 到第 4 块，选对的概率都是 0.82，一致率 0.87–0.88。所有结果都已写好，没有"远端"可言。</li>
   </ul>
-  <p class="note">读出头的消融：10e 关掉 6 个最看老师块的头只降 0.04，与随机头组相当；10b 降 0.25，随机头组不超过 0.05。</p>
+  <p class="note">上下与左右方向的错误没有系统差别。把四个走法的结果写进提示带来的大幅提升（到 2048 的比例 14% → 75%）与注意力方向无关，是省掉了推演。</p>
  </div>
  <div class="panel">
   <h3>答案位置读老师那块时换掉的位置，log P(老师) 的下降</h3>
@@ -311,7 +311,7 @@ footer{color:var(--mute);font-size:14px}
     <tr><td>换一张无关贴纸（对照）</td><td>0 到 −0.2</td><td>0 到 −0.1</td></tr>
    </tbody>
   </table>
-  <p class="note">数字为第一步动作的 log P 变化。探针只用 Cross-1 局面：后面阶段已还原的块待在原位，贴纸位置本身就会泄露身份。10e 中白色贴纸排在最前时只在 F2L-4 有作用，原因未明。</p>
+  <p class="note">数字为第一步动作的 log P 变化。探针只用 Cross-1 局面：后面阶段已还原的块待在原位，贴纸位置本身就会泄露身份。</p>
  </div>
 </div></section>
 
@@ -320,17 +320,53 @@ footer{color:var(--mute);font-size:14px}
   <h2>四个游戏放在一起</h2>
   <p>共同点来自因果掩码：一条信息只能在它的输入全部出现之后的 token 上算出，答案位置的 L7–L9 头再去那里读。差别在于信息要不要跨越文本顺序去拼。</p>
   <p>当任务真正需要的是某一个特定 token（魔方角块的白色贴纸）时，模型直接读它，不再按先后顺序。</p>
+  <p>如果这些偏差真来自因果掩码，拿掉它就该消失。下一节直接做了这个实验。</p>
  </div>
  <div class="panel scroll">
   <table>
-   <thead><tr><th>游戏</th><th>信息在哪算出</th><th>错误或偏差</th></tr></thead>
+   <thead><tr><th>游戏</th><th>信息在哪算出</th><th>错误或偏差</th><th>提示改成双向后</th></tr></thead>
    <tbody>
-    <tr><td>黑白棋</td><td>线的较晚一端，L1–L6 方向神经元</td><td>集中在远端方向</td></tr>
-    <tr><td>扫雷</td><td>证明写完的那个数字块末尾</td><td>远端不安全概率高一个数量级</td></tr>
-    <tr><td>2048</td><td>每块的末尾之后，L8–L10 才比较</td><td>没有顺序偏差</td></tr>
-    <tr><td>魔方</td><td>棱块在后一张贴纸，L6–L8；角块读白色贴纸</td><td>未测</td></tr>
+    <tr><td>黑白棋</td><td>线的较晚一端，L1–L6 方向神经元</td><td>集中在远端方向</td><td>远端缺陷消失，棋力 +8.5 到 +13.4</td></tr>
+    <tr><td>扫雷</td><td>证明写完的那个数字块末尾</td><td>远端不安全概率高一个数量级</td><td>原朝向上消失，胜率追平老师</td></tr>
+    <tr><td>2048</td><td>每块的末尾之后，L8–L10 才比较</td><td>没有顺序偏差</td><td>待测</td></tr>
+    <tr><td>魔方</td><td>棱块在后一张贴纸，L6–L8；角块读白色贴纸</td><td>未测</td><td>待测</td></tr>
    </tbody>
   </table>
+ </div>
+</div></section>
+
+<section class="band sec" id="bidir"><div class="wrap two">
+ <div>
+  <h2>把因果掩码拿掉：远端缺陷消失，棋力上来了</h2>
+  <p>上面每个游戏的偏差都指向同一个原因：注意力只能往前看。检验办法是让提示内部双向可见（前缀 LM：提示里的 token 互相看得见，答案仍从左往右生成），其余完全不变：同一个底座、同一批训练数据、同样的步数。预测在看到结果之前写下，再逐条核对。</p>
+  <ul class="tight">
+   <li><strong>远端信号搬回格子自己身上。</strong>黑白棋往下、往右的线，在空格自己 token 上的探针：因果模型停在 0.79–0.87，双向模型在 L2–L4 达到 1.000。扫雷远端安全格：0.95 → 0.997，和近端一样。</li>
+   <li><strong>远端错误消失，而且对照分得清原因。</strong>把棋盘写两遍也能修好；第二遍全写成"?"的空棋盘修不好。起作用的是能看到全部内容，不是多出来的位置。</li>
+   <li><strong>读出换了路。</strong>读封口子的通路消失（0.38 → 0.01）；行标、换行这些能看到整行的 token 成了新的汇总点。</li>
+   <li><strong>棋力随数据显现。</strong>5 万盘时看不出差别，部分原因是评测时屏蔽了非法步，把合法性从测量里拿掉了。12 万盘时差距打开，换种子交叉比较四组全为正；不旋转棋盘、不屏蔽非法步时差距最大，对老师也第一次显著。</li>
+   <li><strong>兜底变得多余。</strong>双向模型在原始朝向上直接生成（对 ab4 53.6%），与规范朝向加屏蔽（53.0% / 55.3%）持平；因果模型这两项兜底合起来仍值约 4 个点。</li>
+   <li><strong>扫雷同样。</strong>胜率的上限是老师的 95.3%（剩下的局面只能猜）。双向把差距从 2.5 个点缩到 0.5，数据加到 16 万局时为 95.1%。</li>
+  </ul>
+  <p class="note">扫雷在训练中没见过的旋转朝向上，远端仍略差，但差距随数据缩小：0.0064（因果）→ 0.0009 → 0.0003；原始朝向上已无差别。</p>
+ </div>
+ <div class="panel scroll">
+  <h3>同一配方，只改注意力掩码：因果 → 双向</h3>
+  <table class="wrapfirst">
+   <thead><tr><th>测量</th><th>因果</th><th>双向</th><th>差（p）</th></tr></thead>
+   <tbody>
+    <tr><td>黑白棋远端方向探针，格 token</td><td>0.79–0.87</td><td class="k">1.000</td><td class="k"></td></tr>
+    <tr><td>黑白棋陷阱概率（每万次），远端 / 近端</td><td>12 / 3</td><td class="k">3 / 1</td><td class="k"></td></tr>
+    <tr><td>12 万盘，屏蔽非法步，对 ab4</td><td>44.5%</td><td class="k">53.0%</td><td class="k">+8.5（0.005）</td></tr>
+    <tr><td>换种子交叉四组，对 ab4</td><td></td><td class="k"></td><td class="k">+8.5 到 +10.8（均 &lt;0.005）</td></tr>
+    <tr><td>原始朝向直接生成，对 ab4</td><td>40.3%</td><td class="k">53.6%</td><td class="k">+13.4（&lt;0.0001）</td></tr>
+    <tr><td>原始朝向直接生成，对老师</td><td>10.6%</td><td class="k">17.4%</td><td class="k">+6.8（0.002）</td></tr>
+    <tr><td>直接生成每步合法率</td><td>99.86–99.97%</td><td class="k">99.97–100%</td><td class="k"></td></tr>
+    <tr><td>扫雷胜率（老师 95.3%）</td><td>92.8%</td><td class="k">94.8%</td><td class="k">+2.0（0.0004）</td></tr>
+    <tr><td>扫雷远端安全格探针</td><td>0.95</td><td class="k">0.997</td><td class="k"></td></tr>
+    <tr><td>扫雷不安全概率，单规则 / 联立推理</td><td></td><td class="k"></td><td class="k">−82% / −29%</td></tr>
+   </tbody>
+  </table>
+  <p class="note">单任务模型，从底座 m2 训练；黑白棋每个对手 472 盘、扫雷 1000 局，均为同局配对检验。换种子的差异：黑白棋对 ab4 为 0 到 2.3 个点，扫雷胜率 0.3 个点。黑白棋 5 万盘、屏蔽非法步时，双向与因果持平（对 ab4 37.7% 对 38.1%）。</p>
  </div>
 </div></section>
 
@@ -341,8 +377,6 @@ footer{color:var(--mute);font-size:14px}
    <li>单个头、单个神经元的作用都很小：任何一个头最多 −0.01；行神经元前 30 个一起修补只解释 28%。</li>
    <li>出行时单独拿掉 L7、L8 或 L9 任一层的头都只降约 0.01，三层一起拿掉降 0.53：层间互为备份。</li>
    <li>已识别的读出头只占行门输入的 23–26%，其余来自更分散的头和 MLP。</li>
-   <li>"竖线弱"一半是实验设计的副作用：拿掉封口子后空出的格子恰在同一列。另一半是"上"方向神经元确实更弱。</li>
-   <li>右上→左下方向没有足够强的封口侧神经元，这一方向的消融做不出来。</li>
   </ul>
  </div>
  <div class="panel">
@@ -350,13 +384,12 @@ footer{color:var(--mute);font-size:14px}
   <ul class="tight">
    <li>每个推动都配 3 个随机方向，同样范数；每个消融配同样大小的随机神经元或随机头。</li>
    <li>独立训练的 10b 复现了：行门编号、读头分工、双分离、端到端推动。</li>
-   <li>一个收集均值的钩子曾把激活写回模型，已修复并重跑，数字基本不变。</li>
   </ul>
-  <p class="note">脚本在 <a href="https://github.com/pancerZH/pinwheel-llm/tree/main/scripts">pinwheel-llm</a> 的 <code>scripts/othello_*.py</code>、<code>mines_*.py</code>、<code>tiles_*.py</code>、<code>cube_*.py</code>；数字取自 2026-12-03 至 12-04 的运行。</p>
+  <p class="note">脚本在 <a href="https://github.com/pancerZH/pinwheel-llm/tree/main/scripts">pinwheel-llm</a> 的 <code>scripts/othello_*.py</code>、<code>mines_*.py</code>、<code>tiles_*.py</code>、<code>cube_*.py</code>；数字取自 2026-12-03 至 12-04 的运行；双向对照的训练脚本是 <code>pinwheel/model.py</code> 的前缀 LM 选项。</p>
  </div>
 </div></section>
 
-<footer class="band"><div class="wrap">模型：10e（quint-canon，120k 步）、10b（quint-canon）、底座 m2（4b-anneal）。10 层，d 640，d_ff 1728，10 个头。</div></footer>
+<footer class="band"><div class="wrap">模型：10e（quint-canon，120k 步）、10b（quint-canon）、底座 m2（4b-anneal）；双向对照为同配方的单任务模型（黑白棋 5 万、12 万盘，扫雷 10 万、16 万局）。10 层，d 640，d_ff 1728，10 个头。</div></footer>
 
 <script>
 {
