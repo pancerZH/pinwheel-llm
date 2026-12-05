@@ -9,7 +9,8 @@ The prefix-LM model sees the same text in both orders (every prompt token sees e
              kept from attending to the passage's (block q->p). On a prefix-LM model with the question after the
              passage, p->q is the backward (rightward) attention only bidirectionality gives; if blocking it costs
              little, the model does not use it. On a causal model with the question after, block p->q changes nothing
-             (a null control of the masking code).
+             (a null control of the masking code). block p->p right keeps every passage token from attending to the
+             later passage tokens: the rightward reading inside the passage (nothing on a causal model).
 
     uv run python scripts/squad_order.py positions
     uv run python scripts/squad_order.py block --limit 3000
@@ -33,6 +34,7 @@ from pinwheel.qa import QA_DIR, answer_ids, load_set
 
 RUNS = {"causal-after": "squad-val", "bidir-after": "squad-val", "causal-before": "squad-before-val",
         "bidir-before": "squad-before-val"}
+CUTS = ("block p->q", "block q->p", "block p->p right")
 EXTRA = None  # (B, 1, T, T) bool: attention allowed besides the model's own mask; None: the model's own mask only
 
 
@@ -85,13 +87,14 @@ def block(args):
             ids, side = spans(tok, it)
             rows.append((it["title"], ids, side, answer_ids(tok, it["answers"][0])))
         res = {}
-        for cond in ("intact", "block p->q", "block q->p"):
+        for cond in ("intact",) + CUTS:
             vals = []
             for k in range(0, len(rows), args.batch_size):
                 batch = rows[k:k + args.batch_size]
                 T = max(len(p) + len(a) for _, p, _, a in batch)
                 x = torch.zeros(len(batch), T, dtype=torch.long)
                 extra = torch.ones(len(batch), 1, T, T, dtype=torch.bool)
+                later = torch.ones(T, T, dtype=torch.bool).triu(1)  # [query, key]: the key comes after the query
                 for j, (_, p, side, a) in enumerate(batch):
                     x[j, :len(p) + len(a)] = torch.tensor(p + a)
                     sp = torch.tensor([c == "p" for c in side] + [False] * (T - len(side)))
@@ -100,6 +103,8 @@ def block(args):
                         extra[j, 0] &= ~(sp[:, None] & sq[None, :])
                     elif cond == "block q->p":
                         extra[j, 0] &= ~(sq[:, None] & sp[None, :])
+                    elif cond == "block p->p right":
+                        extra[j, 0] &= ~(sp[:, None] & sp[None, :] & later)
                 EXTRA = extra.to(args.device)
                 with torch.autocast("cuda", dtype=torch.bfloat16, enabled=args.device == "cuda"):
                     logits = model(x.to(args.device)).float()
@@ -116,7 +121,7 @@ def block(args):
               f"blocked - intact, 95% interval over articles ---")
         print(f"  intact        miss {base[:, 0].mean():.4f}  nll {base[:, 1].mean():.3f}")
         out[run] = {"intact": base.mean(0).tolist()}
-        for cond in ("block p->q", "block q->p"):
+        for cond in CUTS:
             d = (torch.tensor(res[cond], dtype=torch.float64) - base).tolist()
             mean, lo, hi = boot(d, titles, gen)
             out[run][cond] = {"diff": mean.tolist(), "lo": lo.tolist(), "hi": hi.tolist()}
