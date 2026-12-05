@@ -13,6 +13,7 @@ The prefix-LM model sees the same text in both orders (every prompt token sees e
 
     uv run python scripts/squad_order.py positions
     uv run python scripts/squad_order.py block --limit 3000
+    uv run python scripts/squad_order.py block --suffix=-e6 --out runs/table/12b-block-e6.json   # the 6-epoch runs
 """
 
 import argparse
@@ -77,7 +78,7 @@ def block(args):
     M.Attention.forward = attn_forward
     out = {}
     for run, name in RUNS.items():
-        model, _, tok = load_ckpt(f"ckpt/12b-squad-{run}.pt", args.device)
+        model, _, tok = load_ckpt(f"ckpt/12b-squad-{run}{args.suffix}.pt", args.device)
         its = load_set(name, args.limit)
         rows = []
         for it in its:
@@ -111,7 +112,7 @@ def block(args):
         titles = [t for t, *_ in rows]
         gen = torch.Generator().manual_seed(0)
         base = torch.tensor(res["intact"], dtype=torch.float64)
-        print(f"--- {run}: {len(rows)} items; miss = 1 - P(first gold answer), nll in nats; "
+        print(f"--- {run}{args.suffix}: {len(rows)} items; miss = 1 - P(first gold answer), nll in nats; "
               f"blocked - intact, 95% interval over articles ---")
         print(f"  intact        miss {base[:, 0].mean():.4f}  nll {base[:, 1].mean():.3f}")
         out[run] = {"intact": base.mean(0).tolist()}
@@ -132,7 +133,7 @@ def positions(args):
         at = it["context"].find(it["answers"][0])
         if at >= 0:
             third[i] = min(2, 3 * at // max(1, len(it["context"])))
-    res = {run: {r["id"]: r["f1"] for r in map(json.loads, open(f"runs/qa/12b-squad-{run}/{name}.jsonl"))}
+    res = {run: {r["id"]: r["f1"] for r in map(json.loads, open(f"runs/qa/12b-squad-{run}{args.suffix}/{name}.jsonl"))}
            for run, name in RUNS.items()}
     ids = [i for i in third if all(i in r for r in res.values())]
     print(f"--- greedy F1 by where the first gold answer starts in the passage ({len(ids)} items) ---")
@@ -154,8 +155,10 @@ def positions(args):
 def main():
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("positions")
+    p = sub.add_parser("positions")
+    p.add_argument("--suffix", default="", help="run name suffix, e.g. -e6")
     b = sub.add_parser("block")
+    b.add_argument("--suffix", default="", help="run name suffix, e.g. -e6")
     b.add_argument("--limit", type=int)
     b.add_argument("--batch_size", type=int, default=32)
     b.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
