@@ -4,12 +4,19 @@
            and the smallest logit margin over the answer's tokens (cube_margin.measures), one JSON line per item;
   compare  B - A on the items both files hold (same ids: e.g. question-after vs question-before runs), per subset and
            overall, 95% intervals from a bootstrap over clusters (a table: the id up to its first '-');
-  gap      within one file, subset Y - subset X on the same tables (e.g. lookup2-far - lookup2-near).
+  gap      within one file, subset Y - subset X on the same tables (e.g. lookup2-far - lookup2-near);
+  block    which attention a prefix-LM model uses: with teacher forcing, the miss and nll of the gold answer with the
+           prompt intact and with one kind of attention cut (squad_order.attn_forward): t->q (table tokens attending to
+           question tokens), q->t, t->t right (table tokens attending to later table tokens) and right (every prompt
+           token attending to a later one: the model run causally). Blocked - intact per subset, bootstrap over tables.
+           With the question after the table, t->q and t->t right are the rightward attention only a prefix LM has; on
+           a causal model every rightward cut changes nothing (a null control of the masking).
 
     uv run python scripts/table_eval.py run ckpt/12a-table-causal-after-1m.pt --set table-after-eval \
         --out runs/table/12a-table-causal-after-1m.jsonl
     uv run python scripts/table_eval.py compare runs/table/A.jsonl runs/table/B.jsonl
     uv run python scripts/table_eval.py gap runs/table/A.jsonl lookup2-near lookup2-far
+    uv run python scripts/table_eval.py block ckpt/A.pt --set table-labeled-after-eval --limit 13000 --out runs/table/A-block.json
     uv run python scripts/table_eval.py compare runs/qa/A/squad-val.jsonl runs/qa/B/squad-before-val.jsonl --keys em f1
 """
 
@@ -111,6 +118,86 @@ def gap(args):
     report(f"{args.file}: {args.y} - {args.x} on the same tables", pairs, args.keys, torch.Generator().manual_seed(0))
 
 
+CUTS = ("t->q", "q->t", "t->t right", "right")
+
+
+def sides(tok, it):
+    """Prompt ids and, per prompt token, 't' (the table), 'q' (the question line) or '' (special tokens, blank lines)."""
+    text = it["question"]
+    if text.startswith("Question: "):  # question before: "Question: <q>\n\n<table>"
+        cut = text.index("\n\n")
+        side = lambda a: "q" if a < cut else "t"
+    else:  # question after: "<table>\n\nQuestion: <q>"
+        cut = text.rindex("\n\nQuestion: ")
+        side = lambda a: "t" if a < cut else "q"
+    enc = tok.encode(text)
+    ids = prompt_ids(tok, "", text)
+    assert ids[2:2 + len(enc.ids)] == enc.ids and len(ids) == len(enc.ids) + 4, "prompt is not <bos><user> text <end><assistant>"
+    return ids, [""] * 2 + [side(a) if text[a:b].strip() else "" for a, b in enc.offsets] + [""] * 2
+
+
+@torch.no_grad()
+def block(args):
+    import squad_order
+    from pinwheel import model as M
+
+    import torch.nn.functional as F
+
+    M.Attention.forward = squad_order.attn_forward
+    model, _, tok = load_ckpt(args.ckpt, args.device)
+    its = load_set(args.set, args.limit)
+    rows = [(it["id"].split("-")[0], it["subset"], *sides(tok, it), answer_ids(tok, it["answers"][0])) for it in its]
+    res = {}
+    for cond in ("intact",) + CUTS:
+        vals = []
+        for k in range(0, len(rows), args.batch_size):
+            batch = rows[k:k + args.batch_size]
+            T = max(len(p) + len(a) for *_, p, _, a in batch)
+            x = torch.zeros(len(batch), T, dtype=torch.long)
+            extra = torch.ones(len(batch), 1, T, T, dtype=torch.bool)
+            later = torch.ones(T, T, dtype=torch.bool).triu(1)  # [query, key]: the key comes after the query
+            for j, (*_, p, side, a) in enumerate(batch):
+                x[j, :len(p) + len(a)] = torch.tensor(p + a)
+                st = torch.tensor([c == "t" for c in side] + [False] * (T - len(side)))
+                sq = torch.tensor([c == "q" for c in side] + [False] * (T - len(side)))
+                cut = {"intact": torch.zeros(T, T, dtype=torch.bool), "t->q": st[:, None] & sq[None, :],
+                       "q->t": sq[:, None] & st[None, :], "t->t right": st[:, None] & st[None, :] & later,
+                       "right": later}[cond]
+                extra[j, 0] &= ~cut
+            squad_order.EXTRA = extra.to(args.device)
+            with torch.autocast("cuda", dtype=torch.bfloat16, enabled=args.device == "cuda"):
+                logits = model(x.to(args.device)).float()
+            for j, (*_, p, _, a) in enumerate(batch):
+                lg = logits[j, len(p) - 1:len(p) + len(a) - 1]
+                nll = -F.log_softmax(lg, -1).gather(1, torch.tensor(a, device=lg.device)[:, None]).sum()
+                vals.append([float(-torch.expm1(-nll)), float(nll)])
+        res[cond] = vals
+    gen = torch.Generator().manual_seed(0)
+    base = torch.tensor(res["intact"], dtype=torch.float64)
+    out = {"intact": {}}
+    print(f"--- {args.ckpt} on {args.set}: {len(rows)} items; miss = 1 - P(answer), nll in nats; "
+          f"blocked - intact, 95% interval over tables ---")
+    groups = defaultdict(list)
+    for i, (_, subset, *_) in enumerate(rows):
+        groups["all"].append(i)
+        groups[subset].append(i)
+    names = ["all"] + sorted(k for k in groups if k != "all")
+    for name in names:
+        out["intact"][name] = base[groups[name]].mean(0).tolist()
+    for cond in CUTS:
+        d = torch.tensor(res[cond], dtype=torch.float64) - base
+        out[cond] = {}
+        print(f"  {cond}")
+        for name in names:
+            ix = groups[name]
+            mean, lo, hi = boot(d[ix].tolist(), [rows[i][0] for i in ix], gen)
+            out[cond][name] = {"diff": mean.tolist(), "lo": lo.tolist(), "hi": hi.tolist()}
+            print(f"    {name:14s} n {len(ix):6d}  intact miss {base[ix, 0].mean():.4f}  "
+                  f"miss {mean[0]:+.4f} [{lo[0]:+.4f}, {hi[0]:+.4f}]  nll {mean[1]:+.3f} [{lo[1]:+.3f}, {hi[1]:+.3f}]")
+    if args.out:
+        Path(args.out).write_text(json.dumps(out, indent=1))
+
+
 def main():
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -131,8 +218,15 @@ def main():
     g.add_argument("x")
     g.add_argument("y")
     g.add_argument("--keys", nargs="+", default=["em", "miss"])
+    b = sub.add_parser("block")
+    b.add_argument("ckpt")
+    b.add_argument("--set", required=True)
+    b.add_argument("--out", default="")
+    b.add_argument("--limit", type=int)
+    b.add_argument("--batch_size", type=int, default=32)
+    b.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     args = ap.parse_args()
-    {"run": run, "compare": compare, "gap": gap}[args.cmd](args)
+    {"run": run, "compare": compare, "gap": gap, "block": block}[args.cmd](args)
 
 
 if __name__ == "__main__":

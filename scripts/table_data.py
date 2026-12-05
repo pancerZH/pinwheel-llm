@@ -23,6 +23,7 @@ both, with the same ids and the same text apart from the order:
     uv run python scripts/table_data.py
     uv run python scripts/table_data.py --fixed --train 250000   # table-fixed-*: every row the same number of tokens
     uv run python scripts/table_data.py --labeled --train 250000  # table-labeled-*: every cell says its column
+    uv run python scripts/table_data.py --labeled --train 250000 --start 250000   # only table-labeled-*-train-250k-from250k
 
 --fixed writes fixed-width tables: numbers as two digits (07) and only names that are one token, so a cell's column is
 its offset from the row start instead of a count of the '|' before it (stage 12a: the prefix-LM runs on variable-width
@@ -126,10 +127,10 @@ def item(tid, kind, table, q, answer, order):
     return {"id": tid, "subset": kind, "context": "", "question": text, "answers": [answer]}
 
 
-def items(split, n, rng_kind=None):
-    """(id, kind, table, question, answer) for n tables of a split."""
+def items(split, n, start=0):
+    """(id, kind, table, question, answer) for n tables of a split, from its start-th table."""
     out = []
-    for i in range(n):
+    for i in range(start, start + n):
         seed = SEEDS[split] + i
         rng = random.Random(seed)
         table = make_table(rng)
@@ -156,12 +157,21 @@ def main():
     ap.add_argument("--train", type=int, default=1_000_000)
     ap.add_argument("--fixed", action="store_true")
     ap.add_argument("--labeled", action="store_true")
+    ap.add_argument("--start", type=int, default=0,
+                    help="> 0: only train sets, from this table on (fresh tables to train on after the first ones)")
     args = ap.parse_args()
     prefix = "table"
     if args.fixed:
         NAMES, NUM, prefix = FIXED_NAMES, (lambda v: f"{v:02d}"), "table-fixed"
     if args.labeled:
         LABELED, prefix = True, "table-labeled"
+    if args.start:
+        train, at = items("train", args.train, args.start), f"-from{args.start // 1000}k"
+        for order in ("after", "before"):
+            for size, n in (("20k", 20_000), ("250k", 250_000), ("1m", 1_000_000)):
+                if n <= args.train:
+                    write(f"{prefix}-{order}-train-{size}{at}", train[:n], order)
+        return
     splits = {"dev": items("dev", 2000), "eval": items("eval", 4000), "train": items("train", args.train)}
     for order in ("after", "before"):
         write(f"{prefix}-{order}-dev", splits["dev"], order)
