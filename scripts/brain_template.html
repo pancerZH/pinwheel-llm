@@ -24,7 +24,7 @@ canvas{position:fixed;inset:0;width:100%;height:100%;display:block}
 .head{grid-column:1/3;max-width:560px}
 h1{margin:0;font-weight:300;font-size:clamp(32px,4.2vw,48px);line-height:1.05;letter-spacing:.01em;font-family:"Noto Sans SC","Inter Tight",sans-serif}
 .sub{margin:8px 0 0;color:var(--mute);font-size:14px}
-.ctl{grid-column:3;background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:12px 14px;width:268px;backdrop-filter:blur(6px);display:grid;gap:10px;align-self:start}
+.ctl{grid-column:3;grid-row:1/3;background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:12px 14px;width:268px;backdrop-filter:blur(6px);display:grid;gap:10px;align-self:start}
 .ctl select,.ctl button{font:inherit;font-size:15px;color:var(--ink);background:rgba(255,255,255,.05);border:1px solid var(--line);border-radius:10px;min-height:40px;padding:0 12px}
 .ctl select{width:100%}
 .row{display:flex;gap:8px}.row button{flex:1}
@@ -70,29 +70,30 @@ input[type=range]{width:100%;accent-color:var(--amber);height:26px}
 </style>
 </head>
 <body>
-<div id="load">载入激活数据…</div>
+<div id="load">正在载入（约 6 MB）…</div>
 <div class="ui">
   <header class="head">
     <h1>脑内一瞬</h1>
-    <p class="sub" id="sub">一个 5000 万参数的语言模型，每读一个 token 就做一次前向；每个光点是一个神经元，光从核心（嵌入层）一层层传到表面（第 10 层）。</p>
-    <div class="key" style="margin-top:8px"><span class="p">比平时高</span><span class="n">比平时低</span><span>越亮偏离越大（z 分数）</span></div>
+    <p class="sub">一个 5000 万参数的小语言模型正在读一段英文。它每读一个词片（比如 neurons 会拆成 neur 和 ons），信号就从大脑中心一层层传到表面：中心是输入，表面是最后一层（第 10 层）。每个光点是模型里的一个“神经元”，共 <span id="nall">24,320</span> 个。</p>
+    <div class="key" style="margin-top:8px"><span class="p">橙色：比平时高</span><span class="n">蓝色：比平时低</span><span>越亮，和平时差得越多</span></div>
   </header>
   <nav class="ctl" aria-label="控制">
-    <select id="seq" aria-label="选择句子"></select>
-    <div class="row"><button id="play">暂停</button><button id="step">单步</button><button id="again">重播</button></div>
+    <select id="seq" aria-label="选一段话"></select>
+    <div class="row"><button id="play">暂停</button><button id="step" title="读下一个词片（→ 键）">下一个</button><button id="again">重播</button></div>
     <label>速度 <b id="spv">1.0×</b><input id="speed" type="range" min="0.2" max="3" step="0.1" value="1"></label>
-    <label>点亮阈值 <b id="thv">|z| ≥ 2.5</b><input id="thr" type="range" min="1" max="6" step="0.1" value="2.5"></label>
-    <span class="chk"><input id="res" type="checkbox" checked><label for="res" style="display:inline;color:var(--ink);font-size:14px">残差流 <span id="nres"></span></label></span>
-    <span class="chk"><input id="mlp" type="checkbox" checked><label for="mlp" style="display:inline;color:var(--ink);font-size:14px">MLP 神经元 <span id="nmlp"></span></label></span>
+    <label>亮起门槛 <b id="thv">偏离平时 ≥ 2.5 倍波动</b><input id="thr" type="range" min="1" max="6" step="0.1" value="2.5"></label>
+    <span class="chk"><input id="res" type="checkbox" checked><label for="res" style="display:inline;color:var(--ink);font-size:14px" title="技术名称：残差流。输入加 10 层，每层 640 个">每层送出的信号 <span id="nres"></span></label></span>
+    <span class="chk"><input id="mlp" type="checkbox" checked><label for="mlp" style="display:inline;color:var(--ink);font-size:14px" title="技术名称：MLP（前馈层）神经元。10 层，每层 1,728 个">每层内部的神经元 <span id="nmlp"></span></label></span>
     <span class="chk"><input id="rot" type="checkbox" checked><label for="rot" style="display:inline;color:var(--ink);font-size:14px">自动旋转</label></span>
+    <p class="note" id="meta" style="margin:0">模型：5f-base，q4 量化。“平时”的样子按 3,964 个词片的普通英文算出。</p>
   </nav>
-  <div class="ladder" id="ladder" aria-label="各层亮起的比例"></div>
+  <div class="ladder" id="ladder"><h2 class="stream-h">每层亮了多少</h2></div>
   <div class="foot">
     <div>
       <div class="stream" id="stream" aria-live="off"></div>
-      <p class="note" id="note">空间位置只是比喻：同一个残差通道在每一层都落在同一条径向线上，经常一起亮的单元排得相近。</p>
+      <p class="note" id="note">白字是我们给的开头，橙字是模型自己接着写的。大脑的形状是摆出来好看的，模型里并没有“脑区”；真实的只有由里到外的顺序：信号确实是一层接一层往外传的。</p>
     </div>
-    <div class="pred"><h2>下一个 token 的预测</h2><div id="bars"></div></div>
+    <div class="pred"><h2>它猜下一个词片是</h2><div id="bars"></div></div>
   </div>
 </div>
 <script src="brain-data.js"></script>
@@ -223,14 +224,15 @@ for (let l = 1; l <= L; l++) groups.push({a: R + (l - 1) * ff, b: R + l * ff, t:
 groups.sort((p, q) => p.t - q.t);
 
 const rungs = [];
-for (let s = 0; s <= L; s++) {
+for (let s = L; s >= 0; s--) {
   const r = document.createElement('div');
   r.className = 'rung';
-  r.innerHTML = `<span>${s ? '第 ' + s + ' 层' : '嵌入'}</span><i><s></s></i>`;
-  $('ladder').prepend(r); rungs.push(r);
+  r.innerHTML = `<span>${s ? '第 ' + s + ' 层' : '输入'}</span><i><s></s></i>`;
+  $('ladder').append(r); rungs[s] = r;
 }
 $('nres').textContent = `(${R.toLocaleString()})`; $('nmlp').textContent = `(${(L * ff).toLocaleString()})`;
-$('sub').textContent = `${B.model}：5000 万参数、q4 量化的语言模型。每读一个 token 做一次前向，光从核心（嵌入层）一层层传到表面（第 10 层）。共 ${N.toLocaleString()} 个光点，按 ${B.calib.toLocaleString()} 个验证集 token 标定“平时”的样子。`;
+$('nall').textContent = N.toLocaleString();
+$('meta').textContent = `模型：${B.model.replace(/-q4_0$/, '')}，q4 量化。“平时”的样子按 ${B.calib.toLocaleString()} 个词片的普通英文算出。`;
 
 let seq = seqs[0], t = 0, tau = 0, gi = 0, playing = true, speed = 1;
 const lit = new Float32Array(L + 1), cnt = new Float32Array(L + 1);
@@ -262,7 +264,7 @@ function showPred() {
   const next = seq.tokens[t + 1];
   $('bars').innerHTML = seq.preds[t].map(([w, p]) =>
     `<div class="bar${w === next ? ' hit' : ''}"><code>${esc(show(w))}</code><i style="width:${Math.max(2, 100 * p)}%"></i><em>${(100 * p).toFixed(1)}%</em></div>`).join('')
-    + (next === undefined ? '' : `<p class="note">${t + 1 < seq.prompt ? '下一个是提示里给定的' : '下一个是从这个分布里抽出来的'}：<code>${esc(show(next))}</code></p>`);
+    + (next === undefined ? '' : `<p class="note">${t + 1 < seq.prompt ? '实际的下一个（开头里写好的）' : '它从中抽到的'}：<code>${esc(show(next))}</code></p>`);
 }
 function advance() {
   t = t + 1 >= seq.tokens.length ? 0 : t + 1;
@@ -278,7 +280,7 @@ $('play').onclick = () => setPlay(!playing);
 $('step').onclick = () => { setPlay(false); advance(); while (gi < groups.length) inject(groups[gi++]); tau = PERIOD * 0.99; };
 $('again').onclick = () => { load(+$('seq').value); setPlay(true); };
 $('speed').oninput = e => { speed = +e.target.value; $('spv').textContent = speed.toFixed(1) + '×'; };
-$('thr').oninput = e => { uni.uThr.value = +e.target.value; $('thv').textContent = '|z| ≥ ' + (+e.target.value).toFixed(1); };
+$('thr').oninput = e => { uni.uThr.value = +e.target.value; $('thv').textContent = `偏离平时 ≥ ${(+e.target.value).toFixed(1)} 倍波动`; };
 $('res').onchange = e => { uni.uRes.value = +e.target.checked; };
 $('mlp').onchange = e => { uni.uMlp.value = +e.target.checked; };
 $('rot').onchange = e => { controls.autoRotate = e.target.checked; };
