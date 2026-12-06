@@ -188,6 +188,30 @@ def block(args):
         Path(args.out).write_text(json.dumps(out, indent=1))
 
 
+def curves(args):
+    """Each dev subset's answer loss over training (logged by sft --dev_by_subset) for runs side by side: the first step
+    at which it falls below --below (when that question type was learned), then the loss every --every steps."""
+    logs = {}
+    for path in args.logs:
+        name = Path(path).parent.name.removeprefix("12a-table-labeled-")
+        logs[name] = [r for r in map(json.loads, open(path)) if any(k.startswith("dev_loss:") for k in r)]
+    subsets = sorted({k.split(":", 1)[1] for rows in logs.values() for r in rows for k in r if k.startswith("dev_loss:")})
+    width = max(14, *map(len, logs))
+    print(f"--- first step with dev loss below {args.below} nats (-: never), and the last loss ---")
+    print(f"  {'subset':14s} " + "  ".join(f"{n:>{width}s}" for n in logs))
+    for s in subsets:
+        cells = []
+        for rows in logs.values():
+            hit = next((r["step"] for r in rows if r.get(f"dev_loss:{s}", float("inf")) < args.below), "-")
+            cells.append(f"{hit} ({rows[-1][f'dev_loss:{s}']:.3f})" if rows else "")
+        print(f"  {s:14s} " + "  ".join(f"{c:>{width}s}" for c in cells))
+    print(f"--- dev loss every {args.every} steps ---")
+    for s in subsets:
+        for name, rows in logs.items():
+            pts = " ".join(f"{r[f'dev_loss:{s}']:.2f}" for r in rows if r["step"] % args.every == 0 or r is rows[-1])
+            print(f"  {s:14s} {name:{width}s} {pts}")
+
+
 def main():
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -215,8 +239,12 @@ def main():
     b.add_argument("--limit", type=int)
     b.add_argument("--batch_size", type=int, default=32)
     b.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    v = sub.add_parser("curves")
+    v.add_argument("logs", nargs="+", help="runs/<run>/log.jsonl of sft runs with --dev_by_subset")
+    v.add_argument("--below", type=float, default=0.1)
+    v.add_argument("--every", type=int, default=250)
     args = ap.parse_args()
-    {"run": run, "compare": compare, "gap": gap, "block": block}[args.cmd](args)
+    {"run": run, "compare": compare, "gap": gap, "block": block, "curves": curves}[args.cmd](args)
 
 
 if __name__ == "__main__":
