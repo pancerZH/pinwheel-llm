@@ -115,6 +115,8 @@ CUTS = ("t->q", "q->t", "t->t right", "right")
 def sides(tok, it):
     """Prompt ids and, per prompt token, 't' (the table), 'q' (the question line) or '' (special tokens, blank lines)."""
     text = it["question"]
+    assert text.count("| name |") == 1 and text.count("Question: ") == 1, \
+        "the cut test knows one table and one question (not the reread and double orders)"
     if text.startswith("Question: "):  # question before: "Question: <q>\n\n<table>"
         cut = text.index("\n\n")
         side = lambda a: "q" if a < cut else "t"

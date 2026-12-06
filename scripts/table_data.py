@@ -36,6 +36,13 @@ with the question after grows with them at every scale); the sets are named <pre
 the reference row in the first or the second half.
 
     uv run python scripts/table_data.py --labeled --rows 16 --train 250000   # table-labeled-r16-*
+
+--orders picks the orders to write (default after,before). Two more write the table twice (stage 13e, the read-twice
+baselines next to Just Read Twice): reread is table, question, table again, so the second copy is read knowing the
+question; double is table, table, question, the input read twice with the question still last. Only the orders asked
+for are written, so the existing sets are left as they are:
+
+    uv run python scripts/table_data.py --labeled --train 20000 --orders reread,double   # table-labeled-{reread,double}-*
 """
 
 import argparse
@@ -127,9 +134,12 @@ def question(rng, table, kind):
     raise ValueError(kind)
 
 
+ORDERS = {"after": "{t}\n\nQuestion: {q}", "before": "Question: {q}\n\n{t}", "reread": "{t}\n\nQuestion: {q}\n\n{t}",
+          "double": "{t}\n\n{t}\n\nQuestion: {q}"}
+
+
 def item(tid, kind, table, q, answer, order):
-    t = render(table)
-    text = f"{t}\n\nQuestion: {q}" if order == "after" else f"Question: {q}\n\n{t}"
+    text = ORDERS[order].format(t=render(table), q=q)
     return {"id": tid, "subset": kind, "context": "", "question": text, "answers": [answer]}
 
 
@@ -166,7 +176,10 @@ def main():
     ap.add_argument("--rows", type=int, default=8)
     ap.add_argument("--start", type=int, default=0,
                     help="> 0: only train sets, from this table on (fresh tables to train on after the first ones)")
+    ap.add_argument("--orders", default="after,before", help=f"comma-separated, of {', '.join(ORDERS)}")
     args = ap.parse_args()
+    orders = args.orders.split(",")
+    assert set(orders) <= set(ORDERS), f"unknown order in {orders}"
     prefix = "table"
     if args.fixed:
         NAMES, NUM, prefix = FIXED_NAMES, (lambda v: f"{v:02d}"), "table-fixed"
@@ -177,13 +190,13 @@ def main():
         ROWS, prefix = args.rows, f"{prefix}-r{args.rows}"
     if args.start:
         train, at = items("train", args.train, args.start), f"-from{args.start // 1000}k"
-        for order in ("after", "before"):
+        for order in orders:
             for size, n in (("20k", 20_000), ("100k", 100_000), ("250k", 250_000), ("1m", 1_000_000)):
                 if n <= args.train:
                     write(f"{prefix}-{order}-train-{size}{at}", train[:n], order)
         return
     splits = {"dev": items("dev", 2000), "eval": items("eval", 4000), "train": items("train", args.train)}
-    for order in ("after", "before"):
+    for order in orders:
         write(f"{prefix}-{order}-dev", splits["dev"], order)
         write(f"{prefix}-{order}-eval", splits["eval"], order)
         for size, n in (("20k", 20_000), ("100k", 100_000), ("250k", 250_000), ("1m", 1_000_000)):
