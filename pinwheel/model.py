@@ -312,9 +312,10 @@ class GPT(nn.Module):
             return torch.full((idx.size(0),), cfg.bidir_prefix, device=idx.device)
         return None
 
-    def hidden(self, idx):
-        """The final normalized hidden states (B, T, d_model); the logits are these times the embedding."""
-        return self.norm(self._trunk(idx)[0])
+    def hidden(self, idx, prefix=None):
+        """The final normalized hidden states (B, T, d_model); the logits are these times the embedding. prefix: (B,)
+        prefix-LM lengths for this pass, as in forward."""
+        return self.norm(self._trunk(idx, prefix=prefix)[0])
 
     def chunked_loss(self, h, targets, reduction):
         """The cross-entropy of F.cross_entropy(logits, targets) (ignore_index -100), without the (B, T, V) logits: with
