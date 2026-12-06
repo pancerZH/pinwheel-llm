@@ -136,8 +136,10 @@ Starting from labeled causal checkpoints, switching to bidirectional and trainin
 | Seed | causal-after | bidir-after | bidir − causal | causal-before | bidir-before | bidir − causal |
 |---|---|---|---|---|---|---|
 | 0 | 71.66 | 77.12 | +5.46 | 76.87 | 79.31 | +2.44 |
-| 1 | 72.19 | 77.13 | +4.94 | 77.08 | TBD | TBD |
-| 2 | 71.54 | 77.13 | +5.59 | TBD | 79.72 | TBD |
+| 1 | 72.19 | 77.13 | +4.94 | 77.08 | 79.81 | +2.73 |
+| 2 | 71.54 | 77.13 | +5.59 | 77.28 | 79.72 | +2.44 |
+
+Across seeds, question-first raises causal F1 by +4.9 to +5.7 and bidirectional F1 by only +2.2 to +2.7. With the question first, bidirectional still leads by +2.4 to +2.7. Seed-to-seed spread (at most 0.65 F1) is smaller than the paired interval from question sampling, so the 6-epoch gaps hold.
 
 The three identical bidirectional F1 scores with the question after are a coincidence. The seeds really are 0, 1 and 2, and only about 65% of predictions agree pairwise.
 
