@@ -15,6 +15,7 @@ Detailed experiment results, ablations, and codebase notes for `pinwheel-llm`.
 | 7 | Playing 2048 | Expectimax imitation, one-move lookahead (**91%** reach 2048), replay to prevent forgetting (val BPB **1.117**), why pretraining transfers | [stage-7-2048.md](stage-7-2048.md) |
 | 8 | Rubik's Cube & 3-task coexistence | 8-stage 2+2 CFOP (**100.0%** strict), 3-task coexistence (English BPB **1.122** + 2048 **92.3%** + Cube **100.0%**), 31 MB `q4_0` retention | [stage-8-cube.md](stage-8-cube.md) |
 | 9 | Minesweeper, 4-task coexistence & GradNorm | 9×9 Minesweeper (**93.1%** vs 95.3% teacher), 4-task scores (Cube **100%** + 2048 **90.2%** + Mines **93.1%** + BPB **1.128**), held-out pruning controls, GradNorm paused | [stage-9-minesweeper.md](stage-9-minesweeper.md) |
+| 12 | Transfer beyond games: tables, SQuAD, prefix-LM pretraining | Causal readers gain from question-first (table `colcmp` **+34.9 pp**, SQuAD **+4.3 F1**); bidirectional gains need rightward reading, which a 0.3B-token prefix-LM continued pretraining supplies (SQuAD question-after bidir **+5.85 F1** over a causal-pretrained control) | [stage-12-transfer.md](stage-12-transfer.md) |
 
 ## Codebase & Workflows
 
