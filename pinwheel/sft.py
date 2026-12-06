@@ -28,7 +28,7 @@ import torch.nn.functional as F
 
 from pinwheel.model import GPT, GPTConfig
 from pinwheel.qa import answer_ids_batch, evaluate, iter_set, load_set, prompt_ids_batch, summarize
-from pinwheel.tokenizer import load_tokenizer
+from pinwheel.tokenizer import chat_template, load_tokenizer
 from pinwheel.train import git_sha, make_optimizers
 
 
@@ -110,8 +110,8 @@ class Examples:
 def encode(tok, items, chunk=4096):
     """(token ids of prompt + answer + <|end|>, index of the first answer token) per item, as Examples. The answer is
     the item's target (a worked solution) if it has one, else its first gold answer. Items may be any iterable."""
-    assert tok.get_vocab_size() <= np.iinfo(np.int16).max
-    tokens, lengths, starts = array("h"), array("i"), array("i")
+    small = tok.get_vocab_size() <= np.iinfo(np.int16).max  # Qwen3's 151,936 ids need int32 (stage 13)
+    tokens, lengths, starts = array("h" if small else "i"), array("i"), array("i")
     for batch in itertools.batched(items, chunk):
         prompts = prompt_ids_batch(tok, [(it["context"], it["question"]) for it in batch])
         answers = answer_ids_batch(tok, [it.get("target", it["answers"][0]) for it in batch])
@@ -121,7 +121,7 @@ def encode(tok, items, chunk=4096):
             lengths.append(len(prompt) + len(answer))
             starts.append(len(prompt))
     as_np = lambda a, dtype: np.frombuffer(a, dtype) if len(a) else np.zeros(0, dtype)
-    return Examples(as_np(tokens, np.int16), as_np(lengths, np.int32), as_np(starts, np.int32))
+    return Examples(as_np(tokens, np.int16 if small else np.int32), as_np(lengths, np.int32), as_np(starts, np.int32))
 
 
 def epoch_batches(examples, batch_size, rng, window=50):
@@ -308,9 +308,11 @@ def main():
     mcfg = GPTConfig(**base["model_config"])
     if cfg.bidir_prefix:
         mcfg = replace(mcfg, bidir_prefix=cfg.bidir_prefix)
+    tok = load_tokenizer(Path(base["train_config"]["data_dir"]).parent / "tokenizer.json")
+    chat = chat_template(tok)
+    pad = chat.pad
     if cfg.bidir_prompt:
-        tj = json.loads((Path(base["train_config"]["data_dir"]).parent / "tokenizer.json").read_text())
-        mcfg = replace(mcfg, bidir_until=next(a["id"] for a in tj["added_tokens"] if a["content"] == "<|assistant|>"))
+        mcfg = replace(mcfg, bidir_until=chat.boundary)
     model = GPT(mcfg).to(device)
     init_weights(model, base["model"], cfg.init, cfg.seed)
     if cfg.adapter:
@@ -323,8 +325,6 @@ def main():
 
         replay = TokenData(cfg.replay_data)
         np.random.seed(cfg.seed)  # its windows
-    tok = load_tokenizer(Path(base["train_config"]["data_dir"]).parent / "tokenizer.json")
-    pad = tok.token_to_id("<|pad|>")
     choices = None
     if cfg.move_choice:
         from pinwheel import tiles

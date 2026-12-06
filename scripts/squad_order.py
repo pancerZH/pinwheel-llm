@@ -31,6 +31,7 @@ from table_eval import boot
 from pinwheel import model as M
 from pinwheel.qa import QA_DIR, answer_ids, load_set
 from pinwheel.interp.common import load_ckpt
+from pinwheel.tokenizer import chat_template
 
 RUNS = {"causal-after": "squad-val", "bidir-after": "squad-val", "causal-before": "squad-before-val",
         "bidir-before": "squad-before-val"}
@@ -67,11 +68,11 @@ def spans(tok, it):
     else:  # question first: "Question: <q>\n\n<passage>"
         text = it["question"]
         cut, q_first = text.index("\n\n"), True
-    enc = tok.encode(text)
-    s = lambda name: tok.token_to_id(f"<|{name}|>")
-    ids = [s("bos"), s("user")] + enc.ids + [s("end"), s("assistant")]
-    side = ["", ""] + [("q" if a < cut else "p") if q_first else ("p" if a < cut else "q") for a, _ in enc.offsets]
-    return ids, side + ["", ""]
+    c = chat_template(tok)
+    enc = tok.encode(text + c.sep)
+    ids = c.head + enc.ids + c.tail
+    side = [""] * len(c.head) + [("q" if a < cut else "p") if q_first else ("p" if a < cut else "q") for a, _ in enc.offsets]
+    return ids, side + [""] * len(c.tail)
 
 
 @torch.no_grad()
@@ -107,9 +108,10 @@ def block(args):
                         extra[j, 0] &= ~(sp[:, None] & sp[None, :] & later)
                 EXTRA = extra.to(args.device)
                 with torch.autocast("cuda", dtype=torch.bfloat16, enabled=args.device == "cuda"):
-                    logits = model(x.to(args.device)).float()
-                for j, (_, p, _, a) in enumerate(batch):
-                    lg = logits[j, len(p) - 1:len(p) + len(a) - 1]
+                    h = model.hidden(x.to(args.device))  # the output head runs only on the answer positions (151k vocab, stage 13)
+                    lgs = [F.linear(h[j, len(p) - 1:len(p) + len(a) - 1], model.tok_emb.weight).float()
+                           for j, (_, p, _, a) in enumerate(batch)]
+                for (_, p, _, a), lg in zip(batch, lgs):
                     nll = -F.log_softmax(lg, -1).gather(1, torch.tensor(a, device=lg.device)[:, None]).sum()
                     vals.append([float(-torch.expm1(-nll)), float(nll)])
             res[cond] = vals

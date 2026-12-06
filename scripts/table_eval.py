@@ -32,6 +32,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from cube_margin import measures
 from pinwheel.qa import answer_ids, greedy_answers, load_set, prompt_ids
+from pinwheel.tokenizer import chat_template
 from pinwheel.interp.common import cluster_boot, load_ckpt
 
 
@@ -120,10 +121,11 @@ def sides(tok, it):
     else:  # question after: "<table>\n\nQuestion: <q>"
         cut = text.rindex("\n\nQuestion: ")
         side = lambda a: "t" if a < cut else "q"
-    enc = tok.encode(text)
+    c = chat_template(tok)
+    enc = tok.encode(text + c.sep)
     ids = prompt_ids(tok, "", text)
-    assert ids[2:2 + len(enc.ids)] == enc.ids and len(ids) == len(enc.ids) + 4, "prompt is not <bos><user> text <end><assistant>"
-    return ids, [""] * 2 + [side(a) if text[a:b].strip() else "" for a, b in enc.offsets] + [""] * 2
+    assert ids == c.head + enc.ids + c.tail, "prompt is not <template head> text <template tail>"
+    return ids, [""] * len(c.head) + [side(a) if text[a:b].strip() else "" for a, b in enc.offsets] + [""] * len(c.tail)
 
 
 @torch.no_grad()
@@ -156,9 +158,10 @@ def block(args):
                 extra[j, 0] &= ~cut
             squad_order.EXTRA = extra.to(args.device)
             with torch.autocast("cuda", dtype=torch.bfloat16, enabled=args.device == "cuda"):
-                logits = model(x.to(args.device)).float()
-            for j, (*_, p, _, a) in enumerate(batch):
-                lg = logits[j, len(p) - 1:len(p) + len(a) - 1]
+                h = model.hidden(x.to(args.device))  # the output head runs only on the answer positions (151k vocab, stage 13)
+                lgs = [F.linear(h[j, len(p) - 1:len(p) + len(a) - 1], model.tok_emb.weight).float()
+                       for j, (*_, p, _, a) in enumerate(batch)]
+            for (*_, p, _, a), lg in zip(batch, lgs):
                 nll = -F.log_softmax(lg, -1).gather(1, torch.tensor(a, device=lg.device)[:, None]).sum()
                 vals.append([float(-torch.expm1(-nll)), float(nll)])
         res[cond] = vals

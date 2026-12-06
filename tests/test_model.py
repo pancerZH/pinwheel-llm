@@ -274,3 +274,36 @@ def test_bidir_until_generation_matches_full_forward():
         full = model(seq)[0, len(p):]  # the decode steps after the prefill
         for step, f in zip(logits, full):
             torch.testing.assert_close(step[r], f, atol=1e-5, rtol=1e-4)
+
+
+def test_head_dim_can_differ_from_d_model_over_n_head():
+    torch.manual_seed(0)
+    cfg = GPTConfig(**{**TINY.__dict__, "head_dim": 32, "qk_norm": True})  # 4 heads x 32 = 128 != d_model 64
+    model = GPT(cfg).eval()
+    assert model.blocks[0].attn.wq.weight.shape == (128, 64) and model.cos.size(-1) == 16
+    x = torch.randint(0, cfg.vocab_size, (2, 16))
+    caches = [KVCache(16) for _ in model.blocks]
+    steps = [model(x[:, :8], caches=caches)] + [model(x[:, t : t + 1], caches=caches) for t in range(8, 16)]
+    torch.testing.assert_close(torch.cat(steps, dim=1), model(x), atol=1e-5, rtol=1e-4)
+
+
+def test_last_gives_the_last_positions_logits():
+    torch.manual_seed(0)
+    model = GPT(TINY).eval()
+    x = torch.randint(0, TINY.vocab_size, (2, 16))
+    torch.testing.assert_close(model(x, last=True), model(x)[:, -1:])
+
+
+def test_chunked_loss_matches_the_full_logits_loss_and_its_gradient():
+    torch.manual_seed(0)
+    x, y = torch.randint(0, TINY.vocab_size, (2, 3, 32))
+    y[0, :10] = -100  # ignored, like a prefix-LM row's prefix or an SFT prompt
+    full, chunked = GPT(TINY), GPT(TINY)
+    chunked.load_state_dict(full.state_dict())
+    chunked.cfg = GPTConfig(**{**TINY.__dict__, "ce_chunk": 7})  # chunks that do not divide the 54 targets
+    for reduction in ("mean", "sum", "none"):
+        torch.testing.assert_close(chunked(x, y, reduction=reduction), full(x, y, reduction=reduction))
+    full(x, y).backward()
+    chunked(x, y).backward()
+    for (n, a), b in zip(full.named_parameters(), chunked.parameters()):
+        torch.testing.assert_close(b.grad, a.grad, msg=n)

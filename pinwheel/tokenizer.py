@@ -1,5 +1,7 @@
 """Byte-level BPE tokenizer (HF `tokenizers`), plus the byte counts that BPB needs."""
 
+from typing import NamedTuple
+
 import torch
 from tokenizers import Tokenizer, decoders, models, pre_tokenizers, trainers
 
@@ -39,6 +41,34 @@ def train_tokenizer(texts, vocab_size: int) -> Tokenizer:
 
 def load_tokenizer(path) -> Tokenizer:
     return Tokenizer.from_file(str(path))
+
+
+class Chat(NamedTuple):
+    """How an SFT example is written: head + (prompt text + sep) + tail, then the answer and end."""
+
+    head: list  # token ids before the prompt text
+    sep: str  # text encoded together with the prompt text
+    tail: list  # token ids after it
+    end: int  # ends the answer
+    pad: int
+    boundary: int  # a prefix-LM prompt runs through the first token of this id (GPTConfig.bidir_until)
+
+
+def chat_template(tok: Tokenizer) -> Chat:
+    """pinwheel's own tokenizer: <|bos|><|user|> prompt <|end|><|assistant|> answer <|end|>.
+
+    Qwen3's (stage 13): plain text, <|endoftext|> prompt\nAnswer: answer\n. The Base models never trained their ChatML
+    tokens (<|im_start|> and <|im_end|> have the same embedding as the unused tokens), so the template does without
+    them; <|endoftext|> separates documents in their pretraining. The \n is encoded with the prompt text, so the text is
+    cut into tokens as in running text ("?\n" is one token), and "Answer" without a space before it marks the end of the
+    prompt (a passage or question that has the token would end the prefix-LM prompt early, never let it see the answer).
+    """
+    if tok.token_to_id("<|im_start|>") is None:
+        s = lambda name: tok.token_to_id(f"<|{name}|>")
+        return Chat([s("bos"), s("user")], "", [s("end"), s("assistant")], s("end"), s("pad"), s("assistant"))
+    tail = tok.encode("Answer:").ids
+    eot = tok.token_to_id("<|endoftext|>")
+    return Chat([eot], "\n", tail, tok.token_to_id("\u010a"), eot, tail[0])
 
 
 def token_byte_lengths(tok: Tokenizer) -> torch.Tensor:

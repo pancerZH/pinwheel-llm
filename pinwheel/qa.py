@@ -21,6 +21,7 @@ from pathlib import Path
 import torch
 
 from pinwheel import tasks
+from pinwheel.tokenizer import chat_template
 from pinwheel.bench import paired_diff_test
 
 QA_DIR = Path("data/tok8192/qa")
@@ -30,16 +31,16 @@ PUNCT = set(string.punctuation)
 
 
 def prompt_ids(tok, context, question):
-    """<|bos|><|user|>{context}\\n\\nQuestion: {question}<|end|><|assistant|>, or just the question without context."""
+    """<|bos|><|user|>{context}\\n\\nQuestion: {question}<|end|><|assistant|> (Qwen3: tokenizer.chat_template), or just
+    the question without context."""
     return prompt_ids_batch(tok, [(context, question)])[0]
 
 
 def prompt_ids_batch(tok, pairs):
     """prompt_ids of many (context, question) pairs at once: the tokenizer runs them in parallel."""
-    s = lambda name: tok.token_to_id(f"<|{name}|>")
-    head, tail = [s("bos"), s("user")], [s("end"), s("assistant")]
-    texts = [f"{context}\n\nQuestion: {question}" if context else question for context, question in pairs]
-    return [head + e.ids + tail for e in tok.encode_batch(texts)]
+    c = chat_template(tok)
+    texts = [(f"{context}\n\nQuestion: {question}" if context else question) + c.sep for context, question in pairs]
+    return [c.head + e.ids + c.tail for e in tok.encode_batch(texts)]
 
 
 def answer_ids(tok, answer):
@@ -48,7 +49,7 @@ def answer_ids(tok, answer):
 
 
 def answer_ids_batch(tok, answers):
-    end = tok.token_to_id("<|end|>")
+    end = chat_template(tok).end
     return [e.ids + [end] for e in tok.encode_batch([" " + a.strip() for a in answers])]
 
 
@@ -92,7 +93,7 @@ def answer_tokens(model, tok, prompts, batch_size=64, max_new_tokens=MAX_ANSWER_
     length are prefilled together (GPT.generate_ragged).
     """
     device = next(model.parameters()).device
-    end = tok.token_to_id("<|end|>")
+    end = chat_template(tok).end
     order = sorted(range(len(prompts)), key=lambda i: len(prompts[i]))
     out = [None] * len(prompts)
     k = 0
@@ -114,7 +115,7 @@ def answer_tokens(model, tok, prompts, batch_size=64, max_new_tokens=MAX_ANSWER_
 
 
 def answer_text(tok, ids):
-    end = tok.token_to_id("<|end|>")
+    end = chat_template(tok).end
     return tok.decode(ids[:-1] if ids and ids[-1] == end else ids).strip()
 
 
