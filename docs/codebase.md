@@ -29,6 +29,7 @@
 | `pinwheel/neurons.py` | Task-specific FFN neurons (Leng & Xiong 2024): attribution sum of dL/dω·ω per SwiGLU channel, top-k% selection, deactivation, Jaccard overlap |
 | `pinwheel/probe.py` | Linear probes with early stopping and probe directions for interventions (Nanda, Lee & Wattenberg 2023) |
 | `pinwheel/crosscoder.py` | Sparse acausal crosscoders, L1-of-norms (Lindsey et al. 2024) or BatchTopK, with relative decoder norm, decoder cosine and Latent Scaling for model diffing (Minder et al. 2025) |
+| `pinwheel/interp/` | What the interpretability scripts share: hooks at the residual stream, the heads' outputs and the MLP neurons that read, set or add to activations inside a `with` block (mean head outputs for mean-ablation, steering, path patching through attention with `Paths`, attention weights under causal or prefix-LM masks); checkpoint loading, same-length prompts, AUROC, Cohen's d, a cluster bootstrap; each game's prompt layout and labels; the capacity maps' Fisher code |
 
 ## Scripts (`scripts/`)
 
