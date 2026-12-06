@@ -21,7 +21,7 @@ import torch
 import torch.nn.functional as F
 from huggingface_hub import HfApi, hf_hub_download
 
-from pinwheel.tokenizer import BOS
+from pinwheel.tokenizer import bos_id
 
 CHANCE = {
     "hellaswag": 0.25,
@@ -125,7 +125,7 @@ TASKS = {
 def answer_logprobs(model, tok, pairs, batch_size=64, return_exact=False):
     """Total log-prob of each answer given its context: [BOS] context answer -> sum over answer tokens."""
     device = next(model.parameters()).device
-    bos, max_len = tok.token_to_id(BOS), model.cfg.max_seq_len
+    bos, max_len = bos_id(tok), model.cfg.max_seq_len
     seqs = []
     for ctx, ans in pairs:
         a = tok.encode(ans).ids[: max_len - 1]
@@ -144,13 +144,16 @@ def answer_logprobs(model, tok, pairs, batch_size=64, return_exact=False):
             x[row, : len(ids)] = torch.tensor(ids)
             mask[row, len(ids) - n - 1 : len(ids) - 1] = True
         x, mask = x.to(device), mask.to(device)
-        logp = F.log_softmax(model(x).float(), dim=-1)
-        tok_logp = logp[:, :-1].gather(-1, x[:, 1:, None]).squeeze(-1)  # log p(x[t+1] | x[:t+1])
         m = mask[:, :-1]
-        out[idx] = (tok_logp * m).sum(1).double().cpu()
+        rows, target = m.nonzero()[:, 0], x[:, 1:][m]
+        # Only the positions that predict answer tokens go through the output head (151936 logits a position in Qwen3).
+        logp = F.log_softmax(model.project(model.hidden(x)[:, :-1][m]).float(), dim=-1)
+        tok_logp = logp.gather(-1, target[:, None]).squeeze(-1)  # log p(x[t+1] | x[:t+1])
+        out[idx] = torch.zeros(len(idx), device=device, dtype=torch.float64).index_add_(0, rows, tok_logp.double()).cpu()
         if return_exact:
             # Greedy decoding matches all target tokens iff teacher-forced argmax matches every masked token.
-            exact[idx] = ((logp[:, :-1].argmax(-1) == x[:, 1:]) | ~m).all(1).cpu()
+            miss = torch.zeros(len(idx), device=device).index_add_(0, rows, (logp.argmax(-1) != target).float())
+            exact[idx] = (miss == 0).cpu()
     return (out, exact) if return_exact else out
 
 

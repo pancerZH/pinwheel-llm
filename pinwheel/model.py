@@ -263,7 +263,7 @@ class GPT(nn.Module):
         h = self.norm(x[:, -1:] if last else x)
         if targets is not None and self.cfg.ce_chunk and not mtp:
             return self.chunked_loss(h, targets, reduction)
-        logits = F.linear(h, self.tok_emb.weight) if self.head is None else self.head(h)  # tied to the embedding
+        logits = self.project(h)
         if targets is None:
             return logits
         losses = [self._loss(logits, targets, reduction)]
@@ -311,6 +311,10 @@ class GPT(nn.Module):
         if cfg.bidir_prefix:
             return torch.full((idx.size(0),), cfg.bidir_prefix, device=idx.device)
         return None
+
+    def project(self, h):
+        """Logits of hidden states: the output head is tied to the embedding (pinwheel.quant may put a copy here)."""
+        return F.linear(h, self.tok_emb.weight) if self.head is None else self.head(h)
 
     def hidden(self, idx, prefix=None):
         """The final normalized hidden states (B, T, d_model); the logits are these times the embedding. prefix: (B,)

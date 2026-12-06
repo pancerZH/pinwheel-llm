@@ -71,6 +71,12 @@ def chat_template(tok: Tokenizer) -> Chat:
     return Chat([eot], "\n", tail, tok.token_to_id("\u010a"), eot, tail[0])
 
 
+def bos_id(tok: Tokenizer) -> int:
+    """The token every document starts with: <|bos|>, or <|endoftext|> in a tokenizer without one (Qwen3)."""
+    bos = tok.token_to_id(BOS)
+    return tok.token_to_id("<|endoftext|>") if bos is None else bos
+
+
 def token_byte_lengths(tok: Tokenizer) -> torch.Tensor:
     """UTF-8 bytes each token stands for; 0 for special tokens, which BPB leaves out.
 

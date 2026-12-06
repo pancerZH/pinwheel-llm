@@ -68,6 +68,8 @@ class TrainConfig:
     save_stable_at: float = 0.0  # optional token count to save ckpt/<run>-stable.pt (with optimizer)
     cooldown_from: str = ""  # load model + optimizer from a stable ckpt and run a pure cooldown
     init_from: str = ""  # start from a ckpt's weights (fresh optimizer, usual schedule); new loop_emb / mtp stay at init
+    arch_from_init: bool = False  # the model config is init_from's, not the fields above (stage 13: Qwen3 checkpoints)
+    ce_chunk: int = 0  # > 0: the loss projects to the vocabulary this many positions at a time (GPTConfig.ce_chunk)
     # Online logit distillation (stage 4c): a frozen teacher with the same tokenizer reads every batch, and the loss
     # becomes (1 - kd_weight) * next-token cross-entropy + kd_weight * KL(teacher || student) at kd_temp.
     teacher: str = ""
@@ -79,6 +81,7 @@ class TrainConfig:
     # with the same flags; these checkpoints also serve as cooldown_from branch points.
     ckpt_every: float = 0.0
     resume: str = ""
+    snapshot_every: float = 0.0  # > 0: every this many tokens, ckpt/<run>-<tokens>M.pt with the weights only (no resume)
     # Weight averages kept over the last cooldown_frac of the steps (stage 2f), comma-separated: EMA decays
     # such as 0.998, or "uniform" for a plain mean. Each is scored and saved as ckpt/<run>-<name>.pt.
     tail_avg: str = ""
@@ -284,6 +287,10 @@ def main():
                      max_seq_len=cfg.seq_len, arch=cfg.arch, qk_norm=cfg.qk_norm,
                      zero_init=cfg.zero_init, emb_std=cfg.emb_std, n_loop=cfg.n_loop,
                      n_prelude=cfg.n_prelude, n_coda=cfg.n_coda, mtp=cfg.mtp)
+    if cfg.arch_from_init:
+        init_cfg = torch.load(cfg.init_from, map_location="cpu", mmap=True, weights_only=True)["model_config"]
+        mcfg = replace(GPTConfig(**init_cfg), max_seq_len=max(cfg.seq_len, init_cfg["max_seq_len"]))
+    mcfg = replace(mcfg, ce_chunk=cfg.ce_chunk)
     model = GPT(mcfg).to(device)
     n_params, flops_per_token = model.num_params(), model.flops_per_token(cfg.seq_len)
     if cfg.loop_min:  # the mean over the pass counts drawn in training
@@ -364,6 +371,7 @@ def main():
     t_start, val_bpb, val_bpb_clean = time.time(), float("nan"), None
     saved_stable = cfg.save_stable_at > 0 and start * cfg.batch_tokens >= cfg.save_stable_at
     ckpt_steps = round(cfg.ckpt_every / cfg.batch_tokens) if cfg.ckpt_every > 0 else 0
+    snapshot_steps = round(cfg.snapshot_every / cfg.batch_tokens) if cfg.snapshot_every > 0 else 0
     if resumed or branch_rng:
         set_rng_state(resumed or branch_rng, loop_rng)  # last, so nothing above moves the data order
     for step in range(start, max_steps + 1):
@@ -388,6 +396,12 @@ def main():
                         "hours": hours_before + (time.time() - t_start) / 3600}, path.with_suffix(".tmp"))
             path.with_suffix(".tmp").rename(path)  # a crash mid-save leaves the last good checkpoint alone
             print(f"saved {path}")
+        if snapshot_steps and step > start and step % snapshot_steps == 0:
+            Path("ckpt").mkdir(exist_ok=True)
+            path = Path("ckpt") / f"{run}-{step * cfg.batch_tokens / 1e6:.0f}M.pt"
+            torch.save({"model": model.state_dict(), "model_config": asdict(mcfg), "train_config": asdict(cfg),
+                        "step": step, "tokens": step * cfg.batch_tokens}, path)
+            print(f"saved {path} (weights only)")
 
         lr = lr_at(step, cfg, max_steps)
         for opt in optimizers:

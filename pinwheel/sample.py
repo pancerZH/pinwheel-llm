@@ -10,14 +10,14 @@ from pathlib import Path
 import torch
 
 from pinwheel.model import GPT, GPTConfig
-from pinwheel.tokenizer import BOS, load_tokenizer
+from pinwheel.tokenizer import bos_id, load_tokenizer
 
 
 def complete(model, tok, prompt, max_new_tokens=200, temperature=0.8, top_k=50, top_p=None,
              generator=None, stream=False):
     """Continue a prompt; stops early if the model starts a new document (BOS)."""
     device = next(model.parameters()).device
-    bos = tok.token_to_id(BOS)
+    bos = bos_id(tok)
     ids = ([bos] + tok.encode(prompt).ids)[-(model.cfg.max_seq_len - 1) :]
     out, shown = [], ""
     idx = torch.tensor([ids], device=device)

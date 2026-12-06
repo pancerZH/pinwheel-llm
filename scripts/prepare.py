@@ -23,7 +23,7 @@ import pyarrow.parquet as pq
 from huggingface_hub import HfApi, hf_hub_download
 
 from pinwheel.data import token_dtype
-from pinwheel.tokenizer import BOS, load_tokenizer, train_tokenizer
+from pinwheel.tokenizer import bos_id, load_tokenizer, train_tokenizer
 
 FINEWEB_EDU = ("HuggingFaceFW/fineweb-edu", "sample/10BT/")
 TINYSTORIES_TRAIN = ("roneneldan/TinyStories", "data/train-")
@@ -44,9 +44,7 @@ def parquet_texts(source):
 
 def write_split(path, texts, tok, max_tokens=None):
     """Tokenize texts, each starting with BOS (Qwen3: <|endoftext|>), into one flat file. Returns the token count."""
-    bos, n = tok.token_to_id(BOS), 0
-    if bos is None:
-        bos = tok.token_to_id("<|endoftext|>")
+    bos, n = bos_id(tok), 0
     dtype = token_dtype(tok.get_vocab_size())
     with open(path, "wb") as f:
         for batch in itertools.batched(texts, 1024):
