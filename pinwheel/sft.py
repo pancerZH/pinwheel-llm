@@ -52,6 +52,7 @@ class SFTConfig:
     warmup_steps: int = 50
     grad_clip: float = 1.0
     eval_every: int = 250  # steps between dev answer losses
+    dev_by_subset: bool = False  # also log each dev subset's answer loss (stage 12c: when each question type is learned)
     max_new_tokens: int = 32  # greedy answer budget of the final dev score (64 for summaries)
     final_weight: float = 1.0  # loss weight of the answer's last token before <|end|> (stage 7d: the move)
     decision_only: bool = False  # loss on that token and <|end|> only, not on a worked answer before them
@@ -392,9 +393,24 @@ def main():
                                    False if is_aux else cfg.decision_only, None if is_aux else choices)
         return total.item() / n
 
+    by_subset = {}
+    if cfg.dev_by_subset:
+        for i, it in enumerate(dev_items):
+            by_subset.setdefault(it["subset"], []).append(i)
+
+    def dev_losses():
+        """{"dev_loss": the dev answer loss}, with dev_by_subset also each subset's as "dev_loss:<subset>"."""
+        if not by_subset:
+            return {"dev_loss": dev_loss()}
+        with torch.no_grad(), autocast:
+            parts = {k: answer_loss(model, dev, rows, cfg.micro_batch, pad, device, cfg.decision_only, choices)
+                     for k, rows in by_subset.items()}
+        rec = {"dev_loss": sum(t for t, _ in parts.values()).item() / sum(n for _, n in parts.values())}
+        return rec | {f"dev_loss:{k}": t.item() / n for k, (t, n) in sorted(parts.items())}
+
     t_start = time.time()
-    last_dev_loss = dev_loss()
-    init_rec = {"dev_loss": last_dev_loss}
+    init_rec = dev_losses()
+    last_dev_loss = init_rec["dev_loss"]
     for s in aux_streams:
         if s["dev"] is not None:
             init_rec[f"{s['tag']}_dev_loss"] = dev_loss(s["dev"], is_aux=True)
@@ -503,8 +519,8 @@ def main():
             record(step=step, loss=main_loss_val, **extra, lr_frac=frac, grad_norm=grad_norm.item(),
                    tok_per_s=round(n_tokens / (time.time() - t0)))
         if (step + 1) % cfg.eval_every == 0 or step + 1 == max_steps:
-            last_dev_loss = dev_loss()
-            eval_rec = {"dev_loss": last_dev_loss}
+            eval_rec = dev_losses()
+            last_dev_loss = eval_rec["dev_loss"]
             for s in aux_streams:
                 if s["dev"] is not None:
                     eval_rec[f"{s['tag']}_dev_loss"] = dev_loss(s["dev"], is_aux=True)
