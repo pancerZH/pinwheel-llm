@@ -30,6 +30,12 @@ its offset from the row start instead of a count of the '|' before it (stage 12a
 tables did not learn).
 --labeled writes every cell as <column>=<value> (score=47), so no cell's column has to be matched to the header: the
 stalled runs of stage 12a found the row but not the column.
+
+--rows R writes tables of R rows instead of 8 (stage 13: more rows to judge, to see whether the causal model's loss
+with the question after grows with them at every scale); the sets are named <prefix>-r<R>-*, and rank-early/late put
+the reference row in the first or the second half.
+
+    uv run python scripts/table_data.py --labeled --rows 16 --train 250000   # table-labeled-r16-*
 """
 
 import argparse
@@ -152,11 +158,12 @@ def write(name, rows, order):
 
 
 def main():
-    global NAMES, NUM, LABELED
+    global NAMES, NUM, LABELED, ROWS
     ap = argparse.ArgumentParser()
     ap.add_argument("--train", type=int, default=1_000_000)
     ap.add_argument("--fixed", action="store_true")
     ap.add_argument("--labeled", action="store_true")
+    ap.add_argument("--rows", type=int, default=8)
     ap.add_argument("--start", type=int, default=0,
                     help="> 0: only train sets, from this table on (fresh tables to train on after the first ones)")
     args = ap.parse_args()
@@ -165,10 +172,13 @@ def main():
         NAMES, NUM, prefix = FIXED_NAMES, (lambda v: f"{v:02d}"), "table-fixed"
     if args.labeled:
         LABELED, prefix = True, "table-labeled"
+    if args.rows != 8:
+        assert 6 <= args.rows <= len(NAMES), "famax needs at least 6 rows; names are drawn without repeats"
+        ROWS, prefix = args.rows, f"{prefix}-r{args.rows}"
     if args.start:
         train, at = items("train", args.train, args.start), f"-from{args.start // 1000}k"
         for order in ("after", "before"):
-            for size, n in (("20k", 20_000), ("250k", 250_000), ("1m", 1_000_000)):
+            for size, n in (("20k", 20_000), ("100k", 100_000), ("250k", 250_000), ("1m", 1_000_000)):
                 if n <= args.train:
                     write(f"{prefix}-{order}-train-{size}{at}", train[:n], order)
         return
@@ -176,7 +186,7 @@ def main():
     for order in ("after", "before"):
         write(f"{prefix}-{order}-dev", splits["dev"], order)
         write(f"{prefix}-{order}-eval", splits["eval"], order)
-        for size, n in (("20k", 20_000), ("250k", 250_000), ("1m", 1_000_000)):
+        for size, n in (("20k", 20_000), ("100k", 100_000), ("250k", 250_000), ("1m", 1_000_000)):
             if n <= args.train:
                 write(f"{prefix}-{order}-train-{size}", splits["train"][:n], order)
     mix = {}

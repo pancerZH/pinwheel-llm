@@ -122,3 +122,16 @@ def test_labeled_tables_name_each_cell_by_its_column(monkeypatch):
         it = T.item(tid, kind, table, q, a, "after")
         assert it["question"].count("=") == T.ROWS * T.NUMS
         assert solve(*parse(it["question"]), question_of(it["question"])) == a
+
+
+def test_more_rows_keep_every_answer_and_the_rank_halves(monkeypatch):
+    monkeypatch.setattr(T, "ROWS", 32)
+    monkeypatch.setattr(T, "LABELED", True)
+    for tid, kind, table, q, a in T.items("eval", 20) + T.items("train", 200):
+        it = T.item(tid, kind, table, q, a, "after")
+        header, rows = parse(it["question"])
+        assert len(rows) == 32
+        assert solve(header, rows, question_of(it["question"])) == a
+        if kind.startswith("rank"):
+            ref = re.fullmatch(r"How many rows have a larger \w+ than (\w+)\?", q)[1]
+            assert (list(rows).index(ref) < 16) == (kind == "rank-early")
