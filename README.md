@@ -7,9 +7,9 @@ A ~50M-parameter English language model trained from scratch on a single consume
 - **Data-flow page:** <https://pancerzh.github.io/pinwheel-llm/> — interactive walkthrough of one training step with real checkpoint tensors (`scripts/flow.py`)
 - **Experiment tree:** <https://pancerzh.github.io/pinwheel-llm/tree/> — every run, its parent, val BPB delta, and verdict (`scripts/tree.py`)
 - **Reading-QA demo:** <https://pancerzh.github.io/pinwheel-llm/demo/> — quantized 50M QA model running on CPU in-browser via WebAssembly (`scripts/demo_site.py`; weights CC BY-SA 4.0)
-- **Games hub (2048 · 3D Cube · 9×9 Minesweeper · 8×8 Othello):** <https://pancerzh.github.io/pinwheel-llm/game/> — one shared 50M 5-task model (`10e-quint-canon-120k`: English + 2048 + CFOP Cube + Minesweeper + Othello) playing all four games live in-browser via WebAssembly without reloading (`scripts/game_site.py`; weights Apache-2.0)
+- **Games hub (2048 · 3D Cube · 9×9 Minesweeper · 8×8 Othello):** <https://pancerzh.github.io/pinwheel-llm/game/> — one shared 50M 5-task model (`11d-quint-bidir-canon-120k`: English + 2048 + CFOP Cube + Minesweeper + Othello, with a bidirectional prefix-LM prompt) playing all four games live in-browser via WebAssembly without reloading (`scripts/game_site.py`; weights Apache-2.0)
 - **Brain view:** <https://pancerzh.github.io/pinwheel-llm/brain/> — every residual-stream channel and MLP neuron of the q4 base model lighting up token by token as it reads, laid out as a glowing 3D brain; activations recorded on the CPU in numpy and played back (`scripts/brain_viz.py`)
-- **Experiment notes & codebase guide:** [docs/README.md](docs/README.md) — full results and takeaways for Stages 0–9, plus the module/script index
+- **Experiment notes & codebase guide:** [docs/README.md](docs/README.md) — full results and takeaways for Stages 0–12, plus the module/script index
 
 ## Model architecture
 

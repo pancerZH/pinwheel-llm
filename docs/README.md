@@ -15,6 +15,8 @@ Detailed experiment results, ablations, and codebase notes for `pinwheel-llm`.
 | 7 | Playing 2048 | Expectimax imitation, one-move lookahead (**91%** reach 2048), replay to prevent forgetting (val BPB **1.117**), why pretraining transfers | [stage-7-2048.md](stage-7-2048.md) |
 | 8 | Rubik's Cube & 3-task coexistence | 8-stage 2+2 CFOP (**100.0%** strict), 3-task coexistence (English BPB **1.122** + 2048 **92.3%** + Cube **100.0%**), 31 MB `q4_0` retention | [stage-8-cube.md](stage-8-cube.md) |
 | 9 | Minesweeper, 4-task coexistence & GradNorm | 9×9 Minesweeper (**93.1%** vs 95.3% teacher), 4-task scores (Cube **100%** + 2048 **90.2%** + Mines **93.1%** + BPB **1.128**), held-out pruning controls, GradNorm paused | [stage-9-minesweeper.md](stage-9-minesweeper.md) |
+| 10 | 8×8 Othello & 5-task coexistence | Bare board + D4 canonical orientation (+5–6 pp vs `ab4`); 5-task `10e` (Othello **40.3%** vs depth-4 alpha-beta, masked) with no significant regression vs 4 tasks; per-game language cost table, 10g capacity probe, 5-task capacity map | [stage-10-othello.md](stage-10-othello.md) |
+| 11 | Interpretability, task interference & prefix-LM prompts | Validated tools with null controls; Othello legality circuit (computed at the later end of each line, read out by L9 row/column gates); the same far-side deficit in all four games; a prefix LM over the prompt removes it — `11d` beats `10e` on Othello (**+9.9 pp** free vs `ab4`), 2048 (**+3,750**) and Minesweeper (**+1.5 pp**) with no language cost | [stage-11-interpretability.md](stage-11-interpretability.md) |
 | 12 | Transfer beyond games: tables, SQuAD, prefix-LM pretraining | Causal readers gain from question-first (table `colcmp` **+34.9 pp**, SQuAD **+4.3 F1**); bidirectional gains need rightward reading, which a 0.3B-token prefix-LM continued pretraining supplies (SQuAD question-after bidir **+5.85 F1** over a causal-pretrained control) | [stage-12-transfer.md](stage-12-transfer.md) |
 
 ## Codebase & Workflows
@@ -27,3 +29,4 @@ Detailed experiment results, ablations, and codebase notes for `pinwheel-llm`.
 - [Experiment tree](https://pancerzh.github.io/pinwheel-llm/tree/) — every run, its parent, val BPB delta, and verdict
 - [In-browser Reading-QA demo](https://pancerzh.github.io/pinwheel-llm/demo/) — quantized 50M QA model on CPU via WebAssembly
 - [In-browser Games hub](https://pancerzh.github.io/pinwheel-llm/game/) — one shared 50M model playing 2048, 3D Cube, 9×9 Minesweeper, and 8×8 Othello live via WebAssembly
+- [Game-circuit report](https://pancerzh.github.io/pinwheel-llm/othello-circuit/) — how the five-task model computes legality and safety in four games, causal vs prefix-LM
