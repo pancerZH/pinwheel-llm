@@ -1,4 +1,5 @@
-"""Tokenized datasets on disk: data/tok<V>/<dataset>/{train,val}.bin, flat uint16 token ids."""
+"""Tokenized datasets on disk: data/tok<V>/<dataset>/{train,val}.bin, flat token ids: uint16, or the dtype meta.json
+names (uint32 past 65536 tokens: Qwen3's 151936, stage 13)."""
 
 import json
 from pathlib import Path
@@ -9,10 +10,16 @@ import torch
 DTYPE = np.uint16
 
 
+def token_dtype(vocab_size):
+    """The narrowest unsigned dtype that holds every token id."""
+    return np.uint16 if vocab_size <= 1 << 16 else np.uint32
+
+
 class TokenData:
     def __init__(self, data_dir):
         self.dir = Path(data_dir)
         self.meta = json.loads((self.dir / "meta.json").read_text())
+        self.dtype = np.dtype(self.meta.get("dtype", "uint16"))
         self.tokenizer_path = self.dir.parent / "tokenizer.json"
         # Val tokens inside a 64-token span found verbatim in training text (scripts/decontam.py).
         overlap = self.dir / "val_overlap.npy"
@@ -20,7 +27,7 @@ class TokenData:
 
     def _tokens(self, split):
         # A fresh memmap on every call keeps numpy from holding on to the pages (nanoGPT trick).
-        return np.memmap(self.dir / f"{split}.bin", dtype=DTYPE, mode="r")
+        return np.memmap(self.dir / f"{split}.bin", dtype=self.dtype, mode="r")
 
     def random_batch(self, B, T, device):
         """B random windows of T + 1 tokens from train.bin, as (inputs, targets)."""
