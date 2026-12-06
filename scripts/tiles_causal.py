@@ -101,7 +101,7 @@ def main():
         report["heads"][name] = {"heads": [f"L{l}.{h}" for l, h in heads], "dlogp": dl, "agree": ok}
         print(f"  {name:12s} {', '.join(f'L{l}.{h}' for l, h in heads):40s} {dl:+.3f}  {ok:.3f}", flush=True)
 
-    # token sets, per position: of the teacher's block, or of the next block in text order (cyclically)
+    # token sets, per position: of the teacher's block, or of another block, one of the other three at random
     def span(k, part):
         b = blocks[k]
         nl = [r + 1 for r in b["rows"]]

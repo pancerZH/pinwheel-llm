@@ -47,6 +47,8 @@ def main():
           " A -> B, and A with the late heads' keys and values at the seal from B ---")
     for st in ("right", "down", "down-left", "down-right", "up", "up-left", "up-right", "left"):
         qs = [q for q in pairs if q["step"] == st]
+        if not qs:
+            continue
         t = torch.tensor([q["t"] for q in qs])
         rt, rs = t // 8, torch.tensor([q["seal"] // 8 for q in qs])
         lp = {}
@@ -67,7 +69,6 @@ def main():
             for k, v in (("A", la), ("B", lb), ("patched", lpat)):
                 lp.setdefault(k, []).append(torch.log_softmax(v.float(), -1).cpu()[:, row_ids])
         lp = {k: torch.cat(v) for k, v in lp.items()}
-        idx = torch.arange(len(qs))
         idx = torch.arange(len(qs))
         keep = torch.ones(len(qs), 8, dtype=torch.bool)
         keep[idx, rs] = rs == rt  # the seal's row left out unless it is T's row
