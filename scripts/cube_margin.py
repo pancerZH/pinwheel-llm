@@ -56,9 +56,10 @@ def measures(model, rows, batch_size, device):
         for j, s in enumerate(seqs):
             x[j, :len(s)] = torch.tensor(s)
         with torch.autocast("cuda", dtype=torch.bfloat16, enabled=device == "cuda"):
-            logits = model(x.to(device)).float()
+            h = model.hidden(x.to(device))  # projected only where an answer token is predicted (Qwen3's vocabulary)
         for j, (_, _, p, a) in enumerate(batch):
-            lg = logits[j, len(p) - 1:len(p) + len(a) - 1]  # the logits that predict each answer token
+            with torch.autocast("cuda", dtype=torch.bfloat16, enabled=device == "cuda"):
+                lg = model.project(h[j, len(p) - 1:len(p) + len(a) - 1]).float()  # the logits of each answer token
             tgt = torch.tensor(a, device=lg.device)
             nll = -F.log_softmax(lg, -1).gather(1, tgt[:, None]).sum()
             other = lg.scatter(1, tgt[:, None], float("-inf")).max(1).values
