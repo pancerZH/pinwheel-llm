@@ -315,6 +315,8 @@ def main():
         mcfg = replace(mcfg, bidir_until=chat.boundary)
     model = GPT(mcfg).to(device)
     init_weights(model, base["model"], cfg.init, cfg.seed)
+    del base["model"]  # the copy on the GPU (7 GB for a 1.7B in fp32) would otherwise stay for the whole run
+    torch.cuda.empty_cache()
     if cfg.adapter:
         from pinwheel.adapters import attach
 
