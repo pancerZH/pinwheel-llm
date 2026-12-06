@@ -1,6 +1,6 @@
-# Stage 9: Playing 9×9 Minesweeper, 4-Task Coexistence & GradNorm (M9)
+# Stage 9: Playing 9×9 Minesweeper, 4-Task Coexistence, GradNorm & Incremental Replay (M9)
 
-Goal: add Minesweeper to the 50.7M model as its fourth task (imperfect information, 2D deduction and probability-based guesses), verify 4-task regression, and evaluate dynamic GradNorm as a candidate automatic weighting recipe for adding future games.
+Goal: add Minesweeper to the 50.7M model as its fourth task (imperfect information, 2D deduction and probability-based guesses), verify 4-task regression, evaluate dynamic GradNorm as a candidate automatic weighting recipe for adding future games, and test whether a new game can be added to an existing model with a small replay of the old ones instead of retraining every task.
 
 ## Setup
 
@@ -72,3 +72,43 @@ To test whether dynamic weighting could replace manual sweeps when adding future
   2. **Late-stage rebound of solved tasks:** once Cube converges (`u_cube → 0.064`), `min_ratio = 0.05` holds its numerator up so `r^α / u` surges, pulling weight back toward an already-solved task (`w_cube → 0.50` at `α = 1.0`, `0.90` at `α = 0.5`, `1.01` at `α = 0`).
   3. **Implementation changes after the seed-0 run (tested on a fixed trajectory in a unit test):** in `pinwheel/sft.py` (`gradnorm_step`), targets are now normalized so `sum(target_g) == sum(g)` (fixing Jensen bias for `α > 1` that gave both 2048 and Cube `sign = -1` simultaneously and trapped Cube at `min_w`), updates use smooth `tanh(log(target_g / g))` instead of `sign`, and floor projection preserves `sum(w) == gn_sum` exactly.
   4. **Decision:** pause further GradNorm sweeps and continue using fixed `aux_weight = 0.2` for the measured three- and four-task recipes.
+
+## 9e / 9f: Adding Minesweeper Incrementally (Closed)
+
+Full multi-task training gets slower with every game, because each step still trains on a batch of every earlier game. All three runs below start from M2 and take 18,273 steps (wall time includes in-training evaluation):
+
+| Run | Tasks | Hours |
+|---|---|---|
+| `7l-fresh-replay` | English + 2048 | 1.82 |
+| `8b-tri-fresh-w0.2` | + Cube | 2.38 |
+| `9c-quad-fresh` | + Minesweeper | 3.23 |
+
+The cheaper route tested here starts from the existing three-task model and trains the new game with a small replay of the old ones.
+
+- **Recipe (`9e-incremental-from-8b-s0`).**
+  - Base `8b-tri-fresh-w0.2`.
+  - Each step: 256 new Minesweeper decisions (weight 1), 32 replayed 2048 decisions (weight 1), 32 replayed Cube stages (weight 0.2), and `anneal-m2` English replay `8 × 1024` at λ = 0.1.
+  - Full-parameter Muon + AdamW, peak lr 5e-4, 50 warmup steps, linear decay planned over 8,000 steps.
+  - A one-hour wall-clock budget stopped it at step 7,283, before the lr reached zero: 1.86M Minesweeper decisions and 233k of each old game.
+- **Continuation (`9f-continue-9e-s0`).** From 9e's weights with a fresh optimizer, the same streams and data order, and the lr decaying linearly from 9e's final 4.5e-5 to zero over 30 more minutes: 3,637 more steps (0.93M Minesweeper decisions, 116k of each old game), 10,920 in total.
+- **Acceptance thresholds, fixed before the runs** (relative to 9c): Minesweeper ≥ 92.1%, Cube strict ≥ 99.5%, reach 2048 ≥ 88.17%, `val_bpb` ≤ 1.1377, HellaSwag ≥ 27.30%.
+
+Paired against 9c on the same evaluation seeds (± is the 95% interval half-width):
+
+| Benchmark | `9c-quad-fresh` | 9e (1 h) | 9f (1.5 h) | 9f − 9c |
+|---|---|---|---|---|
+| Minesweeper win rate (1,000 games) | 93.10% | 89.80% | 92.40% | −0.70 ± 1.31 pp |
+| Cube strict (1,000 cubes) | 100.00% | 99.90% | 100.00% | 0 discordant pairs |
+| 2048 mean score (1,200 games) | 54,437 | 48,066 | 49,154 | −5,283 ± 2,105 |
+| Reach 2048 | 90.17% | 87.50% | 87.83% | −2.33 ± 2.56 pp |
+| Reach 4096 | 55.33% | 45.25% | 46.42% | **−8.92 ± 3.97 pp** |
+| Reach 8192 | 5.58% | 2.92% | 3.00% | −2.58 ± 1.64 pp |
+| `val_bpb` | 1.1277 | 1.1439 | 1.1398 | +0.0121 |
+| HellaSwag | 28.30% | 28.57% | 28.45% | +0.15 ± 0.58 pp |
+| Thresholds met | — | 2 of 5 | 3 of 5 | |
+
+- **Time.** On top of an existing 8b, 9e + 9f took 1.50 h of training, against 3.23 h for 9c from M2 (−54%).
+- **The new game and the Cube were fine.** 9f's Minesweeper is within noise of 9c, and the Cube kept 1000/1000 with only 233k + 116k replayed stages.
+- **2048's high end was not.** Against `8b-tri-fresh-w0.2`, the model before Minesweeper, 9f's reach-4096 rate fell **10.75 ± 4.04 pp**; the full 9c recipe costs 1.83 ± 4.06 pp. The model still plays 2048 but loses the long games that go past it.
+- **Leakage.** 9f wrote no Minesweeper coordinates in its English continuations (9e: 0.05 per 1k tokens).
+- **Decision.** The fixed small-replay route is closed, and later games ([stage 10](stage-10-othello.md)) keep training every task from M2. Only one replay recipe and one training seed were tested, so the least replay that keeps 2048's high end is still unknown.
