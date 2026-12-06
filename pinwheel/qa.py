@@ -83,15 +83,23 @@ def score_item(it, pred):
     return score(pred, it["answers"])
 
 
+# The decoding cache's budget in elements: 2**18 tokens of the stage-2 model (10 layers x 5 kv heads x 64 dims, keys and
+# values), about 3.4 GB in bf16. A Qwen3 token caches 9 times as much (28 layers x 8 x 128), so it gets 9 times fewer.
+CACHE_ELEMENTS = 2**18 * 2 * 10 * 5 * 64
+
+
 @torch.no_grad()
 def answer_tokens(model, tok, prompts, batch_size=64, max_new_tokens=MAX_ANSWER_TOKENS, temperature=0.0,
-                  generator=None, batch_tokens=2**18):
+                  generator=None, batch_tokens=None):
     """The answer to every prompt (lists of token ids): up to and including <|end|>, or max_new_tokens without it.
 
     Greedy at temperature 0, else sampled. Prompts sorted by length are decoded together while the batch's cache
-    (rows x the longest prompt plus max_new_tokens) stays within batch_tokens; batch_size distinct prompts of one
-    length are prefilled together (GPT.generate_ragged).
+    (rows x the longest prompt plus max_new_tokens) stays within batch_tokens (default: CACHE_ELEMENTS over what one
+    token caches); batch_size distinct prompts of one length are prefilled together (GPT.generate_ragged).
     """
+    if batch_tokens is None:
+        c = model.cfg
+        batch_tokens = CACHE_ELEMENTS // (2 * c.n_layer * c.n_kv_head * c.attn_head_dim())
     device = next(model.parameters()).device
     end = chat_template(tok).end
     order = sorted(range(len(prompts)), key=lambda i: len(prompts[i]))
