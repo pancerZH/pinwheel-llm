@@ -10,7 +10,9 @@ On held-out positions where all four moves are legal (one fixed token layout):
 
 1. Probe: at the label token of each move's block and at the end of each of its four rows, the residual stream
    entering each layer; a probe per place (shared by the four blocks) for "this block's move is the teacher's", its
-   AUROC per block; and at the answer position.
+   AUROC per block at the layer whose probe scores best on held-out training positions; and at the answer position.
+   (Picking the layer by the test AUROC itself, as this script first did, overstates it a little; that figure is
+   kept alongside.)
 2. Readout: per head of layers 5-9, attention from the answer position to the teacher's block (its 16 cells) against
    the other blocks.
 3. Orientation: the 8 symmetries of the square keep the game and the teacher's values (permuted with the moves) but
@@ -53,6 +55,7 @@ def main():
     ap.add_argument("--batch_size", type=int, default=100)
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     ap.add_argument("--out", default="")
+    ap.add_argument("--probe_only", action="store_true", help="stop after the block probes (part 1)")
     args = ap.parse_args()
 
     model, cfg, tok = load_ckpt(args.ckpt, args.device)
@@ -95,23 +98,38 @@ def main():
     report = {"ckpt": args.ckpt, "probe": {}, "answer_probe": [], "attention": {}, "orientation": {}}
     print(f"--- {len(train)} / {len(test)} positions with all four moves legal; teacher's moves {torch.bincount(y_te, minlength=4).tolist()}"
           " (up, down, left, right). Probe AUROC for 'this block's move is the teacher's', per place (rows: the end of"
-          " each of the block's rows) and block, at the best layer (and which) ---")
+          " each of the block's rows) and block, at the layer picked on held-out training positions (and which);"
+          " in brackets the best layer's AUROC picked on the test set itself (optimistic) ---")
+    n_tr = len(y_tr)
     for place in places:
-        best = {m: (0.0, -1) for m in tiles.MOVES}
+        best = {m: (0.0, -1) for m in tiles.MOVES}  # picked on the test set
+        chosen = {m: (-1.0, -1, float("nan")) for m in tiles.MOVES}  # (validation AUROC, layer, test AUROC)
         for l in range(1, L + 1):
             xs = torch.cat([R_tr[:, pidx(place, kk), l] for kk in range(4)]).float().to(args.device)
             ys = torch.cat([(y_tr == kk) for kk in range(4)]).long().to(args.device)
             perm = torch.randperm(len(ys), generator=torch.Generator().manual_seed(0)).to(args.device)
             va, fi = perm[:len(perm) // 10], perm[len(perm) // 10:]
             p = train_probe(xs[fi], ys[fi, None], 2, xs[va], ys[va, None], max_steps=5000)
+            lv = p.logits(xs[va])[:, 0]
+            sv, yv, blk = (lv[:, 1] - lv[:, 0]).cpu(), ys[va].cpu(), (va // n_tr).cpu()  # rows are block-major
             for k, m in enumerate(tiles.MOVES):
                 lg = p.logits(R_te[:, pidx(place, k), l].float().to(args.device))[:, 0]
                 a = auroc((lg[:, 1] - lg[:, 0]).cpu(), y_te == k)
                 if a > best[m][0]:
                     best[m] = (a, l)
-        rowrep = {m: {"auroc": a, "layer": l} for m, (a, l) in best.items()}
+                av = auroc(sv[blk == k], yv[blk == k])
+                if av > chosen[m][0]:
+                    chosen[m] = (av, l, a)
+        rowrep = {m: {"auroc": chosen[m][2], "layer": chosen[m][1], "val_auroc": chosen[m][0],
+                      "auroc_test_picked": best[m][0], "layer_test_picked": best[m][1]} for m in tiles.MOVES}
         report["probe"][place] = rowrep
-        print(f"  {place:6s} " + "  ".join(f"{m} {r['auroc']:.3f} (L{r['layer']})" for m, r in rowrep.items()), flush=True)
+        print(f"  {place:6s} " + "  ".join(f"{m} {r['auroc']:.3f} (L{r['layer']}) [{r['auroc_test_picked']:.3f}]"
+                                           for m, r in rowrep.items()), flush=True)
+    if args.probe_only:
+        if args.out:
+            Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+            Path(args.out).write_text(json.dumps(report, indent=1))
+        return
     for l in range(L + 1):
         xs = R_tr[:, -1, l].float().to(args.device)
         perm = torch.randperm(len(xs), generator=torch.Generator().manual_seed(0)).to(args.device)
