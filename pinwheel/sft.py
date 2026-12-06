@@ -526,6 +526,8 @@ def main():
                     eval_rec[f"{s['tag']}_dev_loss"] = dev_loss(s["dev"], is_aux=True)
             record(step=step + 1, **eval_rec)
 
+    opt = optimizers = None  # their state (twice the weights in fp32 for AdamW) would leave no room for the generation cache
+    torch.cuda.empty_cache()
     with autocast:
         rows = evaluate(model, tok, dev_items, max_new_tokens=cfg.max_new_tokens)
     s = summarize(rows)
