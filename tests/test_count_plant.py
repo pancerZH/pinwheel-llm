@@ -42,3 +42,13 @@ def test_a_disc_seals_each_direction_at_one_length_at_most():
         discs = y[:, len(FWD):].view(64, len(FWD), KMAX)
         assert discs.sum(-1).max() <= 1
         assert y.shape == (64, N_PROBE)
+
+
+def test_the_cell8_wiring_adds_up_each_squares_lines_in_place():
+    rng = random.Random(2)
+    for _ in range(100):
+        me, opp = random_board(rng)
+        y = part_labels(me, opp, "cell8")
+        assert y.shape == (64, 8)
+        for rule, lines in LINES.items():
+            assert torch.equal(y.view(-1) @ wiring(lines, "cell8"), line_count(me, opp, lines)), rule

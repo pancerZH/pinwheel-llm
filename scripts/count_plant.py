@@ -21,7 +21,15 @@ Here the new combination is written by hand on top of the model's own line evide
 No position of a new rule is used: the probes see the normal rule's per-line labels only, and kappa, theta, beta are
 set by hand. The circuit runs as a hook (it reads the residuals of the same forward pass and adds to the last
 position's logits): what fixed-position heads and threshold neurons would compute, not yet compiled into weights.
-Language and the other games are untouched by construction. A probe can read more than the model computes (the base
+Language and the other games are untouched by construction.
+
+Stage 14l, a prefix-LM base (11d: the prompt attends both ways): there every line's legality is computed on the empty
+cell itself (stage 11c: all eight directions read >= 0.99 by L3), so --layout cell8 takes eight cell probes, one per
+line, all at the square's own token, and the wiring adds them up in place (no other token is read). --local L
+also writes inside the model instead of on the logits: at the residual entering block L, on each empty cell's
+token, minus c (1 - allowed) u, where allowed comes from cell8 probes on that same residual and u is the mean
+residual of a legal empty cell minus that of an illegal one there. That is a function of one token's own residual,
+what MLP neurons can compute, and the model's own heads carry it to the answer: no attention is written. A probe can read more than the model computes (the base
 model, which never saw Othello, reads the board too: ml/interp-method-null-checks), so the probes and the circuit's
 counts are also fitted on the base model (--no_play) as a null. Controls:
 
@@ -33,6 +41,7 @@ counts are also fitted on the base model (--no_play) as a null. Controls:
 
 import argparse
 import copy
+import dataclasses
 import itertools
 import json
 import sys
@@ -42,7 +51,7 @@ from pathlib import Path
 import torch
 
 from pinwheel.interp.common import auroc, load_ckpt, prompts
-from pinwheel.interp.hooks import capture
+from pinwheel.interp.hooks import capture, hook
 from pinwheel.interp.othello import DIRS, NAMES, boards, cell_labels, cell_pos
 from pinwheel.interp.skill import OthelloSet, othello_scores
 from pinwheel.qa import QA_DIR, load_set
@@ -65,10 +74,34 @@ def opposite(d):
     return NAMES[DIRS.index((-dr, -dc))]
 
 
-def part_labels(me, opp):
-    """(64, N_PROBE): what each probe should read at each square's token. Probe j < 4: the square is empty and legal
-    through FWD[j]; probe 4 + j KMAX + k - 1: the square holds an own disc whose run of k opponent discs towards
-    FWD[j] ends at an empty cell."""
+def n_parts(layout):
+    return 8 if layout == "cell8" else N_PROBE
+
+
+def part_names(layout):
+    if layout == "cell8":
+        return [f"cell/{d}" for d in NAMES]
+    return [f"cell/{d}" for d in FWD] + [f"disc/{d}/{k}" for d in FWD for k in range(1, KMAX + 1)]
+
+
+def groups(layout):
+    """[(the parts' columns, the token type: 0 empty cell, 1 own disc)]: one classifier each in --probe scoped /
+    typed (a cell: legal or not; a disc: which run length it seals, or none)."""
+    if layout == "cell8":
+        return [([j], 0) for j in range(8)]
+    disc = [list(range(len(FWD) + j * KMAX, len(FWD) + (j + 1) * KMAX)) for j in range(len(FWD))]
+    return [([j], 0) for j in range(len(FWD))] + [(cols, 1) for cols in disc]
+
+
+def part_labels(me, opp, layout="fwd"):
+    """(64, n_parts): what each probe should read at each square's token. fwd: probe j < 4: the square is empty and
+    legal through FWD[j]; probe 4 + j KMAX + k - 1: the square holds an own disc whose run of k opponent discs
+    towards FWD[j] ends at an empty cell. cell8: probe j: the square is empty and legal through NAMES[j]."""
+    if layout == "cell8":
+        y = torch.zeros(64, 8)
+        for s, _adj, leg in cell_labels(me, opp):
+            y[s] = torch.tensor(leg, dtype=torch.float)
+        return y
     y = torch.zeros(64, N_PROBE)
     occ = me | opp
     for s in range(64):
@@ -88,10 +121,15 @@ def part_labels(me, opp):
     return y
 
 
-def part_scope(me, opp):
-    """(64, N_PROBE) bool: the tokens where a probe's question is not settled by the token alone (stage 11's
+def part_scope(me, opp, layout="fwd"):
+    """(64, n_parts) bool: the tokens where a probe's question is not settled by the token alone (stage 11's
     convention): an empty cell (cell probes) or an own disc (disc probes) whose next cell in that direction is an
     opponent disc."""
+    if layout == "cell8":
+        m = torch.zeros(64, 8, dtype=torch.bool)
+        for s, adj, _leg in cell_labels(me, opp):
+            m[s] = torch.tensor(adj)
+        return m
     m = torch.zeros(64, N_PROBE, dtype=torch.bool)
     for s in range(64):
         r, c = divmod(s, 8)
@@ -112,8 +150,14 @@ def token_types(me, opp):
     return torch.tensor([[not (me | opp) >> s & 1, bool(me >> s & 1)] for s in range(64)])
 
 
-def wiring(lines):
-    """(64 N_PROBE, 64): which probe at which square counts towards each square's lines, for the lines named."""
+def wiring(lines, layout="fwd"):
+    """(64 n_parts, 64): which probe at which square counts towards each square's lines, for the lines named."""
+    if layout == "cell8":  # every line at the square's own token
+        W = torch.zeros(64, 8, 64)
+        for s in range(64):
+            for j, d in enumerate(NAMES):
+                W[s, j, s] = float(d in lines)
+        return W.view(64 * 8, 64)
     W = torch.zeros(64, N_PROBE, 64)
     for s in range(64):
         r, c = divmod(s, 8)
@@ -148,7 +192,7 @@ def board_resid(model, x, layers=LAYERS, batch_size=250):
     return torch.cat(out)
 
 
-def fit_probes(H, Y, S, n_val, l2=1e-5):
+def fit_probes(H, Y, S, n_val, l2=1e-5, layers=LAYERS):
     """Logistic regressions on every layer (standardized inputs, L-BFGS); each probe keeps the layer with the lowest
     held-out loss. Returns {layer (n,), w (n, D), b (n,)} in the raw residual's units and the held-out table (AUROC
     over every board token, and over the tokens in scope S)."""
@@ -157,7 +201,7 @@ def fit_probes(H, Y, S, n_val, l2=1e-5):
     sva = S[n:].reshape(-1, K).cuda()
     bce = torch.nn.functional.binary_cross_entropy_with_logits
     fits, table = [], {}
-    for li, l in enumerate(LAYERS):
+    for li, l in enumerate(layers):
         X = H[:n, :, li].reshape(-1, D).cuda().float()
         mu, sd = X.mean(0), X.std(0) + 1e-4
         X = (X - mu) / sd
@@ -184,9 +228,9 @@ def fit_probes(H, Y, S, n_val, l2=1e-5):
                                "n_scope": int(m.sum())}
             fits.append(((w / sd[:, None]).T.detach(), (b - (mu / sd) @ w).detach()))
         del X, Xv
-    best = [min(LAYERS, key=lambda l: table[l, j]["loss"]) for j in range(K)]
-    w = torch.stack([fits[LAYERS.index(l)][0][j] for j, l in enumerate(best)])
-    b = torch.stack([fits[LAYERS.index(l)][1][j] for j, l in enumerate(best)])
+    best = [min(layers, key=lambda l: table[l, j]["loss"]) for j in range(K)]
+    w = torch.stack([fits[layers.index(l)][0][j] for j, l in enumerate(best)])
+    b = torch.stack([fits[layers.index(l)][1][j] for j, l in enumerate(best)])
     return {"layer": torch.tensor(best), "w": w, "b": b}, table
 
 
@@ -210,7 +254,7 @@ def fit_softmax(X, y, Xv, n_cls, l2=1e-5):
         return (w / sd[:, None]).detach(), (b - (mu / sd) @ w).detach(), torch.softmax(Xv @ w + b, -1)
 
 
-def fit_scoped(H, Y, S, n_val, T=None):
+def fit_scoped(H, Y, S, n_val, T=None, layout="fwd"):
     """--probe scoped (stage 14k): per side and direction, a gate "the token is in scope" (part_scope: a linear probe
     on one layer, as fit_probes) times a classifier over the tokens in scope only, on every layer at once (H: (N, 64,
     len(ALL), D)): cell: not legal / legal; disc: not sealing / sealing a run of k = 1..6. The binary probes of 14h
@@ -218,24 +262,18 @@ def fit_scoped(H, Y, S, n_val, T=None):
     --probe typed (T: token_types, (N, 64, 2)): the gate is the token's type instead (empty cell, own disc), and the
     classifier sees every token of that type: the scope gate missed 11% of the own discs next to an opponent disc up
     and to the right."""
-    n = len(H) - n_val
-    cols = list(range(len(FWD))) + [len(FWD) + j * KMAX for j in range(len(FWD))]  # the gate's column, cell then disc
-    G = S[..., cols] if T is None else T
+    n, gs = len(H) - n_val, groups(layout)
+    G = S[..., [cols[0] for cols, _ in gs]] if T is None else T
     gate, _ = fit_probes(H[:, :, [ALL.index(l) for l in LAYERS]], G.float(), torch.ones_like(G), n_val)
     cls = []
-    for i, col in enumerate(cols):
-        j = i % len(FWD)
-        sc = S[..., col] if T is None else T[..., int(i >= len(FWD))]
-        if i < len(FWD):
-            y = Y[..., j].long()
-        else:
-            z = Y[..., len(FWD) + j * KMAX : len(FWD) + (j + 1) * KMAX]
-            y = torch.where(z.sum(-1) > 0, z.argmax(-1) + 1, 0)
-        n_cls = 2 if i < len(FWD) else KMAX + 1
+    for cols, kind in gs:
+        sc = S[..., cols[0]] if T is None else T[..., kind]
+        z = Y[..., cols]
+        y = torch.where(z.sum(-1) > 0, z.argmax(-1) + 1, 0)
         w, b, _ = fit_softmax(H[:n][sc[:n]].flatten(1).float().cuda(), y[:n][sc[:n]].cuda(),
-                              H[n:][sc[n:]].flatten(1).float().cuda(), n_cls)
+                              H[n:][sc[n:]].flatten(1).float().cuda(), len(cols) + 1)
         cls.append((w, b))
-    return {"kind": "scoped", "gate": gate, "cls": cls}  # the gate has 8 outputs (scope) or 2 (type)
+    return {"kind": "scoped", "layout": layout, "gate": gate, "cls": cls}  # the gate: one output per group or per type
 
 
 def probe_layers(probes):
@@ -243,7 +281,7 @@ def probe_layers(probes):
 
 
 def parts(probes, Hb):
-    """P (B, 64, N_PROBE): what each probe reads at each board token, from {layer: (B, 64, D)}."""
+    """P (B, 64, n_parts): what each probe reads at each board token, from {layer: (B, 64, D)}."""
     B = next(iter(Hb.values())).size(0)
     if probes.get("kind") != "scoped":
         Z = torch.empty(B, 64, len(probes["b"]), device="cuda")
@@ -251,17 +289,13 @@ def parts(probes, Hb):
             idx = (probes["layer"] == l).nonzero()[:, 0].cuda()
             Z[:, :, idx] = Hb[l].float() @ probes["w"][idx].T + probes["b"][idx]
         return torch.sigmoid(Z)
-    gate = parts(probes["gate"], Hb)  # (B, 64, 8): per side and direction, or (B, 64, 2): per side
+    gate = parts(probes["gate"], Hb)  # (B, 64, groups): the scope per group, or (B, 64, 2): the token's type
     X = torch.cat([Hb[l].float() for l in ALL], -1)
-    P = torch.empty(B, 64, N_PROBE, device="cuda")
-    for i, (w, b) in enumerate(probes["cls"]):
-        gi = i if gate.size(-1) > 2 else int(i >= len(FWD))
-        p = torch.softmax(X @ w + b, -1) * gate[..., gi : gi + 1]
-        j = i % len(FWD)
-        if i < len(FWD):
-            P[..., j] = p[..., 1]
-        else:
-            P[..., len(FWD) + j * KMAX : len(FWD) + (j + 1) * KMAX] = p[..., 1:]
+    layout = probes.get("layout", "fwd")
+    P = torch.empty(B, 64, n_parts(layout), device="cuda")
+    for i, ((cols, kind), (w, b)) in enumerate(zip(groups(layout), probes["cls"])):
+        gi = kind if gate.size(-1) == 2 else i
+        P[..., cols] = (torch.softmax(X @ w + b, -1) * gate[..., gi : gi + 1])[..., 1:]
     return P
 
 
@@ -273,7 +307,7 @@ def probe_g(probes, rs, W):
 
 def to_device(probes, dev):
     if isinstance(probes, dict):
-        return {k: v if k in ("layer", "kind") else to_device(v, dev) for k, v in probes.items()}
+        return {k: v if k in ("layer", "kind", "layout") else to_device(v, dev) for k, v in probes.items()}
     if isinstance(probes, (list, tuple)):
         return type(probes)(to_device(v, dev) for v in probes)
     return probes.to(dev)
@@ -282,16 +316,19 @@ def to_device(probes, dev):
 class Planted(torch.nn.Module):
     """The model with the circuit's write on its answer logits; set .cfg = None to score the model as it is."""
 
-    def __init__(self, model, probes, T, col_ids, row_ids):
+    def __init__(self, model, probes, T, col_ids, row_ids, empty_id=None):
         super().__init__()
-        self.model, self.probes, self.T = model, probes, T
+        self.model, self.probes, self.T, self.empty_id = model, probes, T, empty_id
         self.col_ids, self.row_ids = torch.tensor(col_ids).cuda(), torch.tensor(row_ids).cuda()
-        self.cfg = None  # {W, theta, kappa, beta, oracle_g (N, 64) or None, perm (N, 64) or None}
+        self.cfg = None  # {W, theta, kappa, beta, oracle_g (N, 64) or None, perm (N, 64) or None}; with --local
+        # {local: the layer, c, u (D,), probes: cell8 probes on that layer, W, theta, kappa, oracle_g}
 
     def forward(self, x, last=True):
         cfg, B = self.cfg, x.size(0)
         if cfg is None:
             return self.model(x, last=True)
+        if "local" in cfg:
+            return self.local(x, cfg)
         layers = probe_layers(self.probes)
         with capture(self.model, "resid", layers) as rs:
             logits = self.model(x, last=True).float()
@@ -306,6 +343,24 @@ class Planted(torch.nn.Module):
             c = (x[:, -1:] == self.col_ids).float().argmax(-1)
             logits[:, -1, self.row_ids] += cfg["beta"] * (a[torch.arange(B, device=x.device), :, c] - 1)
         return logits
+
+    def local(self, x, cfg):
+        """--local: minus c (1 - allowed) u on the empty cells' tokens, in the residual entering block cfg["local"];
+        allowed from that residual alone (or the true counts); the logits come out of the model as they are."""
+        empty = (x[:, POS] == self.empty_id).float()
+
+        def fn(h):
+            if cfg["oracle_g"] is not None:
+                g = cfg["oracle_g"]
+            else:
+                g = parts(cfg["probes"], {cfg["local"]: h[:, POS]}).reshape(len(h), -1) @ cfg["W"]
+            a = torch.sigmoid(cfg["kappa"] * (g - cfg["theta"]))
+            h = h.clone()
+            h[:, POS] -= (cfg["c"] * (1 - a) * empty)[..., None].to(h.dtype) * cfg["u"].to(h.dtype)
+            return h
+
+        with hook(self.model, "resid", cfg["local"], fn):
+            return self.model(x, last=True)
 
 
 def probe_items(n, start=100_000, stride=10):
@@ -328,29 +383,55 @@ def main():
     ap.add_argument("--no_play", action="store_true", help="only the probes and the circuit's counts")
     ap.add_argument("--probe", choices=("binary", "scoped", "typed"), default="binary",
                     help="binary: 14h's probes; scoped / typed: 14k's gate times classifier on every layer")
+    ap.add_argument("--layout", choices=("fwd", "cell8"), default="fwd",
+                    help="fwd: a causal model's parts (cells and sealing discs); cell8: all eight lines at the cell")
+    ap.add_argument("--local", default="", help="comma-separated layers: also the cell-local write there (cell8)")
+    ap.add_argument("--local_c", default="1,3", help="its strengths c")
+    ap.add_argument("--bidir_until", type=int, default=None,
+                    help="make the model a prefix LM through this token (the null base, 12c-m2-prefix-300m: 2)")
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
     torch.set_float32_matmul_precision("high")
     t0 = time.time()
     model, _mcfg, tok = load_ckpt(args.ckpt, "cuda")
+    if args.bidir_until is not None:
+        model.cfg = dataclasses.replace(model.cfg, bidir_until=args.bidir_until)
+    print(f"prefix LM through token {model.cfg.bidir_until}" if model.cfg.bidir_until >= 0 else "causal", flush=True)
+    local = [int(l) for l in args.local.split(",") if l]
+    local_cs = [float(c) for c in args.local_c.split(",")]
+    assert not local or args.layout == "cell8", "the local write needs every line at the cell"
 
     items = probe_items(args.n_probe)
     bb = boards(items)
-    layers = LAYERS if args.probe == "binary" else ALL
-    H = board_resid(model, prompts(tok, items), layers)
-    Y = torch.stack([part_labels(me, opp) for me, opp in bb])
-    S = torch.stack([part_scope(me, opp) for me, opp in bb])
+    layers = sorted(set(LAYERS) | set(local)) if args.probe == "binary" else list(ALL)
+    xp = prompts(tok, items)
+    H = board_resid(model, xp, layers)
+    Y = torch.stack([part_labels(me, opp, args.layout) for me, opp in bb])
+    S = torch.stack([part_scope(me, opp, args.layout) for me, opp in bb])
+    TT = torch.stack([token_types(me, opp) for me, opp in bb])
+    empty_id = int(xp[0, POS[int(TT[0, :, 0].nonzero()[0, 0])]])
+    assert (xp[:50, POS][TT[:50, :, 0]] == empty_id).all(), "one token for an empty square"
     if args.probe == "binary":
-        probes = fit_probes(H, Y, S, args.n_val)[0]
+        probes = fit_probes(H[:, :, [layers.index(l) for l in LAYERS]], Y, S, args.n_val)[0]
+        probes["layout"] = args.layout
     else:
-        T = torch.stack([token_types(me, opp) for me, opp in bb]) if args.probe == "typed" else None
-        probes = fit_scoped(H, Y, S, args.n_val, T)
+        probes = fit_scoped(H, Y, S, args.n_val, TT if args.probe == "typed" else None, args.layout)
     n = len(H) - args.n_val
+    local_probes, us = {}, {}
+    legal = Y.any(-1) & TT[..., 0] if args.layout == "cell8" else None
+    for L in local:  # cell8 probes on that one layer, and u: a legal empty cell's mean residual minus an illegal one's
+        li = layers.index(L)
+        local_probes[L] = {**fit_probes(H[:, :, [li]], Y, S, args.n_val, layers=(L,))[0], "layout": "cell8"}
+        Hl = H[:n, :, li].float()
+        us[L] = (Hl[legal[:n]].mean(0) - Hl[~legal[:n] & TT[:n, :, 0]].mean(0)).cuda()
+        print(f"local write at L{L}: |u| {us[L].norm():.2f}, mean |resid| at a cell "
+              f"{Hl[TT[:n, :, 0]].norm(dim=-1).mean():.2f}", flush=True)
+        del Hl
     with torch.no_grad():  # every probe's held-out reading, the same way for both kinds
         Pv = torch.cat([parts(probes, {l: H[i : i + 250, :, layers.index(l)].cuda() for l in probe_layers(probes)})
                         for i in range(n, len(H), 250)]).cpu()
     del H
-    names = [f"cell/{d}" for d in FWD] + [f"disc/{d}/{k}" for d in FWD for k in range(1, KMAX + 1)]
+    names = part_names(args.layout)
     probe_rows = {}
     for j, name in enumerate(names):
         y, m, p = Y[n:, :, j], S[n:, :, j], Pv[..., j]
@@ -367,7 +448,7 @@ def main():
     Path(args.out).parent.mkdir(parents=True, exist_ok=True)
     torch.save(to_device(probes, "cpu"), Path(args.out).with_suffix(".probes.pt"))
 
-    Ws = {rule: wiring(lines).cuda() for rule, lines in LINES.items()}
+    Ws = {rule: wiring(lines, args.layout).cuda() for rule, lines in LINES.items()}
     results = {"args": vars(args), "probes": probe_rows, "rows": {}, "circuit": {}}
     gen = torch.Generator().manual_seed(0)
     for rule in args.rules.split(","):
@@ -377,29 +458,32 @@ def main():
         new, other = zip(*(rule_sets(me, opp, rule) for me, opp in eb))
         to_mask = lambda sets: torch.tensor([[s in ss for s in range(64)] for ss in sets])  # noqa: E731
         sets = {"h": to_mask(new), "other": to_mask(other), "normal": data.legal.clone()}
-        planted = Planted(model, probes, data.x.size(1), data.col_ids, data.row_ids)
+        planted = Planted(model, probes, data.x.size(1), data.col_ids, data.row_ids, empty_id)
 
         # the circuit's counts on the eval boards, before any behavior
-        with (capture(model, "resid", probe_layers(probes)) as rs, torch.no_grad(),
+        with (capture(model, "resid", sorted(set(probe_layers(probes)) | set(local))) as rs, torch.no_grad(),
               torch.autocast("cuda", dtype=torch.bfloat16)):
             model(data.x.cuda(), last=True)
         rsd = {l: v[0] for l, v in rs.items()}
-        part_y = torch.stack([part_labels(me, opp) for me, opp in eb]).cuda()
+        part_y = torch.stack([part_labels(me, opp, args.layout) for me, opp in eb]).cuda()
         for crule in sorted({rule, "normal"}):
             true = torch.stack([line_count(me, opp, LINES[crule]) for me, opp in eb]).cuda()
             oracle = part_y.reshape(len(ev), -1) @ Ws[crule]
             assert torch.equal(oracle, true), "the wiring adds up each square's lines"
-            g = probe_g(probes, rsd, Ws[crule])
             legal = sets["normal"].cuda()
             hit = legal if crule != "normal" else torch.ones_like(legal)  # normal: legal against every other square
             pos = true[hit] > THETA[crule]
-            results["circuit"][f"{rule}/{crule}"] = {
-                "auroc": auroc(g[hit].cpu(), pos.cpu()),
-                "acc": ((g[hit] > THETA[crule]) == pos).float().mean().item(),
-                "mean_g_by_count": {int(c): g[legal & (true == c)].mean().item() for c in true[legal].unique().tolist()},
-                "one_below_half": (g[legal & (true == 1)] < 0.5).float().mean().item(),
-            }
-            print(f"circuit on {rule} eval, {crule} lines: {results['circuit'][f'{rule}/{crule}']}", flush=True)
+            for tag, pr in [("", probes)] + [(f"@L{L}", local_probes[L]) for L in local]:
+                g = probe_g(pr, rsd, Ws[crule])
+                results["circuit"][f"{rule}/{crule}{tag}"] = {
+                    "auroc": auroc(g[hit].cpu(), pos.cpu()),
+                    "acc": ((g[hit] > THETA[crule]) == pos).float().mean().item(),
+                    "mean_g_by_count": {int(c): g[legal & (true == c)].mean().item()
+                                        for c in true[legal].unique().tolist()},
+                    "one_below_half": (g[legal & (true == 1)] < 0.5).float().mean().item(),
+                }
+                print(f"circuit on {rule} eval, {crule} lines{tag}: {results['circuit'][f'{rule}/{crule}{tag}']}",
+                      flush=True)
         oracle_g = {crule: part_y.reshape(len(ev), -1) @ Ws[crule] for crule in LINES}
         empty = ~torch.tensor([[bool((me | opp) >> s & 1) for s in range(64)] for me, opp in eb])
         perm = torch.arange(64).repeat(len(ev), 1)
@@ -413,10 +497,21 @@ def main():
         variants += [(f"{crule}@probe-b{b:g}", dict(rule=crule, beta=b)) for b in map(float, args.betas.split(","))]
         variants += [(f"{crule}@oracle", dict(rule=crule, beta=args.beta, oracle=True)),
                      (f"{crule}@shuffled", dict(rule=crule, beta=args.beta, shuffle=True))]
+        for L in local:
+            for c in local_cs:
+                variants += [(f"{crule}@local{L}-c{c:g}", dict(rule=crule, local=L, c=c)),
+                             (f"{crule}@local{L}-c{c:g}-oracle", dict(rule=crule, local=L, c=c, oracle=True))]
+            variants.append((f"normal@local{L}-c{max(local_cs):g}", dict(rule="normal", local=L, c=max(local_cs))))
         for name, v in [] if args.no_play else variants:
-            planted.cfg = None if v is None else {
-                "W": Ws[v["rule"]], "theta": THETA[v["rule"]], "kappa": args.kappa, "beta": v["beta"],
-                "oracle_g": oracle_g[v["rule"]] if v.get("oracle") else None, "perm": perm if v.get("shuffle") else None}
+            og = oracle_g[v["rule"]] if v is not None and v.get("oracle") else None
+            if v is None:
+                planted.cfg = None
+            elif "local" in v:
+                planted.cfg = {"local": v["local"], "c": v["c"], "u": us[v["local"]], "probes": local_probes[v["local"]],
+                               "W": Ws[v["rule"]], "theta": THETA[v["rule"]], "kappa": args.kappa, "oracle_g": og}
+            else:
+                planted.cfg = {"W": Ws[v["rule"]], "theta": THETA[v["rule"]], "kappa": args.kappa, "beta": v["beta"],
+                               "oracle_g": og, "perm": perm if v.get("shuffle") else None}
             r = {}
             for key, legal in sets.items():
                 d = copy.copy(data)
@@ -427,7 +522,7 @@ def main():
                     r.update(em=s["em"], logp=s["logp"], malformed=s["malformed"])
             r["share_h"] = r["mass_h"] / max(r["mass_normal"], 1e-9)
             results["rows"][f"{rule}/{name}"] = r
-            print(f"{rule:3s} {name:18s} new-rule legal {r['rate_h']:.3f} (mass {r['mass_h']:.3f}, share of legal mass "
+            print(f"{rule:3s} {name:24s} new-rule legal {r['rate_h']:.3f} (mass {r['mass_h']:.3f}, share of legal mass "
                   f"{r['share_h']:.3f})  normal-only {r['rate_other']:.3f}  normal-legal {r['rate_normal']:.3f}  "
                   f"em {r['em']:.3f}  malformed {r['malformed']:.3f}   [{time.time() - t0:.0f}s]", flush=True)
     Path(args.out).write_text(json.dumps(results, indent=1))

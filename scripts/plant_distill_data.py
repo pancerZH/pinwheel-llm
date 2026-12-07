@@ -42,7 +42,7 @@ def main():
     probes = to_device(torch.load(args.probes), "cuda")
     pre = PREFIX[args.rule]
     items = load_set(f"{pre}-train-16384")[: int(max(sizes) * 1.05) + 64]
-    cfg = {"W": wiring(LINES[args.rule]).cuda(), "theta": THETA[args.rule], "kappa": args.kappa, "beta": args.beta,
+    cfg = {"W": wiring(LINES[args.rule], probes.get("layout", "fwd")).cuda(), "theta": THETA[args.rule], "kappa": args.kappa, "beta": args.beta,
            "oracle_g": None, "perm": None}
     greedy = []
     for i in range(0, len(items), args.chunk):
