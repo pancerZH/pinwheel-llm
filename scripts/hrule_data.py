@@ -6,6 +6,10 @@ answer is the best square legal by the new rule, by the engine's search scores.
          diagonal lines no longer count
     two  (14f, othello-tworule-*) a move is legal if it outflanks along at least two of the eight lines; a move that
          outflanks along one line only is no longer legal
+    v    (14i, othello-vrule-*) a move is legal if it outflanks along its own column (up or down)
+    three  (14i, othello-threerule-*) a move is legal if it outflanks along at least three lines
+
+With --eval_only only the held-out sets are written (stage 14i scores hand-written circuits, nothing is trained).
 
 Training sets of N positions are nested (the smaller a prefix of the larger), drawn from the first 100k lines of
 othello-canon-train-120k (seed 0); -alt1 and -alt2 sets of 16 and 64 positions come from the kept positions right
@@ -28,15 +32,18 @@ from pinwheel.qa import QA_DIR
 SIZES = (16, 64, 256, 1024, 4096, 16384)
 ALT = (16, 64)  # alt k: the n kept positions from max(SIZES) + 64 (k - 1) on
 H = [NAMES.index("left"), NAMES.index("right")]
+V = [NAMES.index("up"), NAMES.index("down")]
 DEPTH, EXACT = 4, 10
-PREFIX = {"h": "othello-hrule", "two": "othello-tworule"}
+PREFIX = {"h": "othello-hrule", "two": "othello-tworule", "v": "othello-vrule", "three": "othello-threerule"}
 
 
 def rule_sets(me, opp, rule):
     """The squares legal by the rule, and the squares legal by the normal rule only."""
     new, other = set(), set()
     for s, _adj, leg in cell_labels(me, opp):
-        if any(leg[d] for d in H) if rule == "h" else sum(leg) >= 2:
+        ok = {"h": lambda: any(leg[d] for d in H), "v": lambda: any(leg[d] for d in V),
+              "two": lambda: sum(leg) >= 2, "three": lambda: sum(leg) >= 3}[rule]()
+        if ok:
             new.add(s)
         elif any(leg):
             other.add(s)
@@ -70,22 +77,27 @@ def write(name, items):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--rule", choices=sorted(PREFIX), default="h")
-    rule = ap.parse_args().rule
+    ap.add_argument("--eval_only", action="store_true")
+    args = ap.parse_args()
+    rule = args.rule
     with open(QA_DIR / "othello-canon-train-120k.jsonl") as f:
         pool = [json.loads(next(f)) for _ in range(100_000)]
     random.Random(0).shuffle(pool)
     with open(QA_DIR / "othello-canon-dev.jsonl") as f:
         dev = [json.loads(line) for line in f]
     n_train = max(SIZES) + 64 * (len(ALT) - 1) + max(ALT)
+    pre = PREFIX[rule]
     with Pool(14) as p:
         k = partial(keep, rule=rule)
-        train = [it for it, ok in zip(pool, p.map(k, pool, chunksize=256)) if ok][:n_train]
-        dev = [it for it, ok in zip(dev, p.map(k, dev, chunksize=256)) if ok][:2200]
         r = partial(relabel, rule=rule)
+        dev = [it for it, ok in zip(dev, p.map(k, dev, chunksize=256)) if ok][:2200]
+        if args.eval_only:
+            write(f"{pre}-eval1000", p.map(r, dev[:1000], chunksize=64))
+            return
+        train = [it for it, ok in zip(pool, p.map(k, pool, chunksize=256)) if ok][:n_train]
         train = p.map(r, train, chunksize=64)
         dev = p.map(r, dev, chunksize=64)
     assert len(train) == n_train and len(dev) == 2200, (len(train), len(dev))
-    pre = PREFIX[rule]
     for n in SIZES:
         write(f"{pre}-train-{n}", train[:n])
     for n in ALT:

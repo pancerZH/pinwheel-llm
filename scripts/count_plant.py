@@ -13,7 +13,8 @@ Here the new combination is written by hand on top of the model's own line evide
            positional pattern would read them): g(s) ~ the number of lines through s.
   rule     allowed(s) = sigmoid(kappa (g(s) - theta)): theta = 1.5 for the two-line rule, 0.5 for the normal rule (a
            sanity check: the circuit must then leave the play as it is); for the horizontal rule (14d) g adds up the
-           row's two lines only, theta = 0.5.
+           row's two lines only, theta = 0.5. Stage 14i adds rules on the same parts: the vertical rule (the column's
+           two lines, theta = 0.5) and the three-line rule (theta = 2.5).
   write    beta (allowed - 1) on the answer logits: at the column step on each column's token (its best square), at
            the row step on each row's token (that square of the asked column).
 
@@ -54,8 +55,8 @@ KMAX = 6  # the longest run of opponent discs on an 8 x 8 board
 N_PROBE = len(FWD) * (1 + KMAX)
 LAYERS = (2, 4, 6, 8, 10)  # the residual entering block l (10: leaving the last)
 POS = [cell_pos(s) for s in range(64)]
-LINES = {"two": NAMES, "normal": NAMES, "h": ["left", "right"]}
-THETA = {"two": 1.5, "normal": 0.5, "h": 0.5}
+LINES = {"two": NAMES, "three": NAMES, "normal": NAMES, "h": ["left", "right"], "v": ["up", "down"]}
+THETA = {"two": 1.5, "three": 2.5, "normal": 0.5, "h": 0.5, "v": 0.5}
 
 
 def opposite(d):
@@ -238,6 +239,7 @@ def main():
     ap.add_argument("--kappa", type=float, default=8.0)
     ap.add_argument("--betas", default="1,3,10,30")
     ap.add_argument("--beta", type=float, default=10.0, help="for the controls and the sanity check")
+    ap.add_argument("--rules", default="two,h", help="comma-separated, from " + ",".join(sorted(PREFIX)))
     ap.add_argument("--no_play", action="store_true", help="only the probes and the circuit's counts")
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
@@ -266,7 +268,7 @@ def main():
     Ws = {rule: wiring(lines).cuda() for rule, lines in LINES.items()}
     results = {"args": vars(args), "probes": probe_rows, "rows": {}, "circuit": {}}
     gen = torch.Generator().manual_seed(0)
-    for rule in ("two", "h"):
+    for rule in args.rules.split(","):
         ev = load_set(f"{PREFIX[rule]}-eval1000")
         data = OthelloSet(tok, ev)
         eb = boards(ev)
@@ -303,7 +305,7 @@ def main():
             perm[i, e] = e[torch.randperm(len(e), generator=gen)]
         perm = perm.cuda()
 
-        crule = rule if rule == "h" else "two"
+        crule = rule
         variants = [("none", None), ("normal@probe", dict(rule="normal", beta=args.beta))]
         variants += [(f"{crule}@probe-b{b:g}", dict(rule=crule, beta=b)) for b in map(float, args.betas.split(","))]
         variants += [(f"{crule}@oracle", dict(rule=crule, beta=args.beta, oracle=True)),
