@@ -164,6 +164,7 @@ def main():
     ap.add_argument("--cell_neurons", default="runs/interp/cell-legality-10e.pt")
     ap.add_argument("--disc_neurons", default="runs/interp/seal-side-10e.pt")
     ap.add_argument("--game_items", type=int, default=300)
+    ap.add_argument("--question", default="", help="ask the held-out positions this instead (a compiled rule's cue)")
     ap.add_argument("--text_tokens", type=int, default=262144)
     ap.add_argument("--data_dir", default="data/tok8192/fineweb-edu")
     ap.add_argument("--out", required=True)
@@ -177,6 +178,8 @@ def main():
     L, F = mcfg.n_layer, mcfg.d_ff
     pre = PREFIX[args.rule]
     items = load_set(f"{pre}-eval1000")
+    if args.question:
+        items = [{**it, "question": args.question} for it in items]
     data = OthelloSet(tok, items)
     hl, other = zip(*(rule_sets(me, opp, args.rule) for me, opp in boards(items)))
     to_mask = lambda sets: torch.tensor([[s in ss for s in range(64)] for ss in sets])  # noqa: E731
