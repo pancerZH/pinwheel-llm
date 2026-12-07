@@ -32,6 +32,11 @@ Stage 14n's fixes, still from ordinary positions only:
                   weights, e varies 11% across the empty cells (0.88 at a legal cell of one line), and that, not
                   depth, is what separated the compiled rule from the hook; fitted on the cells alone it varies 4%
                   (but is 0.77 elsewhere)
+  --mine M        hard negatives, found by e itself rather than named: after the fit, every token of the other tasks
+                  where |e| > --mine_at (0.2) is added again, to weigh M, and e is refitted (twice, the sets growing),
+                  which needs no list of what to avoid beyond the data to keep: it finds "#" itself. Stage 14r:
+                  the compiled rules' writes on Minesweeper sat on its unopened cells ("#", e about 0.4: an empty cell
+                  to the readout), and --cell_weight raised e there
   --plus P       also P windows of text around a "+" token, the board's empty cell (about one text token in 14,000,
                   so plain text windows hardly contain one): without them e fired on the "+" of "C++" or "n+1"
   --two_layer B1  each line first gets its own step, in block B1's MLP: two neurons per line, on a linear readout of
@@ -152,6 +157,8 @@ def main():
     ap.add_argument("--plus", type=int, default=0, help="text windows with a + token, as negatives too")
     ap.add_argument("--calibrate", action="store_true")
     ap.add_argument("--cell_weight", type=float, default=1.0, help="the empty cells' weight in e's fit")
+    ap.add_argument("--mine", type=float, default=0.0, help="> 1: refit e with its hard negatives weighing this")
+    ap.add_argument("--mine_at", type=float, default=0.2, help="a hard negative: |e| above this")
     ap.add_argument("--edges", type=float, default=0.0,
                     help="> 0: the step's edges at quantiles of g / e instead (see the docstring)")
     ap.add_argument("--two_layer", type=int, default=-1, help="the block of the per-line steps (< --block)")
@@ -219,7 +226,21 @@ def main():
         if args.cell_weight > 1:  # the empty cells once more, so that they weigh cell_weight in all
             Xe, a = X[:n][is_cell[:n]], (args.cell_weight - 1) ** 0.5
             pairs.append((Xe * a, torch.full((len(Xe), 1), a)))
-        return ridge(pairs)[:, 0], {k: v[nfit[k] :].reshape(-1, v.size(-1)).cuda().float() for k, v in NX.items()}
+        w = ridge(pairs)[:, 0]
+        if args.mine > 1:  # hard negatives, found by e itself: the other tasks' tokens it still takes for cells
+            hard = {k: torch.zeros(nfit[k] * v.size(1), dtype=torch.bool) for k, v in NX.items()}
+            for r in range(2):
+                for k, v in NX.items():
+                    vf = v[: nfit[k]].reshape(-1, v.size(-1))
+                    hard[k] |= ((vf.cuda().float() @ w).abs() > args.mine_at).cpu()
+                    ids = negs[k][: nfit[k]].reshape(-1)[hard[k]]
+                    vals, cnts = ids.unique(return_counts=True)
+                    top = ", ".join(f"{tok.decode([int(vals[i])])!r} {int(cnts[i])}" for i in cnts.argsort(descending=True)[:4])
+                    print(f"  round {r + 1}, {k}: {int(hard[k].sum())} hard negatives of {len(vf)} ({top})", flush=True)
+                a = (args.mine - 1) ** 0.5
+                Xh = torch.cat([v[: nfit[k]].reshape(-1, v.size(-1))[hard[k]] for k, v in NX.items()])
+                w = ridge(pairs + [(Xh * a, torch.zeros(len(Xh), 1))])[:, 0]
+        return w, {k: v[nfit[k] :].reshape(-1, v.size(-1)).cuda().float() for k, v in NX.items()}
 
     def report_e(w_e, X, NXv):
         e = X[n:].cuda().float() @ w_e
@@ -316,7 +337,7 @@ def main():
     put(args.block, 0, gate, up, (-args.c * u)[:, None].expand(-1, 2))
     ck["model"], ck["model_config"] = sd, mcfg
     ck["compiled"] = {"rule": args.rule, "block": args.block, "c": args.c, "k": args.k, "base": args.ckpt,
-                      "negatives": args.negatives, "plus": args.plus, "calibrate": args.calibrate, "edges": args.edges, "cell_weight": args.cell_weight, "two_layer": args.two_layer, "insert": args.insert,
+                      "negatives": args.negatives, "plus": args.plus, "calibrate": args.calibrate, "edges": args.edges, "cell_weight": args.cell_weight, "mine": args.mine, "mine_at": args.mine_at, "two_layer": args.two_layer, "insert": args.insert,
                       "lo": lo, "hi": hi}
     Path(args.out).parent.mkdir(parents=True, exist_ok=True)
     torch.save(ck, args.out)
