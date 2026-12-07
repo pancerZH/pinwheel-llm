@@ -1,20 +1,32 @@
 """Stage 14l: count_plant.py's cell-local rule (--local) written into the weights. On a prefix-LM base (11d) every
 line's legality is computed on the empty cell's own token, so the new rule is a function of that token's residual
-alone. Two SwiGLU neurons are added to block B's MLP (d_ff + 2: every existing weight is kept, and the other blocks get
-two zero neurons, which add nothing):
+alone. Two SwiGLU neurons are added to block B's MLP (d_ff grows; every existing weight is kept, and the other blocks
+get zero neurons, which add nothing):
 
   e(x)   a linear readout of "this token is an empty board cell" (1, else 0), fitted on every prompt token
   g(x)   a linear readout of how many of the rule's lines the cell is legal through, fitted on the empty cells
-  step   (silu(k ((theta + 1/2) e - g)) - silu(k ((theta - 1/2) e - g))) / k: about 1 where g <= theta - 1/2, about
-         0 where g >= theta + 1/2 (k, the steepness)
+  step   (silu(k (hi e - g)) - silu(k (lo e - g))) / (k (hi - lo)): about 1 where g <= lo, about 0 where g >= hi
+         (lo, hi = theta -+ 1/2; k, the steepness)
   write  - c step e u into the residual: u is the mean residual leaving block B at a legal empty cell minus that at an
          illegal one
 
-The neurons are silu(gate) * up with gate = k ((theta +- 1/2) e - g), up = +-e / k, and both write - c u. The
-projections have no bias, so the readouts are fitted without an intercept; at an empty cell e stands in for the
-constant. x is the MLP's input (after mlp_norm). Everything is fitted on ordinary positions under the normal rule: no
-position of the new rule, no answer. The model's own heads carry the write to the answer. The checkpoint loads and
+The neurons are silu(gate) * up with gate = k (hi e - g) and k (lo e - g), up = +-e / (k (hi - lo)), and both write
+- c u. The projections have no bias, so the readouts are fitted without an intercept; at an empty cell e stands in for
+the constant. x is the MLP's input (after mlp_norm). Everything is fitted on ordinary positions under the normal rule:
+no position of the new rule, no answer. The model's own heads carry the write to the answer. The checkpoint loads and
 scores like any other (hrule_edit.py --no_edit).
+
+Stage 14n's fixes, still from ordinary positions only:
+
+  --negatives N   e is also fitted to 0 on every prompt token of N training items of each other game (Minesweeper,
+                  2048, the cube) and on as many text tokens: fitted on Othello prompts alone (14l) it was near 1 on
+                  other games' cells too, and the compiled rules hurt Minesweeper
+  --calibrate     the step's edges from the readout itself: lo, hi = the mean g at the empty cells with theta - 1/2 and
+                  theta + 1/2 lines (in 14l g squeezed the larger counts: 2.65 at three lines)
+  --two_layer B1  each line first gets its own step, in block B1's MLP: two neurons per line, on a linear readout of
+                  "legal through d" (edges 1/4, 3/4), writing alpha r, r the direction of least variance of the
+                  residual leaving block B1; then g is fitted on the model with those neurons, where the count is a sum
+                  of clean steps
 
     uv run python scripts/compile_plant.py ckpt/11d-quint-bidir-canon-120k.pt --rule two --out ckpt/14l-compiled-two.pt
 """
@@ -26,20 +38,24 @@ from pathlib import Path
 import torch
 import torch.nn.functional as F
 
-from pinwheel.interp.common import auroc, load_ckpt, prompts
+from pinwheel.data import TokenData
+from pinwheel.interp.common import auroc, prompts
 from pinwheel.interp.hooks import capture
-from pinwheel.interp.othello import boards
+from pinwheel.interp.othello import NAMES, boards
+from pinwheel.model import GPT, GPTConfig
+from pinwheel.qa import load_set
+from pinwheel.sft import encode
+from pinwheel.tokenizer import load_tokenizer
 
 sys.path.insert(0, str(Path(__file__).parent))
-from count_plant import LINES, POS, THETA, line_count, probe_items, token_types  # noqa: E402
+from count_plant import LINES, POS, THETA, line_count, part_labels, probe_items, token_types  # noqa: E402
 
-K = 2  # neurons added
+GAMES = ("mines-train-100k", "tiles-train-after", "cube8-train-200k")
 
 
 @torch.no_grad()
 def collect(model, x, block, batch_size=250):
-    """Block `block`'s MLP input at every prompt token (N, T, D) and the residual leaving it at the board tokens
-    (N, 64, D), float16 on the CPU."""
+    """Block `block`'s MLP input and the residual leaving the block, at every token: two (N, T, D), float16 CPU."""
     mi, ro = [], []
     for i in range(0, len(x), batch_size):
         got = []
@@ -50,106 +66,213 @@ def collect(model, x, block, batch_size=250):
         finally:
             handle.remove()
         mi.append(got[0].half().cpu())
-        ro.append(rs[block + 1][0][:, POS].half().cpu())
+        ro.append(rs[block + 1][0].half().cpu())
     return torch.cat(mi), torch.cat(ro)
 
 
-def ridge(X, y, lam=1e-4, chunk=50_000):
-    """w minimizing |X w - y|^2 + lam tr(X'X)/D |w|^2, no intercept (float64 on the GPU)."""
-    D = X.size(1)
-    A = torch.zeros(D, D, dtype=torch.float64, device="cuda")
-    b = torch.zeros(D, dtype=torch.float64, device="cuda")
-    for i in range(0, len(X), chunk):
-        Xc = X[i : i + chunk].cuda().double()
-        A += Xc.T @ Xc
-        b += Xc.T @ y[i : i + chunk].cuda().double()
-    A += lam * A.diagonal().mean() * torch.eye(D, dtype=torch.float64, device="cuda")
-    return torch.linalg.solve(A, b).float()
+def negative_prompts(tok, n, data_dir):
+    """Other tasks' prompts, (N, T) per task: n training items of each other game (its most common prompt length)
+    and n windows of 256 tokens of pretraining text (the train split)."""
+    out = {}
+    for name in GAMES:
+        ex = encode(tok, load_set(name, 4 * n))
+        rows = [list(map(int, e[0][: e[1]])) for e in ex]
+        common = max({len(r) for r in rows}, key=lambda L: sum(len(r) == L for r in rows))
+        out[name] = torch.tensor([r for r in rows if len(r) == common][:n])
+    out["text"] = TokenData(data_dir).sequential_batch(n, 256, 0, "cpu")[0]
+    return out
 
 
-def step(e, g, theta, k):
-    return (F.silu(k * ((theta + 0.5) * e - g)) - F.silu(k * ((theta - 0.5) * e - g))) / k
+def ridge(pairs, lam=1e-4, chunk=50_000):
+    """W minimizing sum |X W - Y|^2 + lam tr(X'X)/D |W|^2 over (X, Y) pairs, no intercept (float64 on the GPU)."""
+    A, B = None, None
+    for X, Y in pairs:
+        for i in range(0, len(X), chunk):
+            Xc, Yc = X[i : i + chunk].cuda().double(), Y[i : i + chunk].cuda().double()
+            if A is None:
+                A = torch.zeros(Xc.size(1), Xc.size(1), dtype=torch.float64, device="cuda")
+                B = torch.zeros(Xc.size(1), Yc.size(1), dtype=torch.float64, device="cuda")
+            A += Xc.T @ Xc
+            B += Xc.T @ Yc
+    A += lam * A.diagonal().mean() * torch.eye(len(A), dtype=torch.float64, device="cuda")
+    return torch.linalg.solve(A, B).float()
+
+
+def ramp(e, z, lo, hi, k):
+    """About clip((hi - z) / (hi - lo), 0, 1), with e for the constant: what the two neurons compute."""
+    return (F.silu(k * (hi * e - z)) - F.silu(k * (lo * e - z))) / (k * (hi - lo))
+
+
+def neurons(w_e, w_z, lo, hi, k, sign):
+    """Gate and up rows of the two neurons whose sum is ramp(e, z, lo, hi, k) (sign -1: z and its edges negated,
+    which gives the rising ramp clip((z - lo') / (hi' - lo')) for lo' = -hi, hi' = -lo)."""
+    w_z = sign * w_z
+    up = w_e / (k * (hi - lo))
+    return torch.stack([k * (hi * w_e - w_z), k * (lo * w_e - w_z)]), torch.stack([up, -up])
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("ckpt")
     ap.add_argument("--rule", choices=sorted(THETA), default="two")
-    ap.add_argument("--block", type=int, default=3, help="the MLP the neurons join (3: they write into layer 4)")
+    ap.add_argument("--block", type=int, default=3, help="the MLP of the rule's neurons (3: they write into layer 4)")
     ap.add_argument("--c", type=float, default=3.0)
     ap.add_argument("--k", type=float, default=8.0)
     ap.add_argument("--n_probe", type=int, default=6000)
     ap.add_argument("--n_val", type=int, default=1000)
+    ap.add_argument("--negatives", type=int, default=0, help="items (and text windows) per other task")
+    ap.add_argument("--calibrate", action="store_true")
+    ap.add_argument("--two_layer", type=int, default=-1, help="the block of the per-line steps (< --block)")
+    ap.add_argument("--alpha", type=float, default=20.0, help="the per-line steps' write, in std of the residual on r")
+    ap.add_argument("--data_dir", default="data/tok8192/fineweb-edu")
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
+    assert args.two_layer < args.block
     torch.set_float32_matmul_precision("high")
-    model, _mcfg, tok = load_ckpt(args.ckpt, "cuda")
+    ck = torch.load(args.ckpt, map_location="cpu", weights_only=True)
+    tok = load_tokenizer(Path(ck["train_config"]["data_dir"]).parent / "tokenizer.json")
+    sd, d_ff = ck["model"], ck["model_config"]["d_ff"]
     theta, lines = THETA[args.rule], LINES[args.rule]
+    two = args.two_layer >= 0
+    extra = 2 * len(lines) if two else 2
+    for i in range(ck["model_config"]["n_layer"]):  # room for the new neurons in every block, zero where unused
+        for name in ("w_gate", "w_up"):
+            W = sd[f"blocks.{i}.mlp.{name}.weight"]
+            sd[f"blocks.{i}.mlp.{name}.weight"] = torch.cat([W, W.new_zeros(extra, W.size(1))])
+        W = sd[f"blocks.{i}.mlp.w_down.weight"]
+        sd[f"blocks.{i}.mlp.w_down.weight"] = torch.cat([W, W.new_zeros(W.size(0), extra)], 1)
+    mcfg = {**ck["model_config"], "d_ff": d_ff + extra}
+    dt = sd["blocks.0.mlp.w_gate.weight"].dtype
+
+    def build():
+        m = GPT(GPTConfig(**mcfg)).cuda()
+        m.load_state_dict(sd)
+        return m.eval()
+
+    def put(block, slot, gate, up, down):
+        p = f"blocks.{block}.mlp."
+        sd[p + "w_gate.weight"][d_ff + slot : d_ff + slot + len(gate)] = gate.cpu().to(dt)
+        sd[p + "w_up.weight"][d_ff + slot : d_ff + slot + len(up)] = up.cpu().to(dt)
+        sd[p + "w_down.weight"][:, d_ff + slot : d_ff + slot + len(gate)] = down.cpu().to(dt)
 
     items = probe_items(args.n_probe)
     bb = boards(items)
     xp = prompts(tok, items)
-    X, R = collect(model, xp, args.block)
-    N, T, D = X.shape
+    N, T = xp.shape
     n = N - args.n_val
     empty = torch.stack([token_types(me, opp)[:, 0] for me, opp in bb])  # (N, 64)
     count = torch.stack([line_count(me, opp, lines) for me, opp in bb])
     legal = torch.stack([line_count(me, opp, LINES["normal"]) for me, opp in bb]) > 0
     is_cell = torch.zeros(N, T, dtype=torch.bool)
     is_cell[:, POS] = empty
+    negs = negative_prompts(tok, args.negatives, args.data_dir) if args.negatives else {}
+    nfit = {k: int(0.8 * len(v)) for k, v in negs.items()}
 
-    w_e = ridge(X[:n].reshape(-1, D), is_cell[:n].reshape(-1).float())
-    Xc = X[:, POS]  # (N, 64, D)
-    w_g = ridge(Xc[:n][empty[:n]], count[:n][empty[:n]])
-    Rf = R[:n].float()
+    def fit_e(model, block, X):
+        """e at block's MLP input, with the other tasks' tokens as negatives; and those tokens' inputs, held out."""
+        NX = {k: collect(model, v, block)[0] for k, v in negs.items()}
+        pairs = [(X[:n].reshape(-1, X.size(-1)), is_cell[:n].reshape(-1, 1).float())]
+        pairs += [(v[: nfit[k]].reshape(-1, v.size(-1)), torch.zeros(nfit[k] * v.size(1), 1)) for k, v in NX.items()]
+        return ridge(pairs)[:, 0], {k: v[nfit[k] :].reshape(-1, v.size(-1)).cuda().float() for k, v in NX.items()}
+
+    def report_e(w_e, X, NXv):
+        e = X[n:].cuda().float() @ w_e
+        ec = e[:, POS][empty[n:].cuda()]
+        other = ~is_cell[n:].cuda()
+        print(f"e at empty cells {ec.mean():.3f} (1% {ec.quantile(0.01):.3f}, below 0.8 {(ec < 0.8).float().mean():.4f});"
+              f" other Othello tokens mean |e| {e[other].abs().mean():.4f}, max {e[other].abs().max():.3f}", flush=True)
+        for k, v in NXv.items():
+            ek = v @ w_e
+            print(f"  e on {k}: mean |e| {ek.abs().mean():.4f}, max {ek.abs().max():.3f}, share above 0.2 "
+                  f"{(ek.abs() > 0.2).float().mean():.4f}", flush=True)
+        return e
+
+    model = build()
+    if two:  # the per-line steps, written along r
+        b1 = args.two_layer
+        X1, R1 = collect(model, xp, b1)
+        w_e1, NX1v = fit_e(model, b1, X1)
+        report_e(w_e1, X1, NX1v)
+        Y8 = torch.stack([part_labels(me, opp, "cell8") for me, opp in bb])  # (N, 64, 8)
+        Xc1 = X1[:, POS]
+        W_l = ridge([(Xc1[:n][empty[:n]], Y8[:n][empty[:n]])])  # (D, 8)
+        C = torch.zeros(R1.size(-1), R1.size(-1), dtype=torch.float64, device="cuda")
+        mu = sum(R1[i : i + 250].cuda().double().sum((0, 1)) for i in range(0, n, 250)) / (n * T)
+        for i in range(0, n, 250):
+            Rc = R1[i : min(i + 250, n)].reshape(-1, R1.size(-1)).cuda().double() - mu
+            C += Rc.T @ Rc
+        C /= n * T
+        lam, vec = torch.linalg.eigh(C)
+        r, sd_r = vec[:, 0].float(), lam[0].clamp(min=0).sqrt().item()
+        alpha = args.alpha * max(sd_r, 1e-3)
+        print(f"r: residual std {sd_r:.4f} along it (largest {lam[-1].sqrt():.1f}); the steps write alpha = {alpha:.3f} "
+              f"per line", flush=True)
+        Xv1 = Xc1[n:].cuda().float()
+        e1 = Xv1 @ w_e1
+        ev = empty[n:].cuda()
+        for j, d in enumerate(NAMES):
+            if d not in lines:
+                continue
+            s = 1 - ramp(e1, Xv1 @ W_l[:, j], 0.25, 0.75, args.k)
+            y = Y8[n:, :, j].cuda().bool()
+            print(f"  step {d:10s} at the empty cells: {s[ev & y].mean():.3f} where legal, {s[ev & ~y].mean():.3f} "
+                  f"where not; acc {((s > 0.5) == y)[ev].float().mean():.4f}", flush=True)
+        for i, d in enumerate(lines):
+            gate, up = neurons(w_e1, W_l[:, NAMES.index(d)], -0.75, -0.25, args.k, -1)
+            put(b1, 2 * i, gate, up, (alpha * r)[:, None].expand(-1, 2))
+        del X1, R1, Xc1, Xv1
+        model = build()
+
+    X, R = collect(model, xp, args.block)
+    w_e, NXv = fit_e(model, args.block, X)
+    e = report_e(w_e, X, NXv)
+    Xc = X[:, POS]
+    w_g = ridge([(Xc[:n][empty[:n]], count[:n][empty[:n]][:, None])])[:, 0]
+    Rf = R[:n][:, POS].float()
     u = (Rf[legal[:n]].mean(0) - Rf[empty[:n] & ~legal[:n]].mean(0)).cuda()
     del Rf
+    g_fit = Xc[:n][empty[:n]].cuda().float() @ w_g
+    if args.calibrate:
+        c_fit = count[:n][empty[:n]].cuda()
+        lo, hi = (g_fit[c_fit == c].mean().item() for c in (theta - 0.5, theta + 0.5))
+    else:
+        lo, hi = theta - 0.5, theta + 0.5
+    print(f"step edges lo {lo:.3f}, hi {hi:.3f}", flush=True)
 
-    # held out: the readouts and the compiled function
     Xv = X[n:].cuda().float()
-    e = Xv @ w_e  # (n_val, T)
-    g = Xv[:, POS] @ w_g  # (n_val, 64)
-    s = step(e[:, POS], g, theta, args.k)
-    cv, ev, lv, other = count[n:].cuda(), empty[n:].cuda(), legal[n:].cuda(), ~is_cell[n:].cuda()
-    leak = (step(e, Xv @ w_g, theta, args.k) * e)[other]  # the write's size elsewhere, in units of c |u|
-    ec = e[:, POS][ev]
-    print(f"e at empty cells {ec.mean():.3f} (min {ec.min():.3f}, 1% {ec.quantile(0.01):.3f}, below 0.8 "
-          f"{(ec < 0.8).float().mean():.4f}); elsewhere mean |e| {e[other].abs().mean():.4f}, max {e[other].abs().max():.3f}")
-    print(f"g by true count at the empty cells: " + ", ".join(
+    g = Xv[:, POS] @ w_g
+    s = ramp(e[:, POS], g, lo, hi, args.k)
+    cv, ev, lv = count[n:].cuda(), empty[n:].cuda(), legal[n:].cuda()
+    print("g by true count at the empty cells: " + ", ".join(
         f"{int(c)}: {g[ev & (cv == c)].mean():.2f}" for c in cv[ev].unique().tolist()))
     pos = cv[lv] > theta
     print(f"g at the legal cells: auroc {auroc(g[lv].cpu(), pos.cpu()):.4f}, "
-          f"acc {((g[lv] > theta) == pos).float().mean():.4f}")
-    print(f"step by true count at the legal cells: " + ", ".join(
+          f"acc {((g[lv] > (lo + hi) / 2) == pos).float().mean():.4f}")
+    print("step by true count at the legal cells: " + ", ".join(
         f"{int(c)}: {s[lv & (cv == c)].mean():.3f}" for c in cv[lv].unique().tolist()))
-    print(f"write elsewhere (step e, x c |u| = {args.c * u.norm():.1f}): mean |.| {leak.abs().mean():.4f}, "
+    other = ~is_cell[n:].cuda()
+    leak = (ramp(e, Xv @ w_g, lo, hi, args.k) * e)[other]
+    print(f"write elsewhere on Othello (step e, x c |u| = {args.c * u.norm():.1f}): mean |.| {leak.abs().mean():.4f}, "
           f"share above 0.1 {(leak.abs() > 0.1).float().mean():.5f}")
+    for k, v in NXv.items():
+        ek = v @ w_e
+        lk = ramp(ek, v @ w_g, lo, hi, args.k) * ek
+        print(f"  write on {k}: mean |.| {lk.abs().mean():.4f}, share above 0.1 {(lk.abs() > 0.1).float().mean():.5f}")
 
-    ck = torch.load(args.ckpt, map_location="cpu", weights_only=True)
-    sd = ck["model"]
-    for i in range(ck["model_config"]["n_layer"]):
-        for name in ("w_gate", "w_up"):
-            W = sd[f"blocks.{i}.mlp.{name}.weight"]
-            sd[f"blocks.{i}.mlp.{name}.weight"] = torch.cat([W, W.new_zeros(K, W.size(1))])
-        W = sd[f"blocks.{i}.mlp.w_down.weight"]
-        sd[f"blocks.{i}.mlp.w_down.weight"] = torch.cat([W, W.new_zeros(W.size(0), K)], 1)
-    p = f"blocks.{args.block}.mlp."
-    dt = sd[p + "w_gate.weight"].dtype
-    we, wg, k = w_e.cpu(), w_g.cpu(), args.k
-    sd[p + "w_gate.weight"][-K:] = torch.stack([k * ((theta + 0.5) * we - wg), k * ((theta - 0.5) * we - wg)]).to(dt)
-    sd[p + "w_up.weight"][-K:] = torch.stack([we / k, -we / k]).to(dt)
-    sd[p + "w_down.weight"][:, -K:] = (-args.c * u.cpu())[:, None].expand(-1, K).to(dt)
-    ck["model_config"]["d_ff"] += K
-    ck["compiled"] = {"rule": args.rule, "block": args.block, "c": args.c, "k": args.k, "base": args.ckpt}
+    gate, up = neurons(w_e, w_g, lo, hi, args.k, 1)
+    put(args.block, 0, gate, up, (-args.c * u)[:, None].expand(-1, 2))
+    ck["model"], ck["model_config"] = sd, mcfg
+    ck["compiled"] = {"rule": args.rule, "block": args.block, "c": args.c, "k": args.k, "base": args.ckpt,
+                      "negatives": args.negatives, "calibrate": args.calibrate, "two_layer": args.two_layer,
+                      "lo": lo, "hi": hi}
     Path(args.out).parent.mkdir(parents=True, exist_ok=True)
     torch.save(ck, args.out)
 
     # the saved model against the function above, on the held-out prompts
-    compiled, _, _ = load_ckpt(args.out, "cuda")
-    with torch.no_grad():
-        _, R2 = collect(compiled, xp[n:], args.block)
+    compiled = build()
+    _, R2 = collect(compiled, xp[n:], args.block)
     want = -args.c * (s * e[:, POS])[..., None] * u
-    got = R2.cuda().float() - R[n:].cuda().float()
+    got = R2[:, POS].cuda().float() - R[n:][:, POS].cuda().float()
     print(f"saved {args.out}: change leaving block {args.block} at the board tokens, against the function: "
           f"relative error {(got - want).norm() / want.norm():.4f}")
 
