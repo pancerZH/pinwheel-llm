@@ -23,6 +23,11 @@ Stage 14n's fixes, still from ordinary positions only:
                   other games' cells too, and the compiled rules hurt Minesweeper
   --calibrate     the step's edges from the readout itself: lo, hi = the mean g at the empty cells with theta - 1/2 and
                   theta + 1/2 lines (in 14l g squeezed the larger counts: 2.65 at three lines)
+  --edges Q       stage 14q: the neurons compare g with t e, and e is lower at the legal cells (0.89 at one line,
+                  against 0.96 at the illegal ones), so with --calibrate a cell of theta - 1/2 lines was vetoed at
+                  0.68 on average; the edges go instead to the 1 - Q quantile of g / e at the legal cells of
+                  theta - 1/2 lines and the Q quantile at those of theta + 1/2 (if those cross, a step 0.2 wide
+                  around their middle)
   --plus P       also P windows of text around a "+" token, the board's empty cell (about one text token in 14,000,
                   so plain text windows hardly contain one): without them e fired on the "+" of "C++" or "n+1"
   --two_layer B1  each line first gets its own step, in block B1's MLP: two neurons per line, on a linear readout of
@@ -30,7 +35,14 @@ Stage 14n's fixes, still from ordinary positions only:
                   residual leaving block B1; then g is fitted on the model with those neurons, where the count is a sum
                   of clean steps
 
+Stage 14q: --insert puts a new block at index --block, its attention all zero (so it adds nothing there) and its MLP
+only the rule's neurons; the later blocks move up one. The model spends its layers right up to where the answer reads
+the cells (block 4), so a rule of two steps (each line's own step, then a threshold on their sum) does not fit before
+it; with --two_layer 3 --block 4 --insert both steps happen before block 4 as it was.
+
     uv run python scripts/compile_plant.py ckpt/11d-quint-bidir-canon-120k.pt --rule two --out ckpt/14l-compiled-two.pt
+    uv run python scripts/compile_plant.py ckpt/11d-quint-bidir-canon-120k.pt --rule three --negatives 300 --plus 1000 \
+        --calibrate --two_layer 3 --block 4 --insert --out ckpt/14q-three.pt
 """
 
 import argparse
@@ -135,8 +147,11 @@ def main():
     ap.add_argument("--negatives", type=int, default=0, help="items (and text windows) per other task")
     ap.add_argument("--plus", type=int, default=0, help="text windows with a + token, as negatives too")
     ap.add_argument("--calibrate", action="store_true")
+    ap.add_argument("--edges", type=float, default=0.0,
+                    help="> 0: the step's edges at quantiles of g / e instead (see the docstring)")
     ap.add_argument("--two_layer", type=int, default=-1, help="the block of the per-line steps (< --block)")
     ap.add_argument("--alpha", type=float, default=20.0, help="the per-line steps' write, in std of the residual on r")
+    ap.add_argument("--insert", action="store_true", help="the rule's neurons in a new block at index --block")
     ap.add_argument("--data_dir", default="data/tok8192/fineweb-edu")
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
@@ -146,6 +161,16 @@ def main():
     tok = load_tokenizer(Path(ck["train_config"]["data_dir"]).parent / "tokenizer.json")
     sd, d_ff = ck["model"], ck["model_config"]["d_ff"]
     theta, lines = THETA[args.rule], LINES[args.rule]
+    if args.insert:  # an empty block at index block: attention all zero, every norm's gain 1
+        L = ck["model_config"]["n_layer"]
+        for i in reversed(range(args.block, L)):
+            for k in [k for k in sd if k.startswith(f"blocks.{i}.")]:
+                sd[k.replace(f"blocks.{i}.", f"blocks.{i + 1}.", 1)] = sd.pop(k)
+        for k in [k for k in sd if k.startswith(f"blocks.{args.block + 1}.")]:
+            v = sd[k]
+            sd[k.replace(f"blocks.{args.block + 1}.", f"blocks.{args.block}.", 1)] = (
+                torch.ones_like(v) if k.endswith("norm.weight") else torch.zeros_like(v))
+        ck["model_config"]["n_layer"] = L + 1
     two = args.two_layer >= 0
     extra = 2 * len(lines) if two else 2
     for i in range(ck["model_config"]["n_layer"]):  # room for the new neurons in every block, zero where unused
@@ -245,8 +270,15 @@ def main():
     u = (Rf[legal[:n]].mean(0) - Rf[empty[:n] & ~legal[:n]].mean(0)).cuda()
     del Rf
     g_fit = Xc[:n][empty[:n]].cuda().float() @ w_g
-    if args.calibrate:
-        c_fit = count[:n][empty[:n]].cuda()
+    c_fit = count[:n][empty[:n]].cuda()
+    if args.edges:  # the neurons compare g with t e, so place the edges on g / e at the legal cells
+        q = (g_fit / (Xc[:n][empty[:n]].cuda().float() @ w_e).clamp(min=0.3))[legal[:n][empty[:n]].cuda()]
+        cq = c_fit[legal[:n][empty[:n]].cuda()]
+        lo = q[cq == theta - 0.5].quantile(1 - args.edges).item()
+        hi = q[cq == theta + 0.5].quantile(args.edges).item()
+        if hi - lo < 0.2:  # the two counts overlap there: a narrow step between them
+            lo, hi = (lo + hi) / 2 - 0.1, (lo + hi) / 2 + 0.1
+    elif args.calibrate:
         lo, hi = (g_fit[c_fit == c].mean().item() for c in (theta - 0.5, theta + 0.5))
     else:
         lo, hi = theta - 0.5, theta + 0.5
@@ -276,7 +308,7 @@ def main():
     put(args.block, 0, gate, up, (-args.c * u)[:, None].expand(-1, 2))
     ck["model"], ck["model_config"] = sd, mcfg
     ck["compiled"] = {"rule": args.rule, "block": args.block, "c": args.c, "k": args.k, "base": args.ckpt,
-                      "negatives": args.negatives, "plus": args.plus, "calibrate": args.calibrate, "two_layer": args.two_layer,
+                      "negatives": args.negatives, "plus": args.plus, "calibrate": args.calibrate, "edges": args.edges, "two_layer": args.two_layer, "insert": args.insert,
                       "lo": lo, "hi": hi}
     Path(args.out).parent.mkdir(parents=True, exist_ok=True)
     torch.save(ck, args.out)
