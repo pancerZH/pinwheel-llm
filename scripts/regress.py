@@ -2,7 +2,7 @@
 
 Runs (skipping already-computed outputs unless --force):
   1. Cube       : scripts/cube_eval.py (1000 uniform cubes) -> runs/cube/<name>-1000.json
-  2. 2048       : pinwheel.play (1200 fixed-seed games, lookahead) -> runs/tiles/<name>-1200.json
+  2. 2048       : pinwheel.play (1200 fixed-seed games, lookahead; --tiles_games for fewer) -> runs/tiles/<name>-1200.json
   3. Minesweeper: scripts/mines_eval.py (1000 games) -> runs/mines/<name>-1000.json
   4. Language   : pinwheel.eval (val_bpb) + pinwheel.bench (hellaswag) -> runs/regress/<name>-{bpb.tsv,hellaswag.txt}
   5. Leakage    : scripts/move_leak.py --cube --mines --othello -> runs/regress/<name>-leak.txt
@@ -39,7 +39,7 @@ def _run_cmd(cmd: list[str], out_file: Path | None = None):
     print(res.stdout.rstrip(), flush=True)
 
 
-def run_regression(ckpt: str, force: bool = False):
+def run_regression(ckpt: str, force: bool = False, tiles_games: int = 1200):
     name = Path(ckpt).stem
     for d in ("runs/cube", "runs/tiles", "runs/mines", "runs/regress"):
         Path(d).mkdir(parents=True, exist_ok=True)
@@ -49,10 +49,10 @@ def run_regression(ckpt: str, force: bool = False):
         _run_cmd([PY, "scripts/cube_eval.py", ckpt, "--cubes", "1000", "--out", str(cube_json)],
                  Path(f"runs/cube/{name}-1000.txt"))
 
-    tiles_json = Path(f"runs/tiles/{name}-1200.json")
+    tiles_json = Path(f"runs/tiles/{name}-{tiles_games}.json")
     if force or not tiles_json.exists():
-        _run_cmd([PY, "-m", "pinwheel.play", ckpt, "--games", "1200", "--dev", "tiles-dev-after", "--lookahead",
-                  "--out", str(tiles_json)], Path(f"runs/tiles/{name}-1200.txt"))
+        _run_cmd([PY, "-m", "pinwheel.play", ckpt, "--games", str(tiles_games), "--dev", "tiles-dev-after",
+                  "--lookahead", "--out", str(tiles_json)], Path(f"runs/tiles/{name}-{tiles_games}.txt"))
 
     mines_json = Path(f"runs/mines/{name}-1000.json")
     if force or not mines_json.is_file() or not _has_guess_scores(mines_json):
@@ -138,7 +138,7 @@ def _check_pairs(seeds_a, seeds_b, count):
         raise ValueError(f"expected {count} unique, matching game seeds")
 
 
-def compare_runs(a: str, b: str, allow_partial: bool = False):
+def compare_runs(a: str, b: str, allow_partial: bool = False, tiles_games: int = 1200):
     print(f"=== Paired regression comparison: A={a} vs B={b} (B - A) ===")
     missing = []
     compared = False
@@ -156,13 +156,13 @@ def compare_runs(a: str, b: str, allow_partial: bool = False):
     else:
         missing.extend(str(path) for path in (ca_p, cb_p) if not path.is_file())
 
-    # 2. 2048 (1200)
-    ta_p, tb_p = Path(f"runs/tiles/{a}-1200.json"), Path(f"runs/tiles/{b}-1200.json")
+    # 2. 2048 (1200, or tiles_games)
+    ta_p, tb_p = Path(f"runs/tiles/{a}-{tiles_games}.json"), Path(f"runs/tiles/{b}-{tiles_games}.json")
     if ta_p.exists() and tb_p.exists():
         ga = json.loads(ta_p.read_text())["games"]
         gb = json.loads(tb_p.read_text())["games"]
-        _check_pairs([g[0] for g in ga], [g[0] for g in gb], 1200)
-        print("[2048, n=1200]")
+        _check_pairs([g[0] for g in ga], [g[0] for g in gb], tiles_games)
+        print(f"[2048, n={tiles_games}]")
         sa, sb = [float(g[1]) for g in ga], [float(g[1]) for g in gb]
         diff, se, p = paired_diff_test(sa, sb)
         print(f"  {'score':14s}: A={sum(sa)/len(sa):7.0f} -> B={sum(sb)/len(sb):7.0f} | "
@@ -222,15 +222,17 @@ def main():
     p_run = sub.add_parser("run")
     p_run.add_argument("ckpt")
     p_run.add_argument("--force", action="store_true")
+    p_run.add_argument("--tiles_games", type=int, default=1200)
     p_cmp = sub.add_parser("compare")
     p_cmp.add_argument("a")
     p_cmp.add_argument("b")
     p_cmp.add_argument("--allow-partial", action="store_true", help="allow missing metrics if a shared metric exists")
+    p_cmp.add_argument("--tiles_games", type=int, default=1200)
     args = ap.parse_args()
     if args.cmd == "run":
-        run_regression(args.ckpt, force=args.force)
+        run_regression(args.ckpt, force=args.force, tiles_games=args.tiles_games)
     else:
-        if not compare_runs(args.a, args.b, args.allow_partial):
+        if not compare_runs(args.a, args.b, args.allow_partial, args.tiles_games):
             sys.exit(1)
 
 
