@@ -17,6 +17,7 @@ discs:
               that separate "legal through d" from "the next disc in d is the opponent's but the line is not sealed"
               (difference of means on the fit positions); against three random directions per side and layer
   abl1000+proj  both
+  proj_L<a>-<b> proj at the outputs of blocks a..b only (layers 0-3, 4-6, 7-9)
 
 With --rule two the directions are the four lines per side (the three up directions and left: the cell's left line,
 and at the disc the line coming from a cell to its right), so every line of a square is covered, and the edits are:
@@ -159,6 +160,7 @@ def main():
     ap.add_argument("ckpt")
     ap.add_argument("--rule", choices=sorted(PREFIX), default="h")
     ap.add_argument("--no_edit", action="store_true")
+    ap.add_argument("--edits", default="", help="comma-separated: run only these edits (and none)")
     ap.add_argument("--cell_neurons", default="runs/interp/cell-legality-10e.pt")
     ap.add_argument("--disc_neurons", default="runs/interp/seal-side-10e.pt")
     ap.add_argument("--game_items", type=int, default=300)
@@ -219,6 +221,10 @@ def main():
             edits += [(f"abl{k}", {"neurons": nk}), (f"abl{k}_rand", {"neurons": rand_like(nk)})]
         edits += [("proj", {"proj": proj}), ("proj_rand", {"proj": proj_rand}),
                   ("abl1000+proj", {"neurons": top(1000), "proj": proj})]
+        for lo, hi in ((0, 3), (4, 6), (7, 9)):  # where the projection must act (stage 14g)
+            edits.append((f"proj_L{lo}-{hi}", {"proj": {(s, l): v for (s, l), v in proj.items() if lo <= l <= hi}}))
+    if args.edits:
+        edits = [e for e in edits if e[0] == "none" or e[0] in args.edits.split(",")]
 
     rows = {}
     with Edit(model, n_mean if not args.no_edit else None) as ed:
