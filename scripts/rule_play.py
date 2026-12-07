@@ -12,7 +12,9 @@ Opponents, by the same rule: random, greedy (the move that flips the most discs)
 positional table). Decoding as in othello_eval.py: free (the model's own answer; an illegal or malformed one loses)
 or masked (the legal move the model scores highest, so how good its choices are once legality is given). Every
 checkpoint plays the same openings (distinct positions after --open_plies random plies by the rule), each once as
-Black and once as White.
+Black and once as White. The openings are played by the normal rule (--open_plies random plies; from the start
+position no move outflanks along two lines, nor along a row of the canonical board), as the held-out sets take their
+positions from normal games; the changed rule holds from there on.
 
     uv run python scripts/rule_play.py ckpt/11d-quint-bidir-canon-120k.pt ckpt/14s-two.pt --rule two --out runs/othello/rule-two.json
 """
@@ -80,8 +82,8 @@ def moves(me, opp, rule):
 
 
 class Game:
-    def __init__(self, rule):
-        self.rule, self.black, self.white, self.turn, self.done = rule, othello.INIT_BLACK, othello.INIT_WHITE, 0, False
+    def __init__(self, rule, black=othello.INIT_BLACK, white=othello.INIT_WHITE, turn=0):
+        self.rule, self.black, self.white, self.turn, self.done = rule, black, white, turn, False
         self.sync()
 
     def boards(self):
@@ -126,31 +128,27 @@ def opponent_move(kind, me, opp, rule, rng):
 
 
 def openings(n, plies, rule):
-    out, keys = [], set()
+    """n distinct positions after plies random moves by the normal rule, where the changed rule still has a move."""
+    out = []
     for attempt in range(200 * n):
         if len(out) == n:
             return out
-        rng, g, line = random.Random(oe.EVAL_SEED_START + attempt), Game(rule), []
+        rng, g = random.Random(oe.EVAL_SEED_START + attempt), Game("normal")
         for _ in range(plies):
             if g.done:
                 break
-            sq = rng.choice(sorted(g.legal()))
-            g.step(sq)
-            line.append(sq)
-        key = (g.black, g.white, g.turn)
-        if not g.done and key not in keys:
-            keys.add(key)
-            out.append(line)
+            g.step(rng.choice(sorted(g.legal())))
+        start = (g.black, g.white, g.turn)
+        if not g.done and not Game(rule, *start).done and start not in out:
+            out.append(start)
     raise ValueError(f"only {len(out)} distinct openings")
 
 
 def match(player, kind, rule, lines):
     games, sides, rngs = [], [], []
-    for i, line in enumerate(lines):
+    for i, start in enumerate(lines):
         for side in (0, 1):
-            g = Game(rule)
-            for sq in line:
-                g.step(sq)
+            g = Game(rule, *start)
             games.append(g)
             sides.append(side)
             rngs.append(random.Random((oe.EVAL_SEED_START + i) * 2 + side + 1))
@@ -195,7 +193,7 @@ def main():
     ap.add_argument("--decode", default="free,masked")
     ap.add_argument("--opponents", default="random,greedy,ab2")
     ap.add_argument("--games", type=int, default=472, help="per opponent (openings x 2 colours)")
-    ap.add_argument("--open_plies", type=int, default=8)
+    ap.add_argument("--open_plies", type=int, default=20, help="random moves by the normal rule before the changed one")
     ap.add_argument("--batch_size", type=int, default=128)
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
