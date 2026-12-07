@@ -112,8 +112,9 @@ def main():
     s = step(e[:, POS], g, theta, args.k)
     cv, ev, lv, other = count[n:].cuda(), empty[n:].cuda(), legal[n:].cuda(), ~is_cell[n:].cuda()
     leak = (step(e, Xv @ w_g, theta, args.k) * e)[other]  # the write's size elsewhere, in units of c |u|
-    print(f"e at empty cells {e[:, POS][ev].mean():.3f} (min {e[:, POS][ev].min():.3f}); elsewhere mean |e| "
-          f"{e[other].abs().mean():.4f}, max {e[other].abs().max():.3f}")
+    ec = e[:, POS][ev]
+    print(f"e at empty cells {ec.mean():.3f} (min {ec.min():.3f}, 1% {ec.quantile(0.01):.3f}, below 0.8 "
+          f"{(ec < 0.8).float().mean():.4f}); elsewhere mean |e| {e[other].abs().mean():.4f}, max {e[other].abs().max():.3f}")
     print(f"g by true count at the empty cells: " + ", ".join(
         f"{int(c)}: {g[ev & (cv == c)].mean():.2f}" for c in cv[ev].unique().tolist()))
     pos = cv[lv] > theta
