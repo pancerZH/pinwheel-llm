@@ -28,6 +28,10 @@ Stage 14n's fixes, still from ordinary positions only:
                   0.68 on average; the edges go instead to the 1 - Q quantile of g / e at the legal cells of
                   theta - 1/2 lines and the Q quantile at those of theta + 1/2 (if those cross, a step 0.2 wide
                   around their middle)
+  --cell_weight W stage 14q: the empty cells weigh W in e's fit. Held to 0 on the other games and text with equal
+                  weights, e varies 11% across the empty cells (0.88 at a legal cell of one line), and that, not
+                  depth, is what separated the compiled rule from the hook; fitted on the cells alone it varies 4%
+                  (but is 0.77 elsewhere)
   --plus P       also P windows of text around a "+" token, the board's empty cell (about one text token in 14,000,
                   so plain text windows hardly contain one): without them e fired on the "+" of "C++" or "n+1"
   --two_layer B1  each line first gets its own step, in block B1's MLP: two neurons per line, on a linear readout of
@@ -147,6 +151,7 @@ def main():
     ap.add_argument("--negatives", type=int, default=0, help="items (and text windows) per other task")
     ap.add_argument("--plus", type=int, default=0, help="text windows with a + token, as negatives too")
     ap.add_argument("--calibrate", action="store_true")
+    ap.add_argument("--cell_weight", type=float, default=1.0, help="the empty cells' weight in e's fit")
     ap.add_argument("--edges", type=float, default=0.0,
                     help="> 0: the step's edges at quantiles of g / e instead (see the docstring)")
     ap.add_argument("--two_layer", type=int, default=-1, help="the block of the per-line steps (< --block)")
@@ -211,6 +216,9 @@ def main():
         NX = {k: collect(model, v, block)[0] for k, v in negs.items()}
         pairs = [(X[:n].reshape(-1, X.size(-1)), is_cell[:n].reshape(-1, 1).float())]
         pairs += [(v[: nfit[k]].reshape(-1, v.size(-1)), torch.zeros(nfit[k] * v.size(1), 1)) for k, v in NX.items()]
+        if args.cell_weight > 1:  # the empty cells once more, so that they weigh cell_weight in all
+            Xe, a = X[:n][is_cell[:n]], (args.cell_weight - 1) ** 0.5
+            pairs.append((Xe * a, torch.full((len(Xe), 1), a)))
         return ridge(pairs)[:, 0], {k: v[nfit[k] :].reshape(-1, v.size(-1)).cuda().float() for k, v in NX.items()}
 
     def report_e(w_e, X, NXv):
@@ -308,7 +316,7 @@ def main():
     put(args.block, 0, gate, up, (-args.c * u)[:, None].expand(-1, 2))
     ck["model"], ck["model_config"] = sd, mcfg
     ck["compiled"] = {"rule": args.rule, "block": args.block, "c": args.c, "k": args.k, "base": args.ckpt,
-                      "negatives": args.negatives, "plus": args.plus, "calibrate": args.calibrate, "edges": args.edges, "two_layer": args.two_layer, "insert": args.insert,
+                      "negatives": args.negatives, "plus": args.plus, "calibrate": args.calibrate, "edges": args.edges, "cell_weight": args.cell_weight, "two_layer": args.two_layer, "insert": args.insert,
                       "lo": lo, "hi": hi}
     Path(args.out).parent.mkdir(parents=True, exist_ok=True)
     torch.save(ck, args.out)
