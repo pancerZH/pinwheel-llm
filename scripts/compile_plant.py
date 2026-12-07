@@ -53,6 +53,9 @@ along a quiet direction s (the least variance over the residuals leaving B0 and 
 r); at --block the threshold's up reads m, that ramp back off s (fitted on the Othello prompts on s and b), in place of
 e: the write is c step m u, the same at the empty cells and about 0 where e < 0.5.
 
+Stage 14u: --fit_games G fits everything on every position of G whole games of the normal rule (count_plant.game_items)
+instead of --n_probe positions drawn one per game: how many games of the base at play the compiler needs.
+
 Stage 14q: --insert puts a new block at index --block, its attention all zero (so it adds nothing there) and its MLP
 only the rule's neurons; the later blocks move up one. The model spends its layers right up to where the answer reads
 the cells (block 4), so a rule of two steps (each line's own step, then a threshold on their sum) does not fit before
@@ -81,7 +84,7 @@ from pinwheel.sft import encode
 from pinwheel.tokenizer import load_tokenizer
 
 sys.path.insert(0, str(Path(__file__).parent))
-from count_plant import LINES, POS, THETA, line_count, part_labels, probe_items, token_types  # noqa: E402
+from count_plant import LINES, POS, THETA, game_items, line_count, part_labels, probe_items, token_types  # noqa: E402
 
 GAMES = ("mines-train-100k", "tiles-train-after", "cube8-train-200k")
 
@@ -190,6 +193,7 @@ def main():
     ap.add_argument("--k", type=float, default=8.0)
     ap.add_argument("--n_probe", type=int, default=6000)
     ap.add_argument("--n_val", type=int, default=1000)
+    ap.add_argument("--fit_games", type=int, default=0, help="> 0: fit on every position of this many whole games")
     ap.add_argument("--negatives", type=int, default=0, help="items (and text windows) per other task")
     ap.add_argument("--plus", type=int, default=0, help="text windows with a + token, as negatives too")
     ap.add_argument("--calibrate", action="store_true")
@@ -245,7 +249,14 @@ def main():
         sd[p + "w_up.weight"][d_ff + slot : d_ff + slot + len(up)] = up.cpu().to(dt)
         sd[p + "w_down.weight"][:, d_ff + slot : d_ff + slot + len(gate)] = down.cpu().to(dt)
 
-    items = probe_items(args.n_probe)
+    if args.fit_games:  # every position of that many whole games to fit on; held out, n_val positions of other games
+        fit = [it for g in game_items(args.fit_games) for it in g]
+        seen = {it["id"].rsplit("-", 1)[0] for it in fit}
+        val = [it for it in probe_items(2 * args.n_val) if it["id"].rsplit("-", 1)[0] not in seen][: args.n_val]
+        items = fit + val
+        print(f"fitted on {args.fit_games} games ({len(fit)} positions)", flush=True)
+    else:
+        items = probe_items(args.n_probe)
     bb = boards(items)
     xp = prompts(tok, items)
     N, T = xp.shape
@@ -426,7 +437,7 @@ def main():
     ck["model"], ck["model_config"] = sd, mcfg
     ck["compiled"] = {"rule": args.rule, "block": args.block, "c": args.c, "k": args.k, "base": args.ckpt,
                       "negatives": args.negatives, "plus": args.plus, "calibrate": args.calibrate, "edges": args.edges, "cell_weight": args.cell_weight, "mine": args.mine, "mine_at": args.mine_at, "two_layer": args.two_layer, "insert": args.insert,
-                      "sharpen": args.sharpen, "sharpen_edges": list(args.sharpen_edges), "sharpen_k": args.sharpen_k,
+                      "sharpen": args.sharpen, "fit_games": args.fit_games, "sharpen_edges": list(args.sharpen_edges), "sharpen_k": args.sharpen_k,
                       "lo": lo, "hi": hi}
     Path(args.out).parent.mkdir(parents=True, exist_ok=True)
     torch.save(ck, args.out)

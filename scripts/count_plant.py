@@ -363,6 +363,30 @@ class Planted(torch.nn.Module):
             return self.model(x, last=True)
 
 
+GAMES_FIRST, GAMES_N = 110_000, 1000  # game numbers of the whole games game_items draws from
+GAMES_CACHE = Path("runs/interp/othello-canon-train-games.json")
+
+
+def game_items(n_games, skip=0):
+    """Every position of whole games of othello-canon-train-120k (each game's positions, in order of their move
+    number), games skip .. skip + n_games - 1 of the GAMES_N numbered from GAMES_FIRST; the positions are gathered
+    once from the file (shuffled, about 40 positions a game) into GAMES_CACHE."""
+    if not GAMES_CACHE.exists():
+        games = {}
+        with open(QA_DIR / "othello-canon-train-120k.jsonl") as f:
+            for line in f:
+                it = json.loads(line)
+                g, ply = it["id"][1:].rsplit("-", 1)
+                if GAMES_FIRST <= int(g) < GAMES_FIRST + GAMES_N:
+                    games.setdefault(int(g), []).append((int(ply), it))
+        GAMES_CACHE.parent.mkdir(parents=True, exist_ok=True)
+        GAMES_CACHE.write_text(json.dumps([[it for _, it in sorted(v, key=lambda p: p[0])]
+                                           for _, v in sorted(games.items())]))
+    games = json.loads(GAMES_CACHE.read_text())
+    assert skip + n_games <= len(games), f"only {len(games)} games"
+    return games[skip : skip + n_games]
+
+
 def probe_items(n, start=100_000, stride=10):
     """Ordinary positions, normal rule: every stride-th line of othello-canon-train-120k from line `start` on (the
     rule sets of hrule_data.py draw from the first 100k lines)."""
