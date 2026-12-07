@@ -43,10 +43,11 @@ class OthelloSet:
 
 
 @torch.no_grad()
-def othello_scores(model, data: OthelloSet, maps=("id",), batch_size=250):
+def othello_scores(model, data: OthelloSet, maps=("id",), batch_size=250, keep_lp=False):
     """Per mapping m: mean log P(m(teacher square)) (column then row), the probability mass on the mapped legal
     squares, and greedy decoding over the whole vocabulary: how often it gives m(teacher), a mapped legal square, the
-    target's column, the target's row once the target's column is forced, or a malformed answer."""
+    target's column, the target's row once the target's column is forced, or a malformed answer. keep_lp: also the
+    log-probabilities of the 64 squares themselves (column then row), (N, 64) on the CPU."""
     dev = next(model.parameters()).device
     col_ids, row_ids = torch.tensor(data.col_ids, device=dev), torch.tensor(data.row_ids, device=dev)
     lp_all, greedy_all, row_argmax_all = [], [], []
@@ -94,6 +95,8 @@ def othello_scores(model, data: OthelloSet, maps=("id",), batch_size=250):
             "malformed": (greedy < 0).float().mean().item(),
         }
     out["_greedy"] = greedy.tolist()  # the greedy squares themselves (-1: malformed), to compare models
+    if keep_lp:
+        out["_lp"] = lp
     return out
 
 
