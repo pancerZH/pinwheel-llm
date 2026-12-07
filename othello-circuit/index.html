@@ -1,10 +1,10 @@
 <!DOCTYPE html>
 
-<html lang="zh-CN">
+<html lang="en">
 <head>
 <meta charset="utf-8"/>
 <meta content="width=device-width, initial-scale=1" name="viewport"/>
-<title data-en="Othello legal-move circuit">黑白棋合法步电路</title>
+<title data-en="Othello legal-move circuit" data-zh="黑白棋合法步电路">Othello legal-move circuit</title>
 <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg%20xmlns=%22http://www.w3.org/2000/svg%22%20viewBox=%220%200%2064%2064%22%3E%3Crect%20width=%2264%22%20height=%2264%22%20rx=%2214%22%20fill=%22%230f4a30%22/%3E%3Crect%20x=%224%22%20y=%224%22%20width=%2256%22%20height=%2256%22%20rx=%2210.5%22%20fill=%22%231a764c%22/%3E%3Cpath%20d=%22M23.5%204v56M40.5%204v56M4%2023.5h56M4%2040.5h56%22%20stroke=%22%230d3f28%22%20stroke-width=%221.6%22%20opacity=%22.85%22/%3E%3Cline%20x1=%2215%22%20y1=%2215%22%20x2=%2249%22%20y2=%2249%22%20stroke=%22%234cc28a%22%20stroke-width=%224.4%22%20stroke-linecap=%22round%22/%3E%3Cline%20x1=%2249%22%20y1=%2215%22%20x2=%2215%22%20y2=%2249%22%20stroke=%22%23ff7a52%22%20stroke-width=%224.4%22%20stroke-linecap=%22round%22/%3E%3Ccircle%20cx=%2215.8%22%20cy=%2216%22%20r=%226.8%22%20fill=%22%230a2c1c%22%20opacity=%22.45%22/%3E%3Ccircle%20cx=%2215%22%20cy=%2215%22%20r=%226.7%22%20fill=%22%23151515%22%20stroke=%22%234a524d%22%20stroke-width=%221.3%22/%3E%3Ccircle%20cx=%2249%22%20cy=%2215%22%20r=%226.2%22%20fill=%22%231a764c%22%20stroke=%22%23ff7a52%22%20stroke-width=%223%22/%3E%3Ccircle%20cx=%2232.8%22%20cy=%2233.2%22%20r=%227.8%22%20fill=%22%230a2c1c%22%20opacity=%22.45%22/%3E%3Ccircle%20cx=%2232%22%20cy=%2232%22%20r=%227.7%22%20fill=%22%23f4f4ef%22%20stroke=%22%23c9c9c2%22%20stroke-width=%221.2%22/%3E%3Ccircle%20cx=%2215.8%22%20cy=%2250%22%20r=%226.7%22%20fill=%22%230a2c1c%22%20opacity=%22.45%22/%3E%3Ccircle%20cx=%2215%22%20cy=%2249%22%20r=%226.3%22%20fill=%22%23151515%22/%3E%3Ccircle%20cx=%2215%22%20cy=%2249%22%20r=%227.1%22%20fill=%22none%22%20stroke=%22%23ff7a52%22%20stroke-width=%222.8%22/%3E%3Ccircle%20cx=%2249%22%20cy=%2249%22%20r=%226.5%22%20fill=%22%231a764c%22%20stroke=%22%234cc28a%22%20stroke-width=%223%22/%3E%3Ccircle%20cx=%2249%22%20cy=%2249%22%20r=%222.6%22%20fill=%22%23eafff2%22/%3E%3C/svg%3E"/>
 <link href="https://fonts.googleapis.com" rel="preconnect"/>
 <link href="https://fonts.googleapis.com/css2?family=Inter+Tight:wght@500;700&amp;family=Noto+Sans+SC:wght@400;500;700&amp;display=swap" rel="stylesheet"/>
@@ -92,7 +92,7 @@ footer{color:var(--mute);font-size:14px}
 @media(max-width:600px){table{font-size:13px}th,td{padding:6px 4px}.row{grid-template-columns:6.5em minmax(0,1fr) 3.6em;font-size:13px}.axis{margin-left:calc(6.5em + 10px);margin-right:calc(3.6em + 10px)}.mx{grid-template-columns:4.5em minmax(0,1fr) minmax(0,1fr)}.mx strong{font-size:22px}}
 </style>
 </head>
-<body><button aria-label="切换语言 / Switch language" id="langbtn" type="button">EN</button>
+<body><button aria-label="切换语言 / Switch language" id="langbtn" type="button">中文</button>
 <header class="band top"><div class="wrap">
 <h1 data-en="The Othello model computes legality where you would not look, then lets it through with digit neurons it already had from pretraining">黑白棋模型在看不见的地方算合法性，再由预训练里现成的数字神经元放行</h1>
 <p class="lede" data-en="When pinwheel's 10e model (10 layers, d 640) answers &quot;where can I move next&quot;, it uses a four-station circuit. Every station has a causal test, every effect is checked against random directions or random neurons, and the result is reproduced in the independently trained 10b. Once the prompt is made bidirectional, the far-side defect disappears and play gets stronger (see the &lt;a href=&quot;#bidir&quot; style=&quot;color:inherit&quot;&gt;bidirectional attention&lt;/a&gt; section).">pinwheel 的 10e 模型（10 层，d 640）答"下一步可以下在哪"时，用一条四站的电路完成。每一站都有因果检验，每个效应都对照了随机方向或随机神经元，并在独立训练的 10b 上复现。把提示改成双向可见后，远端缺陷消失，棋力随之上升（见<a href="#bidir" style="color:inherit">双向注意力</a>一节）。</p>
@@ -383,7 +383,7 @@ footer{color:var(--mute);font-size:14px}
 </div></section>
 <footer class="band"><div class="wrap" data-en="Models: 10e (quint-canon, 120k games), 10b (quint-canon), base m2 (4b-anneal); the bidirectional controls are single-task models with the same recipe (Othello 50k and 120k games, Minesweeper 100k and 160k games). 10 layers, d 640, d_ff 1728, 10 heads.">模型：10e（quint-canon，12 万盘黑白棋）、10b（quint-canon）、底座 m2（4b-anneal）；双向对照为同配方的单任务模型（黑白棋 5 万、12 万盘，扫雷 10 万、16 万局）。10 层，d 640，d_ff 1728，10 个头。</div></footer>
 <script>
-let lang = 'zh';
+let lang = 'en';
 const LEX = {"左上":"up-left","上":"up","右上":"up-right","左":"left","右":"right","左下":"down-left","下":"down","右下":"down-right",
   "10e 读空格":"10e cell","10e 读封口子":"10e seal","10b 读空格":"10b cell","10b 读封口子":"10b seal",
   "近端 T":"near T","远端 T":"far T","推动空格 T":"push cell T","推动封口子 S":"push seal S",
@@ -459,7 +459,7 @@ function setLang(l){
 btn.addEventListener('click', () => setLang(lang === 'en' ? 'zh' : 'en'));
 const q = new URLSearchParams(location.search).get('lang');
 let saved = null; try { saved = localStorage.getItem('pw-circuit-lang'); } catch (e) {}
-setLang(q === 'en' || q === 'zh' ? q : saved || ((navigator.language || 'zh').toLowerCase().startsWith('zh') ? 'zh' : 'en'));
+setLang(q === 'en' || q === 'zh' ? q : saved || 'en');
 </script>
 </body>
 </html>
