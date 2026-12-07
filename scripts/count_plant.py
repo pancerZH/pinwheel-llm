@@ -107,6 +107,11 @@ def part_scope(me, opp):
     return m
 
 
+def token_types(me, opp):
+    """(64, 2) bool: the square is empty; it holds an own disc."""
+    return torch.tensor([[not (me | opp) >> s & 1, bool(me >> s & 1)] for s in range(64)])
+
+
 def wiring(lines):
     """(64 N_PROBE, 64): which probe at which square counts towards each square's lines, for the lines named."""
     W = torch.zeros(64, N_PROBE, 64)
@@ -186,10 +191,10 @@ def fit_probes(H, Y, S, n_val, l2=1e-5):
 
 
 def fit_softmax(X, y, Xv, n_cls, l2=1e-5):
-    """Multinomial logistic regression (standardized inputs, L-BFGS): (W (F, n_cls), b) in the raw units and the
-    held-out class probabilities of Xv."""
+    """Multinomial logistic regression (standardized inputs, in place; L-BFGS): (W (F, n_cls), b) in the raw units
+    and the held-out class probabilities of Xv."""
     mu, sd = X.mean(0), X.std(0) + 1e-4
-    X, Xv = (X - mu) / sd, (Xv - mu) / sd
+    X, Xv = X.sub_(mu).div_(sd), Xv.sub_(mu).div_(sd)
     w = torch.zeros(X.size(1), n_cls, device="cuda", requires_grad=True)
     b = torch.zeros(n_cls, device="cuda", requires_grad=True)
     opt = torch.optim.LBFGS([w, b], lr=1, max_iter=300, history_size=20, line_search_fn="strong_wolfe")
@@ -205,19 +210,22 @@ def fit_softmax(X, y, Xv, n_cls, l2=1e-5):
         return (w / sd[:, None]).detach(), (b - (mu / sd) @ w).detach(), torch.softmax(Xv @ w + b, -1)
 
 
-def fit_scoped(H, Y, S, n_val):
+def fit_scoped(H, Y, S, n_val, T=None):
     """--probe scoped (stage 14k): per side and direction, a gate "the token is in scope" (part_scope: a linear probe
     on one layer, as fit_probes) times a classifier over the tokens in scope only, on every layer at once (H: (N, 64,
     len(ALL), D)): cell: not legal / legal; disc: not sealing / sealing a run of k = 1..6. The binary probes of 14h
-    were fitted on every token, where the long runs are rare, and read most of them below 0.5."""
+    were fitted on every token, where the long runs are rare, and read most of them below 0.5.
+    --probe typed (T: token_types, (N, 64, 2)): the gate is the token's type instead (empty cell, own disc), and the
+    classifier sees every token of that type: the scope gate missed 11% of the own discs next to an opponent disc up
+    and to the right."""
     n = len(H) - n_val
     cols = list(range(len(FWD))) + [len(FWD) + j * KMAX for j in range(len(FWD))]  # the gate's column, cell then disc
-    gate, _ = fit_probes(H[:, :, [ALL.index(l) for l in LAYERS]], S[..., cols].float(),
-                         torch.ones_like(S[..., cols]), n_val)
+    G = S[..., cols] if T is None else T
+    gate, _ = fit_probes(H[:, :, [ALL.index(l) for l in LAYERS]], G.float(), torch.ones_like(G), n_val)
     cls = []
     for i, col in enumerate(cols):
         j = i % len(FWD)
-        sc = S[..., col]
+        sc = S[..., col] if T is None else T[..., int(i >= len(FWD))]
         if i < len(FWD):
             y = Y[..., j].long()
         else:
@@ -227,7 +235,7 @@ def fit_scoped(H, Y, S, n_val):
         w, b, _ = fit_softmax(H[:n][sc[:n]].flatten(1).float().cuda(), y[:n][sc[:n]].cuda(),
                               H[n:][sc[n:]].flatten(1).float().cuda(), n_cls)
         cls.append((w, b))
-    return {"kind": "scoped", "gate": gate, "cls": cls}
+    return {"kind": "scoped", "gate": gate, "cls": cls}  # the gate has 8 outputs (scope) or 2 (type)
 
 
 def probe_layers(probes):
@@ -238,16 +246,17 @@ def parts(probes, Hb):
     """P (B, 64, N_PROBE): what each probe reads at each board token, from {layer: (B, 64, D)}."""
     B = next(iter(Hb.values())).size(0)
     if probes.get("kind") != "scoped":
-        Z = torch.empty(B, 64, N_PROBE, device="cuda")
+        Z = torch.empty(B, 64, len(probes["b"]), device="cuda")
         for l in probes["layer"].unique().tolist():
             idx = (probes["layer"] == l).nonzero()[:, 0].cuda()
             Z[:, :, idx] = Hb[l].float() @ probes["w"][idx].T + probes["b"][idx]
         return torch.sigmoid(Z)
-    gate = parts(probes["gate"], Hb)[..., : 2 * len(FWD)]  # (B, 64, 8): the gate probes, cell then disc
+    gate = parts(probes["gate"], Hb)  # (B, 64, 8): per side and direction, or (B, 64, 2): per side
     X = torch.cat([Hb[l].float() for l in ALL], -1)
     P = torch.empty(B, 64, N_PROBE, device="cuda")
     for i, (w, b) in enumerate(probes["cls"]):
-        p = torch.softmax(X @ w + b, -1) * gate[..., i : i + 1]
+        gi = i if gate.size(-1) > 2 else int(i >= len(FWD))
+        p = torch.softmax(X @ w + b, -1) * gate[..., gi : gi + 1]
         j = i % len(FWD)
         if i < len(FWD):
             P[..., j] = p[..., 1]
@@ -317,8 +326,8 @@ def main():
     ap.add_argument("--beta", type=float, default=10.0, help="for the controls and the sanity check")
     ap.add_argument("--rules", default="two,h", help="comma-separated, from " + ",".join(sorted(PREFIX)))
     ap.add_argument("--no_play", action="store_true", help="only the probes and the circuit's counts")
-    ap.add_argument("--probe", choices=("binary", "scoped"), default="binary",
-                    help="binary: 14h's probes; scoped: 14k's gate times in-scope classifier on every layer")
+    ap.add_argument("--probe", choices=("binary", "scoped", "typed"), default="binary",
+                    help="binary: 14h's probes; scoped / typed: 14k's gate times classifier on every layer")
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
     torch.set_float32_matmul_precision("high")
@@ -327,11 +336,15 @@ def main():
 
     items = probe_items(args.n_probe)
     bb = boards(items)
-    layers = ALL if args.probe == "scoped" else LAYERS
+    layers = LAYERS if args.probe == "binary" else ALL
     H = board_resid(model, prompts(tok, items), layers)
     Y = torch.stack([part_labels(me, opp) for me, opp in bb])
     S = torch.stack([part_scope(me, opp) for me, opp in bb])
-    probes = fit_scoped(H, Y, S, args.n_val) if args.probe == "scoped" else fit_probes(H, Y, S, args.n_val)[0]
+    if args.probe == "binary":
+        probes = fit_probes(H, Y, S, args.n_val)[0]
+    else:
+        T = torch.stack([token_types(me, opp) for me, opp in bb]) if args.probe == "typed" else None
+        probes = fit_scoped(H, Y, S, args.n_val, T)
     n = len(H) - args.n_val
     with torch.no_grad():  # every probe's held-out reading, the same way for both kinds
         Pv = torch.cat([parts(probes, {l: H[i : i + 250, :, layers.index(l)].cuda() for l in probe_layers(probes)})
