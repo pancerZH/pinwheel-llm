@@ -44,6 +44,15 @@ Stage 14n's fixes, still from ordinary positions only:
                   residual leaving block B1; then g is fitted on the model with those neurons, where the count is a sum
                   of clean steps
 
+Stage 14t: --sharpen B0 gives the threshold's write a sharper "empty cell" to scale with. The write was c step e u, so
+a token of another task where e is about 0.4 and g low got 0.16 c u: on the cube's "D" face label the two-line rule's
+threshold (in the inserted block) wrote enough to flip answers, and the cube was solved in one go 99.2% of the time.
+Two more neurons in block B0 compute a sharp rising ramp of B0's own e, with the residual's near-constant direction b (a
+readout fitted to 1 on every token of every set) for the constant (edges --sharpen_edges, 0.5 b and 0.7 b), and write it
+along a quiet direction s (the least variance over the residuals leaving B0 and --block, away from the per-line steps'
+r); at --block the threshold's up reads m, that ramp back off s (fitted on the Othello prompts on s and b), in place of
+e: the write is c step m u, the same at the empty cells and about 0 where e < 0.5.
+
 Stage 14q: --insert puts a new block at index --block, its attention all zero (so it adds nothing there) and its MLP
 only the rule's neurons; the later blocks move up one. The model spends its layers right up to where the answer reads
 the cells (block 4), so a rule of two steps (each line's own step, then a threshold on their sum) does not fit before
@@ -136,12 +145,40 @@ def ramp(e, z, lo, hi, k):
     return (F.silu(k * (hi * e - z)) - F.silu(k * (lo * e - z))) / (k * (hi - lo))
 
 
-def neurons(w_e, w_z, lo, hi, k, sign):
-    """Gate and up rows of the two neurons whose sum is ramp(e, z, lo, hi, k) (sign -1: z and its edges negated,
-    which gives the rising ramp clip((z - lo') / (hi' - lo')) for lo' = -hi, hi' = -lo)."""
+def rise(c, z, lo, hi, k):
+    """About c clip((z / c - lo) / (hi - lo), 0, 1): a rising ramp of z, c for the constant."""
+    return (F.silu(k * (z - lo * c)) - F.silu(k * (z - hi * c))) / (k * (hi - lo))
+
+
+def rise_neurons(w_c, w_z, lo, hi, k, w_m):
+    """Gate and up rows of the two neurons whose sum is m rise(c, z, lo, hi, k)."""
+    up = w_m / (k * (hi - lo))
+    return torch.stack([k * (w_z - lo * w_c), k * (w_z - hi * w_c)]), torch.stack([up, -up])
+
+
+def neurons(w_e, w_z, lo, hi, k, sign, w_m=None):
+    """Gate and up rows of the two neurons whose sum is ramp(e, z, lo, hi, k) m / e, m = e unless w_m is given (sign -1:
+    z and its edges negated, which gives the rising ramp clip((z - lo') / (hi' - lo')) for lo' = -hi, hi' = -lo)."""
     w_z = sign * w_z
-    up = w_e / (k * (hi - lo))
+    up = (w_e if w_m is None else w_m) / (k * (hi - lo))
     return torch.stack([k * (hi * w_e - w_z), k * (lo * w_e - w_z)]), torch.stack([up, -up])
+
+
+def quiet(Rs, n, avoid=None):
+    """The direction of least variance of the residuals Rs (each (N, T, D); the first n prompts), and its std; with
+    avoid, a direction orthogonal to it."""
+    D = Rs[0].size(-1)
+    C = torch.zeros(D, D, dtype=torch.float64, device="cuda")
+    for R in Rs:
+        mu = sum(R[i : i + 250].cuda().double().sum((0, 1)) for i in range(0, n, 250)) / (n * R.size(1))
+        for i in range(0, n, 250):
+            Rc = R[i : min(i + 250, n)].reshape(-1, D).cuda().double() - mu
+            C += Rc.T @ Rc / (n * R.size(1))
+    if avoid is not None:
+        a = avoid.double() / avoid.norm()
+        C += C.diagonal().max() * 10 * torch.outer(a, a)
+    lam, vec = torch.linalg.eigh(C)
+    return vec[:, 0].float(), lam[0].clamp(min=0).sqrt().item() / len(Rs) ** 0.5, lam[-1].sqrt().item()
 
 
 def main():
@@ -164,10 +201,13 @@ def main():
     ap.add_argument("--two_layer", type=int, default=-1, help="the block of the per-line steps (< --block)")
     ap.add_argument("--alpha", type=float, default=20.0, help="the per-line steps' write, in std of the residual on r")
     ap.add_argument("--insert", action="store_true", help="the rule's neurons in a new block at index --block")
+    ap.add_argument("--sharpen", type=int, default=-1, help="the block of the sharp 'empty cell' step (< --block)")
+    ap.add_argument("--sharpen_edges", type=float, nargs=2, default=(0.5, 0.7))
+    ap.add_argument("--sharpen_k", type=float, default=30.0)
     ap.add_argument("--data_dir", default="data/tok8192/fineweb-edu")
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
-    assert args.two_layer < args.block
+    assert args.two_layer < args.block and args.sharpen < args.block
     torch.set_float32_matmul_precision("high")
     ck = torch.load(args.ckpt, map_location="cpu", weights_only=True)
     tok = load_tokenizer(Path(ck["train_config"]["data_dir"]).parent / "tokenizer.json")
@@ -184,7 +224,7 @@ def main():
                 torch.ones_like(v) if k.endswith("norm.weight") else torch.zeros_like(v))
         ck["model_config"]["n_layer"] = L + 1
     two = args.two_layer >= 0
-    extra = 2 * len(lines) if two else 2
+    extra = 2 * len(lines) + 2 * (args.sharpen == args.two_layer) if two else 2
     for i in range(ck["model_config"]["n_layer"]):  # room for the new neurons in every block, zero where unused
         for name in ("w_gate", "w_up"):
             W = sd[f"blocks.{i}.mlp.{name}.weight"]
@@ -218,9 +258,18 @@ def main():
     negs = negative_prompts(tok, args.negatives, args.data_dir, args.plus) if args.negatives else {}
     nfit = {k: int(0.8 * len(v)) for k, v in negs.items()}
 
-    def fit_e(model, block, X):
+    def held(NX):
+        return {k: v[nfit[k] :].reshape(-1, v.size(-1)).cuda().float() for k, v in NX.items()}
+
+    def fit_one(X, NX):
+        """b, a readout of 1 at every token of every set: the constant."""
+        pairs = [(X[:n].reshape(-1, X.size(-1)), torch.ones(n * X.size(1), 1))]
+        pairs += [(v[: nfit[k]].reshape(-1, v.size(-1)), torch.ones(nfit[k] * v.size(1), 1)) for k, v in NX.items()]
+        return ridge(pairs)[:, 0]
+
+    def fit_e(model, block, X, NX=None):
         """e at block's MLP input, with the other tasks' tokens as negatives; and those tokens' inputs, held out."""
-        NX = {k: collect(model, v, block)[0] for k, v in negs.items()}
+        NX = NX if NX is not None else {k: collect(model, v, block)[0] for k, v in negs.items()}
         pairs = [(X[:n].reshape(-1, X.size(-1)), is_cell[:n].reshape(-1, 1).float())]
         pairs += [(v[: nfit[k]].reshape(-1, v.size(-1)), torch.zeros(nfit[k] * v.size(1), 1)) for k, v in NX.items()]
         if args.cell_weight > 1:  # the empty cells once more, so that they weigh cell_weight in all
@@ -240,7 +289,7 @@ def main():
                 a = (args.mine - 1) ** 0.5
                 Xh = torch.cat([v[: nfit[k]].reshape(-1, v.size(-1))[hard[k]] for k, v in NX.items()])
                 w = ridge(pairs + [(Xh * a, torch.zeros(len(Xh), 1))])[:, 0]
-        return w, {k: v[nfit[k] :].reshape(-1, v.size(-1)).cuda().float() for k, v in NX.items()}
+        return w, held(NX)
 
     def report_e(w_e, X, NXv):
         e = X[n:].cuda().float() @ w_e
@@ -263,16 +312,9 @@ def main():
         Y8 = torch.stack([part_labels(me, opp, "cell8") for me, opp in bb])  # (N, 64, 8)
         Xc1 = X1[:, POS]
         W_l = ridge([(Xc1[:n][empty[:n]], Y8[:n][empty[:n]])])  # (D, 8)
-        C = torch.zeros(R1.size(-1), R1.size(-1), dtype=torch.float64, device="cuda")
-        mu = sum(R1[i : i + 250].cuda().double().sum((0, 1)) for i in range(0, n, 250)) / (n * T)
-        for i in range(0, n, 250):
-            Rc = R1[i : min(i + 250, n)].reshape(-1, R1.size(-1)).cuda().double() - mu
-            C += Rc.T @ Rc
-        C /= n * T
-        lam, vec = torch.linalg.eigh(C)
-        r, sd_r = vec[:, 0].float(), lam[0].clamp(min=0).sqrt().item()
+        r, sd_r, top = quiet([R1], n)
         alpha = args.alpha * max(sd_r, 1e-3)
-        print(f"r: residual std {sd_r:.4f} along it (largest {lam[-1].sqrt():.1f}); the steps write alpha = {alpha:.3f} "
+        print(f"r: residual std {sd_r:.4f} along it (largest {top:.1f}); the steps write alpha = {alpha:.3f} "
               f"per line", flush=True)
         Xv1 = Xc1[n:].cuda().float()
         e1 = Xv1 @ w_e1
@@ -287,12 +329,57 @@ def main():
         for i, d in enumerate(lines):
             gate, up = neurons(w_e1, W_l[:, NAMES.index(d)], -0.75, -0.25, args.k, -1)
             put(b1, 2 * i, gate, up, (alpha * r)[:, None].expand(-1, 2))
-        del X1, R1, Xc1, Xv1
+        del Xc1, Xv1
         model = build()
+
+    if args.sharpen >= 0:  # a sharp step of "an empty cell" in block b0, written along s
+        b0 = args.sharpen
+        X0, R0 = (X1, R1) if two and b0 == b1 else collect(model, xp, b0)
+        NX0 = {k: collect(model, v, b0)[0] for k, v in negs.items()}
+        w_b0 = fit_one(X0, NX0)
+        w_e0, NX0v = fit_e(model, b0, X0, NX0)
+        print(f"block {b0}: the step's e", flush=True)
+        report_e(w_e0, X0, NX0v)
+        _, Rb = collect(model, xp[:n], args.block)
+        s_dir, sd_s, _ = quiet([R0, Rb], n, r if two else None)
+        a_s = args.alpha * max(sd_s, 1e-3)
+        lo_s, hi_s = args.sharpen_edges
+        step0 = lambda Xs: rise(Xs @ w_b0, Xs @ w_e0, lo_s, hi_s, args.sharpen_k) * (Xs @ w_b0)  # noqa: E731
+        F0 = torch.cat([step0(X0[i : i + 250].cuda().float()) for i in range(0, N, 250)])  # (N, T)
+        f0c = F0[n:][:, POS][empty[n:].cuda()]
+        print(f"  the step at the empty cells: mean {f0c.mean():.3f}, 1% {f0c.quantile(0.01):.3f}, below 0.9 "
+              f"{(f0c < 0.9).float().mean():.4f}; written x {a_s:.2f} along s (residual std {sd_s:.3f})", flush=True)
+        for k, v in NX0v.items():
+            fk = step0(v)
+            print(f"  the step on {k}: mean |.| {fk.abs().mean():.5f}, max {fk.abs().max():.3f}, share above 0.1 "
+                  f"{(fk.abs() > 0.1).float().mean():.5f}", flush=True)
+        gate, up = rise_neurons(w_b0, w_e0, lo_s, hi_s, args.sharpen_k, w_b0)
+        put(b0, 2 * len(lines) if two and b0 == b1 else 0, gate, up, (a_s * s_dir)[:, None].expand(-1, 2))
+        del X0, R0, NX0, NX0v, Rb
+        model = build()
+    if two:
+        del X1, R1
 
     X, R = collect(model, xp, args.block)
     w_e, NXv = fit_e(model, args.block, X)
     e = report_e(w_e, X, NXv)
+    w_m = None  # what the threshold's write is scaled by: e, or the sharp step read off s
+    if args.sharpen >= 0:
+        w_s = s_dir.cuda() / sd[f"blocks.{args.block}.mlp_norm.weight"].cuda().float()
+        NXb = {k: collect(model, v, args.block)[0] for k, v in negs.items()}
+        w_bb = fit_one(X, NXb)
+        del NXb
+        A = torch.stack([X[:n].reshape(-1, X.size(-1)).cuda().float() @ w for w in (w_s, w_bb)], 1)
+        coef = torch.linalg.lstsq(A.double(), F0[:n].reshape(-1, 1).double()).solution[:, 0].float()
+        w_m = coef[0] * w_s + coef[1] * w_bb
+        mc = (X[n:][:, POS].cuda().float() @ w_m)[empty[n:].cuda()]
+        mo = (X[n:].cuda().float() @ w_m)[~is_cell[n:].cuda()]
+        print(f"m (the step read at block {args.block}): at the empty cells mean {mc.mean():.3f}, 1% {mc.quantile(0.01):.3f}; "
+              f"other Othello tokens mean |m| {mo.abs().mean():.4f}, max {mo.abs().max():.3f}", flush=True)
+        for k, v in NXv.items():
+            mk = v @ w_m
+            print(f"  m on {k}: mean |m| {mk.abs().mean():.4f}, max {mk.abs().max():.3f}, share above 0.1 "
+                  f"{(mk.abs() > 0.1).float().mean():.5f}", flush=True)
     Xc = X[:, POS]
     w_g = ridge([(Xc[:n][empty[:n]], count[:n][empty[:n]][:, None])])[:, 0]
     Rf = R[:n][:, POS].float()
@@ -325,19 +412,21 @@ def main():
     print("step by true count at the legal cells: " + ", ".join(
         f"{int(c)}: {s[lv & (cv == c)].mean():.3f}" for c in cv[lv].unique().tolist()))
     other = ~is_cell[n:].cuda()
-    leak = (ramp(e, Xv @ w_g, lo, hi, args.k) * e)[other]
+    mult = lambda Xs, es: es if w_m is None else Xs @ w_m  # noqa: E731
+    leak = (ramp(e, Xv @ w_g, lo, hi, args.k) * mult(Xv, e))[other]
     print(f"write elsewhere on Othello (step e, x c |u| = {args.c * u.norm():.1f}): mean |.| {leak.abs().mean():.4f}, "
           f"share above 0.1 {(leak.abs() > 0.1).float().mean():.5f}")
     for k, v in NXv.items():
         ek = v @ w_e
-        lk = ramp(ek, v @ w_g, lo, hi, args.k) * ek
+        lk = ramp(ek, v @ w_g, lo, hi, args.k) * mult(v, ek)
         print(f"  write on {k}: mean |.| {lk.abs().mean():.4f}, share above 0.1 {(lk.abs() > 0.1).float().mean():.5f}")
 
-    gate, up = neurons(w_e, w_g, lo, hi, args.k, 1)
+    gate, up = neurons(w_e, w_g, lo, hi, args.k, 1, w_m)
     put(args.block, 0, gate, up, (-args.c * u)[:, None].expand(-1, 2))
     ck["model"], ck["model_config"] = sd, mcfg
     ck["compiled"] = {"rule": args.rule, "block": args.block, "c": args.c, "k": args.k, "base": args.ckpt,
                       "negatives": args.negatives, "plus": args.plus, "calibrate": args.calibrate, "edges": args.edges, "cell_weight": args.cell_weight, "mine": args.mine, "mine_at": args.mine_at, "two_layer": args.two_layer, "insert": args.insert,
+                      "sharpen": args.sharpen, "sharpen_edges": list(args.sharpen_edges), "sharpen_k": args.sharpen_k,
                       "lo": lo, "hi": hi}
     Path(args.out).parent.mkdir(parents=True, exist_ok=True)
     torch.save(ck, args.out)
@@ -345,7 +434,7 @@ def main():
     # the saved model against the function above, on the held-out prompts
     compiled = build()
     _, R2 = collect(compiled, xp[n:], args.block)
-    want = -args.c * (s * e[:, POS])[..., None] * u
+    want = -args.c * (s * mult(Xv[:, POS], e[:, POS]))[..., None] * u
     got = R2[:, POS].cuda().float() - R[n:][:, POS].cuda().float()
     print(f"saved {args.out}: change leaving block {args.block} at the board tokens, against the function: "
           f"relative error {(got - want).norm() / want.norm():.4f}")
