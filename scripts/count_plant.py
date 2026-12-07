@@ -54,6 +54,7 @@ FWD = ["up-left", "up", "up-right", "left"]  # the lines that run to earlier tok
 KMAX = 6  # the longest run of opponent discs on an 8 x 8 board
 N_PROBE = len(FWD) * (1 + KMAX)
 LAYERS = (2, 4, 6, 8, 10)  # the residual entering block l (10: leaving the last)
+ALL = tuple(range(1, 11))  # --probe scoped reads every layer at once
 POS = [cell_pos(s) for s in range(64)]
 LINES = {"two": NAMES, "three": NAMES, "normal": NAMES, "h": ["left", "right"], "v": ["up", "down"]}
 THETA = {"two": 1.5, "three": 2.5, "normal": 0.5, "h": 0.5, "v": 0.5}
@@ -132,13 +133,13 @@ def line_count(me, opp, lines):
 
 
 @torch.no_grad()
-def board_resid(model, x, batch_size=250):
-    """(N, 64, len(LAYERS), D) float16 on the CPU: the residual at every board token."""
+def board_resid(model, x, layers=LAYERS, batch_size=250):
+    """(N, 64, len(layers), D) float16 on the CPU: the residual at every board token."""
     out = []
     for i in range(0, len(x), batch_size):
-        with capture(model, "resid", LAYERS) as rs, torch.autocast("cuda", dtype=torch.bfloat16):
+        with capture(model, "resid", layers) as rs, torch.autocast("cuda", dtype=torch.bfloat16):
             model(x[i : i + batch_size].cuda(), last=True)
-        out.append(torch.stack([rs[l][0][:, POS] for l in LAYERS], 2).half().cpu())
+        out.append(torch.stack([rs[l][0][:, POS] for l in layers], 2).half().cpu())
     return torch.cat(out)
 
 
@@ -146,9 +147,9 @@ def fit_probes(H, Y, S, n_val, l2=1e-5):
     """Logistic regressions on every layer (standardized inputs, L-BFGS); each probe keeps the layer with the lowest
     held-out loss. Returns {layer (n,), w (n, D), b (n,)} in the raw residual's units and the held-out table (AUROC
     over every board token, and over the tokens in scope S)."""
-    n, D = len(H) - n_val, H.size(-1)
-    ytr, yva = Y[:n].reshape(-1, N_PROBE).cuda(), Y[n:].reshape(-1, N_PROBE).cuda()
-    sva = S[n:].reshape(-1, N_PROBE).cuda()
+    n, D, K = len(H) - n_val, H.size(-1), Y.size(-1)
+    ytr, yva = Y[:n].reshape(-1, K).cuda(), Y[n:].reshape(-1, K).cuda()
+    sva = S[n:].reshape(-1, K).cuda()
     bce = torch.nn.functional.binary_cross_entropy_with_logits
     fits, table = [], {}
     for li, l in enumerate(LAYERS):
@@ -156,7 +157,7 @@ def fit_probes(H, Y, S, n_val, l2=1e-5):
         mu, sd = X.mean(0), X.std(0) + 1e-4
         X = (X - mu) / sd
         Xv = (H[n:, :, li].reshape(-1, D).cuda().float() - mu) / sd
-        w = torch.zeros(D, N_PROBE, device="cuda", requires_grad=True)
+        w = torch.zeros(D, K, device="cuda", requires_grad=True)
         p0 = ytr.mean(0).clamp(1e-5, 1 - 1e-5)
         b = torch.log(p0 / (1 - p0)).clone().requires_grad_(True)
         opt = torch.optim.LBFGS([w, b], lr=1, max_iter=300, history_size=20, line_search_fn="strong_wolfe")
@@ -171,27 +172,102 @@ def fit_probes(H, Y, S, n_val, l2=1e-5):
         with torch.no_grad():
             zv = Xv @ w + b
             loss_v = bce(zv, yva, reduction="none").mean(0)
-            for j in range(N_PROBE):
+            for j in range(K):
                 m = sva[:, j]
                 table[l, j] = {"loss": loss_v[j].item(), "auroc": auroc(zv[:, j].cpu(), yva[:, j].cpu()),
                                "auroc_scope": auroc(zv[m, j].cpu(), yva[m, j].cpu()), "n_pos": int(yva[:, j].sum()),
                                "n_scope": int(m.sum())}
             fits.append(((w / sd[:, None]).T.detach(), (b - (mu / sd) @ w).detach()))
         del X, Xv
-    best = [min(LAYERS, key=lambda l: table[l, j]["loss"]) for j in range(N_PROBE)]
+    best = [min(LAYERS, key=lambda l: table[l, j]["loss"]) for j in range(K)]
     w = torch.stack([fits[LAYERS.index(l)][0][j] for j, l in enumerate(best)])
     b = torch.stack([fits[LAYERS.index(l)][1][j] for j, l in enumerate(best)])
     return {"layer": torch.tensor(best), "w": w, "b": b}, table
 
 
+def fit_softmax(X, y, Xv, n_cls, l2=1e-5):
+    """Multinomial logistic regression (standardized inputs, L-BFGS): (W (F, n_cls), b) in the raw units and the
+    held-out class probabilities of Xv."""
+    mu, sd = X.mean(0), X.std(0) + 1e-4
+    X, Xv = (X - mu) / sd, (Xv - mu) / sd
+    w = torch.zeros(X.size(1), n_cls, device="cuda", requires_grad=True)
+    b = torch.zeros(n_cls, device="cuda", requires_grad=True)
+    opt = torch.optim.LBFGS([w, b], lr=1, max_iter=300, history_size=20, line_search_fn="strong_wolfe")
+
+    def closure():
+        opt.zero_grad()
+        loss = torch.nn.functional.cross_entropy(X @ w + b, y) + l2 * (w**2).sum()
+        loss.backward()
+        return loss
+
+    opt.step(closure)
+    with torch.no_grad():
+        return (w / sd[:, None]).detach(), (b - (mu / sd) @ w).detach(), torch.softmax(Xv @ w + b, -1)
+
+
+def fit_scoped(H, Y, S, n_val):
+    """--probe scoped (stage 14k): per side and direction, a gate "the token is in scope" (part_scope: a linear probe
+    on one layer, as fit_probes) times a classifier over the tokens in scope only, on every layer at once (H: (N, 64,
+    len(ALL), D)): cell: not legal / legal; disc: not sealing / sealing a run of k = 1..6. The binary probes of 14h
+    were fitted on every token, where the long runs are rare, and read most of them below 0.5."""
+    n = len(H) - n_val
+    cols = list(range(len(FWD))) + [len(FWD) + j * KMAX for j in range(len(FWD))]  # the gate's column, cell then disc
+    gate, _ = fit_probes(H[:, :, [ALL.index(l) for l in LAYERS]], S[..., cols].float(),
+                         torch.ones_like(S[..., cols]), n_val)
+    cls = []
+    for i, col in enumerate(cols):
+        j = i % len(FWD)
+        sc = S[..., col]
+        if i < len(FWD):
+            y = Y[..., j].long()
+        else:
+            z = Y[..., len(FWD) + j * KMAX : len(FWD) + (j + 1) * KMAX]
+            y = torch.where(z.sum(-1) > 0, z.argmax(-1) + 1, 0)
+        n_cls = 2 if i < len(FWD) else KMAX + 1
+        w, b, _ = fit_softmax(H[:n][sc[:n]].flatten(1).float().cuda(), y[:n][sc[:n]].cuda(),
+                              H[n:][sc[n:]].flatten(1).float().cuda(), n_cls)
+        cls.append((w, b))
+    return {"kind": "scoped", "gate": gate, "cls": cls}
+
+
+def probe_layers(probes):
+    return list(ALL) if probes.get("kind") == "scoped" else probes["layer"].unique().tolist()
+
+
+def parts(probes, Hb):
+    """P (B, 64, N_PROBE): what each probe reads at each board token, from {layer: (B, 64, D)}."""
+    B = next(iter(Hb.values())).size(0)
+    if probes.get("kind") != "scoped":
+        Z = torch.empty(B, 64, N_PROBE, device="cuda")
+        for l in probes["layer"].unique().tolist():
+            idx = (probes["layer"] == l).nonzero()[:, 0].cuda()
+            Z[:, :, idx] = Hb[l].float() @ probes["w"][idx].T + probes["b"][idx]
+        return torch.sigmoid(Z)
+    gate = parts(probes["gate"], Hb)[..., : 2 * len(FWD)]  # (B, 64, 8): the gate probes, cell then disc
+    X = torch.cat([Hb[l].float() for l in ALL], -1)
+    P = torch.empty(B, 64, N_PROBE, device="cuda")
+    for i, (w, b) in enumerate(probes["cls"]):
+        p = torch.softmax(X @ w + b, -1) * gate[..., i : i + 1]
+        j = i % len(FWD)
+        if i < len(FWD):
+            P[..., j] = p[..., 1]
+        else:
+            P[..., len(FWD) + j * KMAX : len(FWD) + (j + 1) * KMAX] = p[..., 1:]
+    return P
+
+
 def probe_g(probes, rs, W):
     """g (B, 64) from the residuals of one forward pass ({layer: (B, T, D)})."""
-    B = next(iter(rs.values())).size(0)
-    Z = torch.empty(B, 64, N_PROBE, device="cuda")
-    for l in probes["layer"].unique().tolist():
-        idx = (probes["layer"] == l).nonzero()[:, 0].cuda()
-        Z[:, :, idx] = rs[l][:, POS].float() @ probes["w"][idx].T + probes["b"][idx]
-    return torch.sigmoid(Z).reshape(B, -1) @ W
+    P = parts(probes, {l: rs[l][:, POS] for l in probe_layers(probes)})
+    return P.reshape(len(P), -1) @ W
+
+
+def to_device(probes, dev):
+    if isinstance(probes, dict):
+        return {k: v if k in ("layer", "kind") else to_device(v, dev) for k, v in probes.items()}
+    if isinstance(probes, (list, tuple)):
+        return type(probes)(to_device(v, dev) for v in probes)
+    return probes.to(dev)
 
 
 class Planted(torch.nn.Module):
@@ -207,7 +283,7 @@ class Planted(torch.nn.Module):
         cfg, B = self.cfg, x.size(0)
         if cfg is None:
             return self.model(x, last=True)
-        layers = self.probes["layer"].unique().tolist()
+        layers = probe_layers(self.probes)
         with capture(self.model, "resid", layers) as rs:
             logits = self.model(x, last=True).float()
         g = cfg["oracle_g"] if cfg["oracle_g"] is not None else probe_g(self.probes, {l: rs[l][0] for l in layers}, cfg["W"])
@@ -241,6 +317,8 @@ def main():
     ap.add_argument("--beta", type=float, default=10.0, help="for the controls and the sanity check")
     ap.add_argument("--rules", default="two,h", help="comma-separated, from " + ",".join(sorted(PREFIX)))
     ap.add_argument("--no_play", action="store_true", help="only the probes and the circuit's counts")
+    ap.add_argument("--probe", choices=("binary", "scoped"), default="binary",
+                    help="binary: 14h's probes; scoped: 14k's gate times in-scope classifier on every layer")
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
     torch.set_float32_matmul_precision("high")
@@ -249,21 +327,32 @@ def main():
 
     items = probe_items(args.n_probe)
     bb = boards(items)
-    H = board_resid(model, prompts(tok, items))
+    layers = ALL if args.probe == "scoped" else LAYERS
+    H = board_resid(model, prompts(tok, items), layers)
     Y = torch.stack([part_labels(me, opp) for me, opp in bb])
     S = torch.stack([part_scope(me, opp) for me, opp in bb])
-    probes, table = fit_probes(H, Y, S, args.n_val)
+    probes = fit_scoped(H, Y, S, args.n_val) if args.probe == "scoped" else fit_probes(H, Y, S, args.n_val)[0]
+    n = len(H) - args.n_val
+    with torch.no_grad():  # every probe's held-out reading, the same way for both kinds
+        Pv = torch.cat([parts(probes, {l: H[i : i + 250, :, layers.index(l)].cuda() for l in probe_layers(probes)})
+                        for i in range(n, len(H), 250)]).cpu()
     del H
     names = [f"cell/{d}" for d in FWD] + [f"disc/{d}/{k}" for d in FWD for k in range(1, KMAX + 1)]
-    probe_rows = {names[j]: {"layer": int(probes["layer"][j]), **table[int(probes["layer"][j]), j],
-                             "auroc_scope_by_layer": {l: table[l, j]["auroc_scope"] for l in LAYERS}}
-                  for j in range(N_PROBE)}
-    for name, r in probe_rows.items():
-        print(f"probe {name:18s} layer {r['layer']:2d}  held-out auroc {r['auroc']:.4f}, in scope "
-              f"{r['auroc_scope']:.4f}  loss {r['loss']:.5f}  positives {r['n_pos']} of {r['n_scope']} in scope",
-              flush=True)
+    probe_rows = {}
+    for j, name in enumerate(names):
+        y, m, p = Y[n:, :, j], S[n:, :, j], Pv[..., j]
+        pos = y == 1
+        probe_rows[name] = {"layer": int(probes["layer"][j]) if args.probe == "binary" else None,
+                            "auroc_scope": auroc(p[m], y[m]), "n_pos": int(pos.sum()), "n_scope": int(m.sum()),
+                            "miss": (p[pos] < 0.5).float().mean().item() if pos.any() else float("nan"),
+                            "mean_p_pos": p[pos].mean().item() if pos.any() else float("nan"),
+                            "p_sum_neg": p[~pos].sum().item()}
+        r = probe_rows[name]
+        print(f"probe {name:18s} held-out in scope auroc {r['auroc_scope']:.4f}  positives {r['n_pos']} of "
+              f"{r['n_scope']}: read < 0.5 {r['miss']:.3f}, mean {r['mean_p_pos']:.3f}; sum on negatives "
+              f"{r['p_sum_neg']:.1f}", flush=True)
     Path(args.out).parent.mkdir(parents=True, exist_ok=True)
-    torch.save({k: v.cpu() for k, v in probes.items()}, Path(args.out).with_suffix(".probes.pt"))
+    torch.save(to_device(probes, "cpu"), Path(args.out).with_suffix(".probes.pt"))
 
     Ws = {rule: wiring(lines).cuda() for rule, lines in LINES.items()}
     results = {"args": vars(args), "probes": probe_rows, "rows": {}, "circuit": {}}
@@ -278,7 +367,7 @@ def main():
         planted = Planted(model, probes, data.x.size(1), data.col_ids, data.row_ids)
 
         # the circuit's counts on the eval boards, before any behavior
-        with (capture(model, "resid", probes["layer"].unique().tolist()) as rs, torch.no_grad(),
+        with (capture(model, "resid", probe_layers(probes)) as rs, torch.no_grad(),
               torch.autocast("cuda", dtype=torch.bfloat16)):
             model(data.x.cuda(), last=True)
         rsd = {l: v[0] for l, v in rs.items()}
@@ -295,6 +384,7 @@ def main():
                 "auroc": auroc(g[hit].cpu(), pos.cpu()),
                 "acc": ((g[hit] > THETA[crule]) == pos).float().mean().item(),
                 "mean_g_by_count": {int(c): g[legal & (true == c)].mean().item() for c in true[legal].unique().tolist()},
+                "one_below_half": (g[legal & (true == 1)] < 0.5).float().mean().item(),
             }
             print(f"circuit on {rule} eval, {crule} lines: {results['circuit'][f'{rule}/{crule}']}", flush=True)
         oracle_g = {crule: part_y.reshape(len(ev), -1) @ Ws[crule] for crule in LINES}

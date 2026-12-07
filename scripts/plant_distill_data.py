@@ -21,7 +21,7 @@ from pinwheel.othello import sq_name
 from pinwheel.qa import QA_DIR, load_set
 
 sys.path.insert(0, str(Path(__file__).parent))
-from count_plant import LINES, THETA, Planted, wiring  # noqa: E402
+from count_plant import LINES, THETA, Planted, to_device, wiring  # noqa: E402
 from hrule_data import PREFIX, rule_sets  # noqa: E402
 
 
@@ -34,11 +34,12 @@ def main():
     ap.add_argument("--beta", type=float, default=10.0)
     ap.add_argument("--kappa", type=float, default=8.0)
     ap.add_argument("--chunk", type=int, default=1000)
+    ap.add_argument("--tag", default="", help="the sets are named {prefix}-plant{tag}-train-{N}")
     args = ap.parse_args()
     torch.set_float32_matmul_precision("high")
     sizes = sorted(map(int, args.sizes.split(",")))
     model, _, tok = load_ckpt(args.ckpt, "cuda")
-    probes = {k: v if k == "layer" else v.cuda() for k, v in torch.load(args.probes).items()}
+    probes = to_device(torch.load(args.probes), "cuda")
     pre = PREFIX[args.rule]
     items = load_set(f"{pre}-train-16384")[: int(max(sizes) * 1.05) + 64]
     cfg = {"W": wiring(LINES[args.rule]).cuda(), "theta": THETA[args.rule], "kappa": args.kappa, "beta": args.beta,
@@ -59,9 +60,9 @@ def main():
     print(f"{len(items)} positions, {len(items) - len(kept)} malformed answers skipped")
     assert len(kept) >= max(sizes), len(kept)
     for size in sizes:
-        with open(QA_DIR / f"{pre}-plant-train-{size}.jsonl", "w") as f:
+        with open(QA_DIR / f"{pre}-plant{args.tag}-train-{size}.jsonl", "w") as f:
             f.writelines(json.dumps(it) + "\n" for it in kept[:size])
-        print(f"{pre}-plant-train-{size}: of the answers {sum(legal[:size]) / size:.3f} obey the rule, "
+        print(f"{pre}-plant{args.tag}-train-{size}: of the answers {sum(legal[:size]) / size:.3f} obey the rule, "
               f"{sum(engine[:size]) / size:.3f} are the engine's move")
 
 
