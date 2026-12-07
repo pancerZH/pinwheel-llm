@@ -1,5 +1,8 @@
-"""Rewire Othello to the horizontal rule by hand (stage 14d): turn off what computes legality along the vertical and
-diagonal lines, keep the row lines, and see whether the model then plays only moves that outflank along their row.
+"""Rewire Othello to a changed rule by hand (scripts/hrule_data.py). Stage 14d, the horizontal rule: turn off what
+computes legality along the vertical and diagonal lines, keep the row lines, and see whether the model then plays only
+moves that outflank along their row. Stage 14f, the two-line rule (--rule two): weaken the evidence of every line by
+the same factor, so that if the readout adds up the lines' evidence, a square sealed along one line falls below the
+threshold before one sealed along two.
 
 Legality along a line is computed where the line ends later in the text (stage 11): at the empty cell for the lines
 going up (up-left, up, up-right; and left, which stays), at the own disc that seals the line for the lines going
@@ -15,10 +18,16 @@ discs:
               (difference of means on the fit positions); against three random directions per side and layer
   abl1000+proj  both
 
-Scored on 1000 held-out positions where the rule matters: the greedy move is legal by the horizontal rule, by the
-normal rule, or legal only through the vertical and diagonal lines (what the edit should remove); the probability
-mass on those sets; exact match with the best horizontal move. Language and the other games as in mirror_edit.py.
-With --no_edit the checkpoint is scored as it is (fine-tuned baselines).
+With --rule two the directions are the four lines per side (the three up directions and left: the cell's left line,
+and at the disc the line coming from a cell to its right), so every line of a square is covered, and the edits are:
+
+  scale<g>    at every block's output, shrink the residual's component along those four directions per side (around
+              the mean) by the factor g: g = 1 is proj; against four random directions per side and layer at g = 0.5
+
+Scored on 1000 held-out positions where the rule matters: the greedy move is legal by the new rule ("h" in the
+output, for either rule), by the normal rule, or legal by the normal rule only ("other": what the edit should
+remove); the probability mass on those sets; exact match with the best move by the new rule. Language and the other
+games as in mirror_edit.py. With --no_edit the checkpoint is scored as it is (fine-tuned baselines).
 
     uv run python scripts/hrule_edit.py ckpt/10e-quint-canon-120k.pt --out runs/interp/hrule-10e.json
 """
@@ -40,9 +49,10 @@ from pinwheel.qa import load_set
 from pinwheel.tokenizer import token_byte_lengths
 
 sys.path.insert(0, str(Path(__file__).parent))
-from hrule_data import hlegal  # noqa: E402
+from hrule_data import PREFIX, rule_sets  # noqa: E402
 
 UP = ["up-left", "up", "up-right"]
+DIRS = {"h": UP, "two": UP + ["left"]}
 GAMES = ("mines-dev", "tiles-dev-after", "cube8-dev")
 
 
@@ -65,6 +75,7 @@ class Edit:
         self.model, self.n_mean = model, n_mean  # n_mean[side]: (L, F) neuron means at that side's tokens
         self.neurons = {}  # (side, layer) -> LongTensor
         self.proj = {}  # (side, layer) -> (Q (d, k), mu (d,))
+        self.gamma = 1.0  # the share of the component along Q that is removed
         self.pos = None  # side -> (N, T) bool
 
     def __enter__(self):
@@ -98,22 +109,22 @@ class Edit:
             return None
         for side in todo:
             Q, mu = (t.to(out.dtype) for t in self.proj[side, l])
-            out = torch.where(self._mask(side, out), out - ((out - mu) @ Q) @ Q.T, out)
+            out = torch.where(self._mask(side, out), out - self.gamma * ((out - mu) @ Q) @ Q.T, out)
         return out
 
 
 @torch.no_grad()
-def fit(model, items, dev):
+def fit(model, items, dev, dirs=UP):
     """On the fit positions: the neuron means at the cells and discs, and per layer and side the difference-of-means
-    directions for the three up directions."""
+    directions for `dirs`."""
     x = prompts(model.tok, items).to(dev)
     pos = dict(zip(("cell", "disc"), (m.to(dev) for m in masks(items, x.size(1)))))
     # labels per token: legal (sealed) through d, among tokens whose next disc in d is the opponent's; else -1
-    lab = {(side, d): torch.full(x.shape, -1, dtype=torch.int8) for side in pos for d in UP}
+    lab = {(side, d): torch.full(x.shape, -1, dtype=torch.int8) for side in pos for d in dirs}
     for i, (me, opp) in enumerate(boards(items)):
         for side, labels in (("cell", cell_labels(me, opp)), ("disc", seal_labels(me, opp))):
             for s, adj, leg in labels:
-                for d in UP:
+                for d in dirs:
                     k = NAMES.index(d)
                     if adj[k]:
                         lab[side, d][i, cell_pos(s)] = int(leg[k])
@@ -128,7 +139,7 @@ def fit(model, items, dev):
         for side, m in pos.items():
             r_mean[side, l] = o[m].float().mean(0)
             r_diff[side, l] = torch.stack([o[lab[side, d] == 1].float().mean(0) - o[lab[side, d] == 0].float().mean(0)
-                                           for d in UP], 1)
+                                           for d in dirs], 1)
 
     hooks = [b.mlp.w_down.register_forward_pre_hook(lambda m, a, l=l: on_neurons(l, a[0]))
              for l, b in enumerate(model.blocks)]
@@ -146,6 +157,7 @@ def fit(model, items, dev):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("ckpt")
+    ap.add_argument("--rule", choices=sorted(PREFIX), default="h")
     ap.add_argument("--no_edit", action="store_true")
     ap.add_argument("--cell_neurons", default="runs/interp/cell-legality-10e.pt")
     ap.add_argument("--disc_neurons", default="runs/interp/seal-side-10e.pt")
@@ -161,9 +173,10 @@ def main():
     model, mcfg, tok = load_ckpt(args.ckpt, dev)
     model.tok = tok
     L, F = mcfg.n_layer, mcfg.d_ff
-    items = load_set("othello-hrule-eval1000")
+    pre = PREFIX[args.rule]
+    items = load_set(f"{pre}-eval1000")
     data = OthelloSet(tok, items)
-    hl, other = zip(*(hlegal(me, opp) for me, opp in boards(items)))
+    hl, other = zip(*(rule_sets(me, opp, args.rule) for me, opp in boards(items)))
     to_mask = lambda sets: torch.tensor([[s in ss for s in range(64)] for ss in sets])  # noqa: E731
     sets = {"h": to_mask(hl), "other": to_mask(other), "normal": data.legal.clone()}
     cell, disc = masks(items, data.x.size(1))
@@ -173,10 +186,18 @@ def main():
 
     edits = [("none", {})]
     if not args.no_edit:
-        n_mean, dirs, counts = fit(model, load_set("othello-hrule-fit1000"), dev)
+        n_mean, dirs, counts = fit(model, load_set(f"{pre}-fit1000"), dev, DIRS[args.rule])
         print("fit labels (sealed, not):", counts)
-        dsel = {"cell": torch.load(args.cell_neurons), "disc": torch.load(args.disc_neurons)}
         gen = torch.Generator().manual_seed(0)
+        k_dirs = len(DIRS[args.rule])
+        proj = {key: v for key, v in dirs.items()}
+        proj_rand = {key: (torch.linalg.qr(torch.randn(mcfg.d_model, k_dirs, generator=gen))[0].to(dev), mu)
+                     for key, (_, mu) in dirs.items()}
+    if not args.no_edit and args.rule == "two":
+        edits += [(f"scale{g}", {"proj": proj, "gamma": g}) for g in (0.25, 0.5, 0.75, 1.0)]
+        edits += [("scale0.5_rand", {"proj": proj_rand, "gamma": 0.5})]
+    elif not args.no_edit:
+        dsel = {"cell": torch.load(args.cell_neurons), "disc": torch.load(args.disc_neurons)}
 
         def top(k):
             out = {}
@@ -193,9 +214,6 @@ def main():
         def rand_like(neurons):
             return {key: torch.randperm(F, generator=gen)[: len(v)].to(dev) for key, v in neurons.items()}
 
-        proj = {key: v for key, v in dirs.items()}
-        proj_rand = {key: (torch.linalg.qr(torch.randn(mcfg.d_model, 3, generator=gen))[0].to(dev), mu)
-                     for key, (_, mu) in dirs.items()}
         for k in (100, 300, 1000):
             nk = top(k)
             edits += [(f"abl{k}", {"neurons": nk}), (f"abl{k}_rand", {"neurons": rand_like(nk)})]
@@ -206,7 +224,7 @@ def main():
     with Edit(model, n_mean if not args.no_edit else None) as ed:
         ed.pos = {"cell": cell, "disc": disc}
         for name, e in edits:
-            ed.neurons, ed.proj = e.get("neurons", {}), e.get("proj", {})
+            ed.neurons, ed.proj, ed.gamma = e.get("neurons", {}), e.get("proj", {}), e.get("gamma", 1.0)
             r = {"n_neurons": sum(len(v) for v in ed.neurons.values())}
             for key, legal in sets.items():
                 d = copy.copy(data)
@@ -221,8 +239,8 @@ def main():
             r["text"] = text_scores(model, text, token_bytes, args.text_tokens) if name == "none" else None
             r["games"] = {g: answer_scores(model, tok, it) for g, it in games.items()} if name == "none" else None
             rows[name] = r
-            print(f"{name:13s} neurons {r['n_neurons']:5d}  H-legal {r['rate_h']:.3f} (mass {r['mass_h']:.3f})  "
-                  f"V/D-only {r['rate_other']:.3f} (mass {r['mass_other']:.3f})  normal-legal {r['rate_normal']:.3f}  "
+            print(f"{name:13s} neurons {r['n_neurons']:5d}  new-rule legal {r['rate_h']:.3f} (mass {r['mass_h']:.3f})  "
+                  f"normal-only {r['rate_other']:.3f} (mass {r['mass_other']:.3f})  normal-legal {r['rate_normal']:.3f}  "
                   f"em {r['em']:.3f}  malformed {r['malformed']:.3f}   [{time.time() - t0:.0f}s]", flush=True)
     t = rows["none"]["text"]
     print(f"unedited: bpb {t['bpb']:.4f}  " + "  ".join(f"{g.split('-')[0]} {s['tf_em']:.3f}/{s['nll']:.3f}"

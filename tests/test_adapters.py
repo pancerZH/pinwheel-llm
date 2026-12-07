@@ -52,3 +52,12 @@ def test_side_network_starts_as_the_base_matches_the_cache_and_round_trips(tmp_p
                 "train_config": {"data_dir": "data/tok8192/fineweb-edu"}}, path)
     loaded, _ = load_checkpoint(path, device="cpu")
     assert torch.allclose(loaded(x), full, atol=1e-6)
+
+
+def test_only_trains_the_named_parameters_and_adds_nothing():
+    model, _ = model_and_input()
+    params = attach(model, "only:blocks.1.mlp.,blocks.0.attn.")
+    names = {n for n, p in model.named_parameters() if p.requires_grad}
+    assert names == {n for n in GPT(TINY).state_dict() if n.startswith(("blocks.1.mlp.", "blocks.0.attn."))}
+    assert "blocks.0.attn_norm.weight" not in names and sum(p.numel() for p in params) > 0
+    assert set(model.state_dict()) == set(GPT(TINY).state_dict())

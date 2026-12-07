@@ -1,4 +1,5 @@
-"""Adapters on a frozen base (stage 7l): LoRA on every linear layer of the blocks, or a ladder side network.
+"""Adapters on a frozen base (stage 7l): LoRA on every linear layer of the blocks, or a ladder side network; or only
+some of the model's own weights trained (stage 14e).
 
     lora:<r>     each nn.Linear in the blocks gets W x + s B A x, A (r, in) and B (out, r), B starting at 0 and
                  s = 4 / sqrt(r) (1 at r = 16; rank-stabilized, so one lr suits every rank). merge_lora folds B A
@@ -8,6 +9,8 @@
                  which then passes a SwiGLU MLP (hidden 4 * width); the side stream is projected back up (from 0)
                  and added to the trunk's output before the final norm. It needs no backward pass through the
                  trunk, and no cache of its own when generating. Saved with the checkpoint as "side".
+    only:<names> the model's own parameters whose names start with one of the comma-separated prefixes (e.g.
+                 blocks.9.mlp.,blocks.8.attn.) are trained, the rest frozen; nothing is added.
 """
 
 import math
@@ -73,10 +76,17 @@ class SideNet(nn.Module):
 
 
 def attach(model, spec):
-    """Freeze the model and add the adapter `spec` (lora:<r> or side:<width>); returns the trainable parameters."""
-    kind, size = spec.split(":")
+    """Freeze the model and add the adapter `spec` (lora:<r>, side:<width> or only:<names>); returns the trainable
+    parameters."""
+    kind, size = spec.split(":", 1)
     model.requires_grad_(False)
-    if kind == "lora":
+    if kind == "only":
+        prefixes = tuple(size.split(","))
+        for name, p in model.named_parameters():
+            p.requires_grad_(name.startswith(prefixes))
+        if not any(p.requires_grad for p in model.parameters()):
+            raise ValueError(f"no parameter matches {spec}")
+    elif kind == "lora":
         add_lora(model, int(size))
     elif kind == "side":
         model.side = SideNet(model.cfg.d_model, model.cfg.n_layer, int(size)).to(model.tok_emb.weight.device)

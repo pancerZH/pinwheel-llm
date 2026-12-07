@@ -56,7 +56,8 @@ class SFTConfig:
     max_new_tokens: int = 32  # greedy answer budget of the final dev score (64 for summaries)
     final_weight: float = 1.0  # loss weight of the answer's last token before <|end|> (stage 7d: the move)
     decision_only: bool = False  # loss on that token and <|end|> only, not on a worked answer before them
-    adapter: str = ""  # lora:<r> or side:<width>: freeze the model and train only that (pinwheel.adapters, stage 7l)
+    adapter: str = ""  # lora:<r> or side:<width>: freeze the model and train only that (pinwheel.adapters, stage 7l);
+    # only:<names>: train only the parameters whose names start with one of these prefixes (stage 14e)
     replay_data: str = ""  # pretraining text to keep training on (a tokenized data dir), against forgetting
     replay_seqs: int = 0  # windows of it per step: their mean next-token loss, times replay_weight, joins the step's
     replay_len: int = 1024  # loss (itself the mean over the answer tokens), so token counts do not set the balance
@@ -543,7 +544,7 @@ def main():
         from pinwheel.adapters import merge_lora
 
         merge_lora(model)
-    elif cfg.adapter:
+    elif cfg.adapter.startswith("side:"):
         extra["side"] = model.side.width
     torch.save({"model": model.state_dict(), "model_config": asdict(mcfg), "train_config": base["train_config"],
                 "sft_config": asdict(cfg), "step": max_steps, **extra}, Path("ckpt") / f"{run}.pt")
