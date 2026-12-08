@@ -52,8 +52,11 @@ rounds grow what the new world still needs; with --prune 0 the new units are onl
 import argparse
 import copy
 import json
+import os
 import sys
 from pathlib import Path
+
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "4")  # its solves are 640 x 640: 16 threads made them 50-100 times slower
 
 import numpy as np
 import torch

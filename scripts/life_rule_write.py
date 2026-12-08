@@ -24,8 +24,11 @@ token is the argmax at its position, which is exactly when greedy decoding write
 
 import argparse
 import json
+import os
 from contextlib import nullcontext
 from pathlib import Path
+
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "4")  # its solves are 640 x 640: 16 threads made them 50-100 times slower
 
 import numpy as np
 import torch
@@ -131,28 +134,43 @@ def ridge_cv(X, y, groups, alphas=(1e-4, 1e-3, 1e-2, 1e-1, 1), Xn=None, neg_shar
     such as text), weighing neg_share of the total. intercept=False: no intercept (b = 0). Returns (w, b, out-of-fold scores with the chosen strength,
     strength)."""
     folds = groups % 5
-    wt = np.where(y > 0, 0.5 / max(y.sum(), 1), 0.5 / max((1 - y).sum(), 1))
+    pos = y > 0
+    wp, wq = 0.5 / max(pos.sum(), 1), 0.5 / max((~pos).sum(), 1)  # the weight of a target row, of another row
+    # weighted sums per fold, from which each of the 26 fits puts its normal equations together (instead of
+    # concatenating and reweighting the rows, the negatives among them, for every fit)
+    st = []
+    for f in range(5):
+        m = folds == f
+        Xf, wf = X[m], np.where(pos[m], wp, wq)
+        st.append((np.array([wf.sum()]), (Xf * wf[:, None]).T @ Xf, wf @ Xf, (wf * y[m]) @ Xf, np.array([wf @ y[m]])))
+    if Xn is not None:
+        yn = np.broadcast_to(neg_y, (len(Xn),)).astype(float)
+        neg = [Xn.T @ Xn / len(Xn), Xn.mean(0), yn @ Xn / len(Xn), yn.mean()]
 
-    def fit(rows, a):
-        Xf, yf, wf = X[rows], y[rows], wt[rows]
+    def fit(fs, a):
+        s, G, mu, b, ym = (sum(st[f][i] for f in fs) for i in range(5))
+        k = 1 / s[0] if Xn is None else (1 - neg_share) / s[0]
+        G, mu, b, ym = k * G, k * mu, k * b, k * ym[0]
         if Xn is not None:
-            wf = wf / wf.sum() * (1 - neg_share)
-            Xf, yf = np.concatenate([Xf, Xn]), np.concatenate([yf, np.broadcast_to(neg_y, (len(Xn),))])
-            wf = np.concatenate([wf, np.full(len(Xn), neg_share / len(Xn))])
-        return _ridge(Xf, yf, wf, a, intercept)
+            G, mu, b, ym = (G + neg_share * neg[0], mu + neg_share * neg[1], b + neg_share * neg[2],
+                            ym + neg_share * neg[3])
+        if not intercept:
+            return np.linalg.solve(G + a * np.eye(len(G)), b), 0.0
+        w = np.linalg.solve(G - np.outer(mu, mu) + a * np.eye(len(G)), b - mu * ym)  # centred: weights sum to 1
+        return w, ym - mu @ w
 
     best = None
     for a in alphas:
         oof = np.zeros(len(y))
         for f in range(5):
-            tr, te = folds != f, folds == f
-            w, b = fit(tr, a)
+            te = folds == f
+            w, b = fit([g for g in range(5) if g != f], a)
             oof[te] = X[te] @ w + b
         t = best_threshold(oof, y > 0)
         gain = np.sum((oof > t) & (y > 0)) - np.sum((oof > t) & (y == 0))
         if best is None or gain > best[0]:
             best = (gain, a, oof)
-    w, b = fit(np.ones(len(y), bool), best[1])
+    w, b = fit(range(5), best[1])
     return w, b, best[2], best[1]
 
 
