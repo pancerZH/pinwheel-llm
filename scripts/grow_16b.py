@@ -1,20 +1,26 @@
-"""Stage 16b: port Stage 17's key mechanisms back onto the 5-skill model (11d: Othello & Minesweeper).
+"""Stage 16b (unified): adaptive single-layer / cross-layer growth + prune-grow-prune on 11d.
 
-Keeps Stage 14-16a's zero-new-rule-sample setting (ordinary games + rule definition), and tests three upgrades
-ported from Stage 17b/17c under 5-skill coexistence pressure:
+Unifies Stage 17's single-layer zero-offtarget triad and Stage 16a's cross-layer quiet-channel
+sharpening into one automatic escalation hierarchy (4 neurons either way), serving as the
+clean skeleton for Stage 16c:
 
-  1. --neutral + binary veto readout: mask out cells the base already treats as illegal/unsafe (neutral: pushing
-     them toward -u does no harm), and fit a binary readout (+1 to veto, 0 to keep) instead of raw counts 0..8.
-  2. Single-layer zero-offtarget triad (replacing Stage 14t-16a's cross-layer sharpen neurons in B-1):
-       - global constant direction w_c (near 1 everywhere, steadiest on target tokens);
-       - closed window (4 SwiGLU neurons) chosen on out-of-fold ratio (x w / c) maximizing balanced net gain;
-       - per-unit adaptive negative constraint (--tries "0.05:0,0.1:-1,0.2:-1"): picks the loosest tier whose
-         per-task held-out write rate on EVERY other task (other games + text) is <= --neg_budget.
-  3. Prune-then-grow (--prune 1, default) for continual multi-rule switching on 11d:
-       - checkpoints store base_ckpt, individual grown units, and the initial base bus u / u_g (anchored so u never
-         drifts across switches);
-       - when switching to a new rule (including returning to "normal"), each existing unit is first tested off and
-         pruned unless removing it lowers rule mass by > 0.005; then new units grow on demand.
+  1. --neutral + binary veto readout: mask out cells/groups the base already treats as
+     illegal/unsafe (neutral), fit binary veto (+1 veto, 0 keep).
+  2. Unified single-layer -> cross-layer auto-escalation (zero manual switches, for both cell & group):
+       - Compute unconstrained pure rule OOF baseline (auroc_free, bal_acc_free) in block B.
+       - Tier 1 (single-layer, 4n in B, 0 in B-1): global constant w_c + closed oof/c window +
+         adaptive negative margin (--tries "0.05:0,0.1:-1,0.2:-1") checked per external task.
+         Stay single-layer iff max_fire <= --neg_budget AND accuracy drop vs free <= --acc_drop_tol.
+       - Tier 2 (cross-layer, 2n in B-1 + 2n in B = 4n): triggered automatically when single-layer
+         faces an isolation-vs-accuracy conflict. Sharpens the task/position indicator w_e0 in B-1
+         into a quiet orthogonal channel s_dir (zero on all other tasks), reads back w_m in B, and
+         fits an unconstrained pure binary veto readout w_z (output O(e*m) ~= 0 on all other tasks).
+  3. Atomic units + anchored base bus u + prune-grow-prune continual switching:
+       - Each logical unit stores its B-1 (`prev`) and B (`cur`) neurons together as one atomic
+         object (so cross-layer pairs switch off/prune cleanly with zero orphaned neurons).
+       - Pre-prune removes immediately harmful/obsolete units; post-prune (prune-grow-prune)
+         catches partially-overlapping prior units (e.g. h -> two) that only become harmful once
+         the new unit is installed.
 """
 
 import argparse
@@ -40,13 +46,24 @@ from compile_plant import (  # noqa: E402
     collect,
     locate,
     mass,
+    mean_res,
     negative_prompts,
     neurons,
     quiet,
-    ramp,
+    rise_neurons,
     rule_set,
 )
-from grow_plant import CANDIDATE_GROUPS, LAMS, cv_lines_fit, fit_e_with_stats, game_slice, insert_empty_block  # noqa: E402
+from grow_plant import (  # noqa: E402
+    CANDIDATE_GROUPS,
+    LAMS,
+    cv_lines_fit,
+    fit_e_with_stats,
+    fit_one_const,
+    game_slice,
+    insert_empty_block,
+    make_sharpen_unit,
+    read_back,
+)
 from plant_games import GAMES, allowed  # noqa: E402
 
 torch.set_num_threads(4)
@@ -68,6 +85,17 @@ def best_interval_weighted(s, y_w):
     t1 = -np.inf if bi == 0 else float((ss[bi - 1] + ss[bi]) / 2)
     t2 = np.inf if bj == len(ss) - 1 else float((ss[bj] + ss[bj + 1]) / 2)
     return t1, t2, float(best)
+
+
+def best_cutoff_weighted(s, y_w):
+    """Best threshold t* maximizing sum(y_w[s > t*])."""
+    if len(s) < 2:
+        return 0.5, 0.0
+    order = np.argsort(s)
+    ss, ww = s[order], y_w[order]
+    suf = np.cumsum(ww[::-1])[::-1]
+    bi = int(np.argmax(suf[1:])) + 1
+    return float(0.5 * (ss[bi - 1] + ss[bi])), float(suf[bi])
 
 
 def solve_weighted(X, y, wt, lam=1e-4, chunk=50_000):
@@ -106,12 +134,11 @@ def fit_const_c(X, pos_mask, NX, nfit, n_neg_per_task=4000):
         torch.full((len(Xo),), 0.05 / max(1, len(Xo))),
         torch.full((len(Xe),), 0.05 / max(1, len(Xe))),
     ])
-    w_c = solve_weighted(Xa, torch.ones(len(Xa)), wt, lam=1e-4)
-    return w_c
+    return solve_weighted(Xa, torch.ones(len(Xa)), wt, lam=1e-4)
 
 
 def window_neurons(w_z, w_c, w_e, t1, h1, t2, h2, k_sharp):
-    """4 SwiGLU neurons computing e * (rise(z/c, t1-h1, t1+h1) - rise(z/c, t2-h2, t2+h2)), written along -c u."""
+    """4 SwiGLU neurons computing e * (rise(z/c, t1-h1, t1+h1) - rise(z/c, t2-h2, t2+h2))."""
     def pair(lo, hi, sign):
         k = k_sharp / max(hi - lo, 1e-4)
         gate = torch.stack([k * (w_z - lo * w_c), k * (w_z - hi * w_c)])
@@ -123,23 +150,36 @@ def window_neurons(w_z, w_c, w_e, t1, h1, t2, h2, k_sharp):
     return torch.cat([g1, g2], 0), torch.cat([u1, u2], 0)
 
 
-def eval_window_act(X, gate, up):
-    """Exact scalar write multiplier (before multiplying by -c u) for 4-neuron window on X (M, D)."""
+def eval_act(X, gate, up):
+    """Exact scalar write multiplier (before multiplying by -c u) for SwiGLU neurons on X (M, D)."""
     x = X.cuda().float()
-    # sum over the 4 neurons of silu(x @ gate.T) * (x @ up.T)
     return (F.silu(x @ gate.cuda().T) * (x @ up.cuda().T)).sum(-1)
 
 
-def fit_adaptive_window(X_active, y_bin, folds, w_c, w_e, X_oth_game, NX, nfit, tries, neg_budget, k_sharp, label):
-    """Fit binary veto window (+1 veto, 0 keep) with --neutral active set, oof/c interval, and per-task budget."""
+def measure_external_fire(held_nx, gate, up):
+    """Per-task held-out write energy E[act^2] (second-order KL proxy) and hard-fire rate (|act|>0.25) on real tasks."""
+    energies, hards = {}, {}
+    for k, vk in held_nx.items():
+        e_tot, h_tot = 0.0, 0.0
+        for i in range(0, len(vk), 50_000):
+            a = eval_act(vk[i : i + 50_000], gate, up)
+            e_tot += (a * a).sum().item()
+            h_tot += (a.abs() > 0.25).float().sum().item()
+        n = max(1, len(vk))
+        energies[k] = e_tot / n
+        hards[k] = h_tot / n
+    # Exclude synthetic text+ hard-negative probe (artificially injects cell symbol every 256 tokens) from real-task max
+    real_keys = [k for k in energies if k != "text+"] or list(energies)
+    max_task = max(real_keys, key=energies.get)
+    max_hard_task = max(real_keys, key=hards.get)
+    return energies[max_task], max_task, energies, hards[max_hard_task]
+
+
+def fold_balanced_stats(X_active, y_bin, folds):
+    """Precompute 5-fold balanced sufficient statistics (A_f, B_f, wt_act) on GPU float64."""
     D = X_active.size(-1)
     y_bin = y_bin.bool()
-    n_pos = int(y_bin.sum())
-    n_neg = int((~y_bin).sum())
-    if n_pos < 3 or n_neg < 3:
-        return None
-
-    # Precompute balanced fold sufficient stats on GPU float64 (fast CV)
+    n_pos, n_neg = int(y_bin.sum()), int((~y_bin).sum())
     wt_act = torch.where(y_bin, 0.5 / n_pos, 0.5 / n_neg)
     A_f = torch.zeros(5, D, D, dtype=torch.float64, device="cuda")
     B_f = torch.zeros(5, D, dtype=torch.float64, device="cuda")
@@ -152,9 +192,61 @@ def fit_adaptive_window(X_active, y_bin, folds, w_c, w_e, X_oth_game, NX, nfit, 
         yc = y_bin[idx].cuda().double()
         A_f[f] = xc.T @ (xc * wc[:, None])
         B_f[f] = xc.T @ (wc * yc)
+    return A_f, B_f, wt_act, n_pos, n_neg
+
+
+def fit_pure_cutoff(X_active, y_bin, folds, scale_vec):
+    """Unconstrained 5-fold CV balanced binary veto readout (+1 veto, 0 keep) with 1D cutoff on oof/scale."""
+    D = X_active.size(-1)
+    y_bin = y_bin.bool()
+    n_pos, n_neg = int(y_bin.sum()), int((~y_bin).sum())
+    if n_pos < 3 or n_neg < 3:
+        return None
+    A_f, B_f, wt_act, _, _ = fold_balanced_stats(X_active, y_bin, folds)
+    A_tot, B_tot = A_f.sum(0), B_f.sum(0)
+    sc = (X_active.cuda().float() @ scale_vec).clamp(min=0.3).cpu().numpy()
+    y_np = y_bin.numpy()
+    y_w = np.where(y_np, 1.0 / n_pos, -1.0 / n_neg)
+    I_d = torch.eye(D, dtype=torch.float64, device="cuda")
+
+    best = None
+    for lam in LAMS:
+        oof = torch.zeros(len(X_active))
+        for f in range(5):
+            te = folds == f
+            if not te.any():
+                continue
+            w_rem = max(1e-6, float(1.0 - wt_act[te].sum()))
+            A_tr = (1.0 / w_rem) * (A_tot - A_f[f])
+            B_tr = (1.0 / w_rem) * (B_tot - B_f[f])
+            w = torch.linalg.solve(A_tr + lam * A_tr.diagonal().mean() * I_d, B_tr).float()
+            oof[te] = (X_active[te].cuda().float() @ w).cpu()
+        q = oof.numpy() / sc
+        t_star, net = best_cutoff_weighted(q, y_w)
+        auc = auroc(torch.from_numpy(q), y_bin)
+        if best is None or (net, auc) > (best[0], best[1]):
+            best = (net, auc, lam, t_star, q)
+
+    net, auc, lam, t_star, q = best
+    w_z = torch.linalg.solve(A_tot + lam * A_tot.diagonal().mean() * I_d, B_tot).float()
+    pred = q > t_star
+    tpr = float(pred[y_np].mean())
+    fpr = float(pred[~y_np].mean())
+    bal_acc = 0.5 * (tpr + (1.0 - fpr))
+    return {"w_z": w_z, "lam": lam, "t_star": t_star, "auroc": auc, "bal_acc": bal_acc, "tpr": tpr, "fpr": fpr}
+
+
+def fit_single_window(X_active, y_bin, folds, w_c, w_e, X_oth_game, NX, nfit, tries, neg_budget, k_sharp, label):
+    """Tier 1: single-layer binary veto window (4 neurons in B, 0 in B-1) with per-task adaptive margin."""
+    D = X_active.size(-1)
+    y_bin = y_bin.bool()
+    n_pos, n_neg = int(y_bin.sum()), int((~y_bin).sum())
+    if n_pos < 3 or n_neg < 3:
+        return None
+
+    A_f, B_f, wt_act, _, _ = fold_balanced_stats(X_active, y_bin, folds)
     A_tot, B_tot = A_f.sum(0), B_f.sum(0)
 
-    # Balanced external negatives (per task equal share) + other tokens of target game
     gen = torch.Generator().manual_seed(1)
     n_per_task = 6000
     ext_A = torch.zeros(D, D, dtype=torch.float64, device="cuda")
@@ -175,12 +267,11 @@ def fit_adaptive_window(X_active, y_bin, folds, w_c, w_e, X_oth_game, NX, nfit, 
     held_nx = {k: v[nfit[k] :].reshape(-1, D).cuda().float() for k, v in NX.items()}
     c_act = (X_active.cuda().float() @ w_c).cpu().numpy()
     y_np = y_bin.numpy()
-    y_w = np.where(y_np, 1.0 / n_pos, -1.0 / n_neg)  # balanced net gain (TPR + TNR - 1)
-
+    y_w = np.where(y_np, 1.0 / n_pos, -1.0 / n_neg)
     I_d = torch.eye(D, dtype=torch.float64, device="cuda")
+
     chosen = None
     for neg_share, neg_y in tries:
-        # 80% of neg_share goes to external tasks (target neg_y), 20% to target game's other tokens (target 0)
         A_n = neg_share * (0.8 * ext_A + 0.2 * oth_A)
         B_n = neg_share * (0.8 * neg_y * ext_sum)
 
@@ -191,7 +282,6 @@ def fit_adaptive_window(X_active, y_bin, folds, w_c, w_e, X_oth_game, NX, nfit, 
                 te = folds == f
                 if not te.any():
                     continue
-                # exact fold scaling: remaining active weight is w_rem = 1 - wt_act[te].sum()
                 w_rem = max(1e-6, float(1.0 - wt_act[te].sum()))
                 A_tr = ((1.0 - neg_share) / w_rem) * (A_tot - A_f[f]) + A_n
                 B_tr = ((1.0 - neg_share) / w_rem) * (B_tot - B_f[f]) + B_n
@@ -211,7 +301,6 @@ def fit_adaptive_window(X_active, y_bin, folds, w_c, w_e, X_oth_game, NX, nfit, 
         inside = (s_ratio > t1) & (s_ratio <= t2)
         tgt = s_ratio[inside & y_np] if (inside & y_np).any() else s_ratio[y_np]
         span = float(tgt.max() - tgt.min() + 1e-4)
-        # Close open ends well past targets so nothing far away triggers
         t1_c = t1 if np.isfinite(t1) else float(tgt.min() - span)
         t2_c = t2 if np.isfinite(t2) else float(tgt.max() + span)
         sd = max(float(s_ratio[y_np].std()), 1e-4)
@@ -219,36 +308,35 @@ def fit_adaptive_window(X_active, y_bin, folds, w_c, w_e, X_oth_game, NX, nfit, 
         h2 = max(0.35 * (t2_c - float(np.quantile(tgt, 0.95))), 1e-3 * sd)
 
         gate, up = window_neurons(w_z, w_c, w_e, t1_c, h1, t2_c, h2, k_sharp)
-        # Measure held-out firing rate on EACH external task separately
-        fires = {}
-        for k, vk in held_nx.items():
-            # chunked evaluation
-            tot = 0.0
-            for i in range(0, len(vk), 50_000):
-                tot += eval_window_act(vk[i : i + 50_000], gate, up).abs().sum().item()
-            fires[k] = tot / max(1, len(vk))
-        max_task = max(fires, key=fires.get)
-        max_fire = fires[max_task]
+        max_fire, max_task, fires, max_hard = measure_external_fire(held_nx, gate, up)
         tpr = float(inside[y_np].mean())
         fpr = float(inside[~y_np].mean())
         bal_acc = 0.5 * (tpr + (1.0 - fpr))
-        cand = {
-            "gate": gate.cpu(), "up": up.cpu(), "w_z": w_z.cpu(),
+        chosen = {
+            "mode": "single", "prev": None, "gate": gate.cpu(), "up": up.cpu(), "avoid_dir": None,
             "lam": lam, "auroc": auc, "bal_acc": bal_acc, "tpr": tpr, "fpr": fpr,
             "interval": [t1_c, t2_c], "tier": [neg_share, neg_y],
-            "max_fire": max_fire, "max_task": max_task, "fires": fires,
+            "max_fire": max_fire, "max_hard": max_hard, "max_task": max_task, "fires": fires,
         }
-        chosen = cand
-        print(f"  [{label}] tier ({neg_share:g}, {neg_y:g}): lam={lam:g}, oof_auroc={auc:.4f}, bal_acc={bal_acc:.4f} "
-              f"(tpr={tpr:.3f}, fpr={fpr:.3f}), win=[{t1_c:.3f},{t2_c:.3f}], max_fire={max_fire:.2e} ({max_task})",
+        print(f"  [{label}/single] tier ({neg_share:g},{neg_y:g}): lam={lam:g}, auroc={auc:.4f}, bal_acc={bal_acc:.4f} "
+              f"(tpr={tpr:.3f}, fpr={fpr:.3f}), win=[{t1_c:.3f},{t2_c:.3f}], E[a^2]={max_fire:.2e} hard={max_hard:.2e} ({max_task})",
               flush=True)
-        if max_fire <= neg_budget:
+        if max_fire <= neg_budget and max_hard <= 5 * neg_budget:
             break
     return chosen
 
 
+def unit_neurons(u):
+    return (len(u["prev"][0]) if u["prev"] is not None else 0) + (len(u["cur"][0]) if u["cur"] is not None else 0)
+
+
+def prev_shell(units):
+    """Keep only the B-1 (`prev`) tensors of existing units for collecting block-B activations."""
+    return [{"prev": u["prev"], "cur": None} for u in units if u["prev"] is not None]
+
+
 def assemble_from_units(base_sd, base_cfg, block, units):
-    """Assemble model from base weights + list of unit dicts. If units is empty, returns bit-for-bit base."""
+    """Assemble model from base weights + atomic unit dicts. If units is empty, returns bit-for-bit base."""
     if not units:
         sd = {k: v.clone() for k, v in base_sd.items()}
         cfg = copy.deepcopy(base_cfg)
@@ -257,10 +345,10 @@ def assemble_from_units(base_sd, base_cfg, block, units):
         return m.eval(), sd, cfg
 
     ins_sd, ins_cfg = insert_empty_block(base_sd, base_cfg, block)
-    prev_u = [u for u in units if u["block_offset"] == -1]
-    cur_u = [u for u in units if u["block_offset"] == 0]
-    n_prev = sum(len(u["gate"]) for u in prev_u)
-    n_cur = sum(len(u["gate"]) for u in cur_u)
+    prev_t = [u["prev"] for u in units if u.get("prev") is not None]
+    cur_t = [u["cur"] for u in units if u.get("cur") is not None]
+    n_prev = sum(len(g) for g, _, _ in prev_t)
+    n_cur = sum(len(g) for g, _, _ in cur_t)
     extra = max(n_prev, n_cur)
     d_ff = ins_cfg["d_ff"]
     dt = ins_sd["blocks.0.mlp.w_gate.weight"].dtype
@@ -273,24 +361,150 @@ def assemble_from_units(base_sd, base_cfg, block, units):
         else:
             sd[k] = v.clone()
 
-    def write_group(b, ulist):
+    def write_group(b, tlist):
         slot = 0
         p = f"blocks.{b}.mlp."
-        for u in ulist:
-            m = len(u["gate"])
-            sd[p + "w_gate.weight"][d_ff + slot : d_ff + slot + m] = u["gate"].cpu().to(dt)
-            sd[p + "w_up.weight"][d_ff + slot : d_ff + slot + m] = u["up"].cpu().to(dt)
-            sd[p + "w_down.weight"][:, d_ff + slot : d_ff + slot + m] = u["down"].cpu().to(dt)
+        for g, u, d in tlist:
+            m = len(g)
+            sd[p + "w_gate.weight"][d_ff + slot : d_ff + slot + m] = g.cpu().to(dt)
+            sd[p + "w_up.weight"][d_ff + slot : d_ff + slot + m] = u.cpu().to(dt)
+            sd[p + "w_down.weight"][:, d_ff + slot : d_ff + slot + m] = d.cpu().to(dt)
             slot += m
 
-    if prev_u:
-        write_group(block - 1, prev_u)
-    if cur_u:
-        write_group(block, cur_u)
+    if prev_t:
+        write_group(block - 1, prev_t)
+    if cur_t:
+        write_group(block, cur_t)
     cfg = {**ins_cfg, "d_ff": d_ff + extra}
     m = GPT(GPTConfig(**cfg)).cuda()
     m.load_state_dict(sd)
     return m.eval(), sd, cfg
+
+
+def assemble_or_empty(base_sd, base_cfg, ins_sd0, ins_cfg0, block, ulist):
+    """Assemble with ulist if non-empty, else an empty-inserted-block model (identity with block at index `block`)."""
+    if ulist:
+        m, _, _ = assemble_from_units(base_sd, base_cfg, block, ulist)
+        return m
+    m = GPT(GPTConfig(**ins_cfg0)).cuda()
+    m.load_state_dict(ins_sd0)
+    return m.eval()
+
+
+def fit_unified_unit(
+    base_sd, base_cfg, ins_sd0, ins_cfg0, block, prev_base, avoid_dirs,
+    X0, R0, NX0, w_b0, xp_fit, negs, nfit, tok,
+    X_cur, NX_cur, is_target, pos_idx, active_mask, y_bin, folds_act,
+    tries, args, label,
+):
+    """Unified single-layer -> cross-layer auto-escalation for one 4-neuron binary veto unit.
+
+    1. Fit unconstrained pure rule OOF baseline (free) in B.
+    2. Try Tier 1 single-layer (4n in B, 0 in B-1) with adaptive negative margin.
+       Stay single-layer iff max_fire <= neg_budget AND drop vs free <= acc_drop_tol.
+    3. Otherwise escalate to Tier 2 cross-layer (2n B-1 sharpen w_e0 -> quiet s_dir, 2n B pure w_z * w_m)
+       and pick whichever achieves cleaner isolation / higher balanced accuracy.
+    """
+    X_act = X_cur[:, pos_idx][active_mask]
+    w_c = fit_const_c(X_cur, is_target, NX_cur, nfit)
+    w_e, _, _, _, _, _ = fit_e_with_stats(
+        X_cur, is_target, NX_cur, negs, nfit, True, tok, args.cell_share, args.mine, args.mine_at
+    )
+    free = fit_pure_cutoff(X_act, y_bin, folds_act, w_c)
+    if free is None:
+        return None
+    print(f"  [{label}/free] unconstrained OOF: lam={free['lam']:g}, auroc={free['auroc']:.4f}, "
+          f"bal_acc={free['bal_acc']:.4f} (tpr={free['tpr']:.3f}, fpr={free['fpr']:.3f})", flush=True)
+
+    single = fit_single_window(
+        X_act, y_bin, folds_act, w_c, w_e, X_cur[~is_target],
+        NX_cur, nfit, tries, args.neg_budget, args.k_win, label,
+    )
+    if single is None:
+        return None
+
+    drop_acc = free["bal_acc"] - single["bal_acc"]
+    drop_auc = free["auroc"] - single["auroc"]
+    single_ok = (
+        single["max_fire"] <= args.neg_budget
+        and single["max_hard"] <= 5 * args.neg_budget
+        and drop_acc <= args.acc_drop_tol
+        and drop_auc <= args.auc_drop_tol
+    )
+    if single_ok or args.force_mode == "single":
+        print(f"  [{label}] -> STAY single-layer (4n in B, 0 in B-1; E[a^2]={single['max_fire']:.2e}, "
+              f"hard={single['max_hard']:.2e}, drop_acc={drop_acc:+.4f})", flush=True)
+        return single
+
+    # ---- Escalate to Tier 2: cross-layer sharpened mask (2n in B-1 + 2n in B = 4n) ----
+    reason = []
+    if single["max_fire"] > args.neg_budget or single["max_hard"] > 5 * args.neg_budget:
+        reason.append(f"E[a^2]={single['max_fire']:.2e}/hard={single['max_hard']:.2e}")
+    if drop_acc > args.acc_drop_tol:
+        reason.append(f"drop_acc={drop_acc:+.4f}>{args.acc_drop_tol:g}")
+    if drop_auc > args.auc_drop_tol:
+        reason.append(f"drop_auc={drop_auc:+.4f}>{args.auc_drop_tol:g}")
+    print(f"  [{label}] single conflict ({', '.join(reason)}) -> TRY cross-layer (2n B-1 + 2n B)", flush=True)
+
+    w_e0, NX0v, _, _, _, _ = fit_e_with_stats(
+        X0, is_target, NX0, negs, nfit, True, tok, args.cell_share, args.mine, args.mine_at
+    )
+    m_pre = assemble_or_empty(base_sd, base_cfg, ins_sd0, ins_cfg0, block, prev_base)
+    _, Rb = collect(m_pre, xp_fit, block)
+    mub = mean_res(Rb)
+    sets = [(R0, None), (Rb, mub)] + [(collect(m_pre, v[: nfit[k]], block)[1], mub) for k, v in negs.items()]
+    del m_pre, Rb
+
+    avoid_gpu = [d.cuda() for d in avoid_dirs if d is not None]
+    s_dir, sd_s, _ = quiet(sets, avoid_gpu)
+    sharp_tup, F0, edges_s = make_sharpen_unit(
+        X0, NX0v, w_b0, w_e0, is_target, s_dir, sd_s, args.alpha, (0.5, 0.7), args.sharpen_k
+    )
+    sharp_cpu = tuple(t.cpu() for t in sharp_tup)
+
+    m_s, _, _ = assemble_from_units(base_sd, base_cfg, block, prev_base + [{"prev": sharp_cpu, "cur": None}])
+    X_s, _ = collect(m_s, xp_fit, block)
+    NX_s = {k: collect(m_s, v, block)[0] for k, v in negs.items()}
+    del m_s
+
+    w_es, _, _, _, _, _ = fit_e_with_stats(
+        X_s, is_target, NX_s, negs, nfit, True, tok, args.cell_share, args.mine, args.mine_at
+    )
+    w_bb = fit_one_const(X_s, NX_s, nfit)
+    w_m = read_back(X_s, F0, s_dir, w_bb, ins_sd0[f"blocks.{block}.mlp_norm.weight"])
+    pure_s = fit_pure_cutoff(X_s[:, pos_idx][active_mask], y_bin, folds_act, w_es)
+    if pure_s is None:
+        return single
+
+    lo, hi = pure_s["t_star"] - 0.10, pure_s["t_star"] + 0.10
+    gate_c, up_c = rise_neurons(w_es, pure_s["w_z"], lo, hi, args.k, w_m)
+    held_nx_s = {k: v[nfit[k] :].reshape(-1, X_s.size(-1)).cuda().float() for k, v in NX_s.items()}
+    max_fire_s, max_task_s, fires_s, max_hard_s = measure_external_fire(held_nx_s, gate_c, up_c)
+    cross = {
+        "mode": "cross", "prev": sharp_cpu, "gate": gate_c.cpu(), "up": up_c.cpu(), "avoid_dir": s_dir.cpu(),
+        "lam": pure_s["lam"], "auroc": pure_s["auroc"], "bal_acc": pure_s["bal_acc"],
+        "tpr": pure_s["tpr"], "fpr": pure_s["fpr"],
+        "interval": [lo, hi], "tier": ["cross", edges_s],
+        "max_fire": max_fire_s, "max_hard": max_hard_s, "max_task": max_task_s, "fires": fires_s,
+    }
+    print(f"  [{label}/cross] pure OOF: lam={cross['lam']:g}, auroc={cross['auroc']:.4f}, "
+          f"bal_acc={cross['bal_acc']:.4f} (tpr={cross['tpr']:.3f}, fpr={cross['fpr']:.3f}), "
+          f"edges=[{lo:.3f},{hi:.3f}], E[a^2]={max_fire_s:.2e} hard={max_hard_s:.2e} ({max_task_s})", flush=True)
+
+    # Pick cross if it improves accuracy while staying clean on real tasks, OR fixes single fire violation
+    cross_clean = max_fire_s <= max(args.neg_budget * 2, single["max_fire"] * 2) and max_hard_s <= 5 * args.neg_budget
+    better = (
+        args.force_mode == "cross"
+        or ((single["max_fire"] > args.neg_budget or single["max_hard"] > 5 * args.neg_budget)
+            and max_fire_s < single["max_fire"] and max_hard_s <= single["max_hard"])
+        or (cross["bal_acc"] > single["bal_acc"] + 0.005 and cross_clean)
+    )
+    if better:
+        print(f"  [{label}] -> ESCALATE cross-layer (2n B-1 + 2n B; bal_acc {single['bal_acc']:.4f}->{cross['bal_acc']:.4f}, "
+              f"E[a^2] {single['max_fire']:.2e}->{max_fire_s:.2e})", flush=True)
+        return cross
+    print(f"  [{label}] -> KEEP single-layer (cross did not improve)", flush=True)
+    return single
 
 
 def make_eval_data(G, tok, items, rule, n_max=500):
@@ -316,6 +530,32 @@ def parse_tries(s):
     return out
 
 
+def prune_pass(base_sd, base_cfg, block, units, data_rule, cur_mass, cur_greedy, prune_tol, tag, eligible_ids=None):
+    """Atomic unit pruning pass (non-lines first, then lines). Returns (kept, mass, greedy, dropped_any)."""
+    kept = list(units)
+    dropped_any = False
+    for pass_lines in (False, True):
+        for idx in reversed(range(len(kept))):
+            u = kept[idx]
+            if (u["kind"] == "lines") != pass_lines:
+                continue
+            if eligible_ids is not None and id(u) not in eligible_ids:
+                continue
+            trial = kept[:idx] + kept[idx + 1 :]
+            m_tr, _, _ = assemble_from_units(base_sd, base_cfg, block, trial)
+            m_val, g_val = mass(m_tr, data_rule)
+            del m_tr
+            drop = (m_val >= cur_mass - prune_tol) and (g_val >= cur_greedy - prune_tol)
+            print(f"  [{tag}] test off {u['name']} ({u['mode']}, {unit_neurons(u)}n): "
+                  f"mass {cur_mass:.3f} -> {m_val:.3f}, greedy {cur_greedy:.3f} -> {g_val:.3f} "
+                  f"-> {'PRUNE' if drop else 'KEEP'}", flush=True)
+            if drop:
+                kept = trial
+                cur_mass, cur_greedy = m_val, g_val
+                dropped_any = True
+    return kept, cur_mass, cur_greedy, dropped_any
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("ckpt", help="base 11d checkpoint OR a previously grown 16b checkpoint")
@@ -323,10 +563,13 @@ def main():
     ap.add_argument("--rule", default="two", help="game rule name, or 'normal' (return to base rule)")
     ap.add_argument("--fit_games", type=int, default=10)
     ap.add_argument("--n_val", type=int, default=1000)
-    ap.add_argument("--prune", type=int, default=1, help="1: prune-then-grow (default); 0: pure append")
+    ap.add_argument("--prune", type=int, default=1, help="1: prune-grow-prune (default); 0: pure append")
     ap.add_argument("--prune_tol", type=float, default=0.005)
     ap.add_argument("--tries", default="0.05:0,0.1:-1,0.2:-1")
     ap.add_argument("--neg_budget", type=float, default=1e-4)
+    ap.add_argument("--acc_drop_tol", type=float, default=0.01)
+    ap.add_argument("--auc_drop_tol", type=float, default=0.005)
+    ap.add_argument("--force_mode", choices=("auto", "single", "cross"), default="auto")
     ap.add_argument("--lines_auroc_tol", type=float, default=0.005)
     ap.add_argument("--lines_acc_tol", type=float, default=0.01)
     ap.add_argument("--group_tol", type=float, default=0.02)
@@ -337,6 +580,7 @@ def main():
     ap.add_argument("--mine_at", type=float, default=0.35)
     ap.add_argument("--k", type=float, default=8.0)
     ap.add_argument("--k_win", type=float, default=20.0)
+    ap.add_argument("--sharpen_k", type=float, default=30.0)
     ap.add_argument("--alpha", type=float, default=20.0)
     ap.add_argument("--data_dir", default="data/tok8192/fineweb-edu")
     ap.add_argument("--out", required=True)
@@ -347,7 +591,6 @@ def main():
     G = GAMES[args.game]
     tries = parse_tries(args.tries)
 
-    # Unpack base weights & prior units if continuing from a previously grown 16b checkpoint
     prior = in_ck.get("grow16b")
     if prior is not None:
         base_path = prior["base_ckpt"]
@@ -359,7 +602,7 @@ def main():
         u_grp_fixed = prior["u_group"].cuda() if prior["u_group"] is not None else None
         history = list(prior["history"])
         print(f"[16b] continuing from {args.ckpt} (base={base_path}, block={block}, "
-              f"prior_units={[u['name'] for u in units]}, history={history})", flush=True)
+              f"prior_units={[(u['name'], u['mode']) for u in units]})", flush=True)
     else:
         base_path = args.ckpt
         base_ck = in_ck
@@ -372,8 +615,8 @@ def main():
 
     tok = load_tokenizer(Path(base_ck["train_config"]["data_dir"]).parent / "tokenizer.json")
     fit, _ = game_slice(G, 0, args.fit_games, args.n_val)
-    print(f"[16b] game={args.game} rule={args.rule} fit_games={args.fit_games} ({len(fit)} positions), prune={args.prune}",
-          flush=True)
+    print(f"[16b] game={args.game} rule={args.rule} fit_games={args.fit_games} ({len(fit)} positions), "
+          f"prune={args.prune}, mode={args.force_mode}", flush=True)
 
     data_rule = make_eval_data(G, tok, fit, args.rule)
     if block is None:
@@ -384,53 +627,28 @@ def main():
             block, _ = locate(G, m0, tok, fit, args.rule)
             del m0
 
-    # ---- Step 1: Prune old units if --prune 1 ----
+    # ---- Step 1: Pre-growth atomic prune ----
     m_cur, _, _ = assemble_from_units(base_sd, base_cfg, block, units)
     cur_mass, cur_greedy = mass(m_cur, data_rule)
     del m_cur
-    print(f"[16b] before prune: units={[u['name'] for u in units]} ({sum(len(u['gate']) for u in units)} neurons), "
-          f"rule mass={cur_mass:.3f} / greedy={cur_greedy:.3f}", flush=True)
+    print(f"[16b] before prune: units={[(u['name'], u['mode']) for u in units]} "
+          f"({sum(unit_neurons(u) for u in units)} neurons), rule mass={cur_mass:.3f} / greedy={cur_greedy:.3f}",
+          flush=True)
 
     if args.prune and units:
-        # Test removing each cur-block unit (cell/group) in reverse order; drop orphaned lines if no cell unit uses them
-        kept = list(units)
-        for idx in reversed(range(len(kept))):
-            if kept[idx]["block_offset"] == -1:
-                continue
-            trial = kept[:idx] + kept[idx + 1 :]
-            m_tr, _, _ = assemble_from_units(base_sd, base_cfg, block, trial)
-            m_val, g_val = mass(m_tr, data_rule)
-            del m_tr
-            drop = (m_val >= cur_mass - args.prune_tol) and (g_val >= cur_greedy - args.prune_tol)
-            print(f"  [prune] test off {kept[idx]['name']}: mass {cur_mass:.3f} -> {m_val:.3f}, "
-                  f"greedy {cur_greedy:.3f} -> {g_val:.3f} -> {'PRUNE' if drop else 'KEEP'}", flush=True)
-            if drop:
-                kept = trial
-                cur_mass, cur_greedy = m_val, g_val
-        # Check any lines units left in B-1
-        for idx in reversed(range(len(kept))):
-            if kept[idx]["block_offset"] != -1:
-                continue
-            trial = kept[:idx] + kept[idx + 1 :]
-            m_tr, _, _ = assemble_from_units(base_sd, base_cfg, block, trial)
-            m_val, g_val = mass(m_tr, data_rule)
-            del m_tr
-            drop = (m_val >= cur_mass - args.prune_tol) and (g_val >= cur_greedy - args.prune_tol)
-            print(f"  [prune] test off {kept[idx]['name']} (B-1): mass {cur_mass:.3f} -> {m_val:.3f}, "
-                  f"greedy {cur_greedy:.3f} -> {g_val:.3f} -> {'PRUNE' if drop else 'KEEP'}", flush=True)
-            if drop:
-                kept = trial
-                cur_mass, cur_greedy = m_val, g_val
-        units = kept
-        print(f"[16b] after prune: units={[u['name'] for u in units]} ({sum(len(u['gate']) for u in units)} neurons), "
-              f"rule mass={cur_mass:.3f} / greedy={cur_greedy:.3f}", flush=True)
+        units, cur_mass, cur_greedy, _ = prune_pass(
+            base_sd, base_cfg, block, units, data_rule, cur_mass, cur_greedy, args.prune_tol, "prune"
+        )
+        print(f"[16b] after prune: units={[(u['name'], u['mode']) for u in units]} "
+              f"({sum(unit_neurons(u) for u in units)} neurons), rule mass={cur_mass:.3f} / greedy={cur_greedy:.3f}",
+              flush=True)
     n_prior_kept = len(units)
 
-    # ---- Step 2: If returning to normal rule, check if done (pure append has nothing to veto under normal) ----
+    # ---- Step 2: Returning to normal rule ----
     if args.rule == "normal":
         final_m, final_sd, final_cfg = assemble_from_units(base_sd, base_cfg, block, units)
         del final_m
-        n_tot = sum(len(u["gate"]) for u in units)
+        n_tot = sum(unit_neurons(u) for u in units)
         out_ck = {**base_ck, "model": final_sd, "model_config": final_cfg}
         out_ck["grow16b"] = {
             "base_ckpt": base_path, "game": args.game, "block": block, "units": units,
@@ -445,8 +663,8 @@ def main():
               flush=True)
         return
 
-    # ---- Step 3: Prepare ordinary-game features & anchored base bus u ----
-    lines, theta = G.rules[args.rule]
+    # ---- Step 3: Ordinary-game data, anchored base bus u, and invariant B-1 activations ----
+    lines, _ = G.rules[args.rule]
     sts_fit = [G.state(it) for it in fit]
     xp_fit = prompts(tok, fit)
     n, T = xp_fit.shape
@@ -460,38 +678,23 @@ def main():
     nfit = {k: int(0.8 * len(v)) for k, v in negs.items()}
     fold_pos = torch.arange(n) * 5 // n
 
-    # Always compute bus u from the clean base model (anchored: prevents 1.2x-4.0x drift across switches)
-    if u_cell_fixed is None:
-        m_ins0, _, _ = assemble_from_units(base_sd, base_cfg, block, [])
-        # Collect block's residual leaving block on base (with empty inserted block == base block-1 output)
-        ins_sd0, ins_cfg0 = insert_empty_block(base_sd, base_cfg, block)
+    ins_sd0, ins_cfg0 = insert_empty_block(base_sd, base_cfg, block)
+    if u_cell_fixed is None or (args.game in CANDIDATE_GROUPS and u_grp_fixed is None):
         m_e0 = GPT(GPTConfig(**ins_cfg0)).cuda()
         m_e0.load_state_dict(ins_sd0)
         _, R_base = collect(m_e0.eval(), xp_fit, block)
-        del m_ins0, m_e0
-        Rf = R_base[:, POS].float()
-        u_cell_fixed = (Rf[legal].mean(0) - Rf[empty & ~legal].mean(0)).cuda()
-        if args.game in CANDIDATE_GROUPS:
+        del m_e0
+        if u_cell_fixed is None:
+            Rf = R_base[:, POS].float()
+            u_cell_fixed = (Rf[legal].mean(0) - Rf[empty & ~legal].mean(0)).cuda()
+        if args.game in CANDIDATE_GROUPS and u_grp_fixed is None:
             P_g, members = CANDIDATE_GROUPS[args.game]
             mem = torch.tensor(members)
             has_g = legal[:, mem].any(-1)
             Rg = R_base[:, P_g].float()
             u_grp_fixed = (Rg[has_g].mean(0) - Rg[~has_g].mean(0)).cuda()
         del R_base
-    elif args.game in CANDIDATE_GROUPS and u_grp_fixed is None:
-        ins_sd0, ins_cfg0 = insert_empty_block(base_sd, base_cfg, block)
-        m_e0 = GPT(GPTConfig(**ins_cfg0)).cuda()
-        m_e0.load_state_dict(ins_sd0)
-        _, R_base = collect(m_e0.eval(), xp_fit, block)
-        del m_e0
-        P_g, members = CANDIDATE_GROUPS[args.game]
-        mem = torch.tensor(members)
-        has_g = legal[:, mem].any(-1)
-        Rg = R_base[:, P_g].float()
-        u_grp_fixed = (Rg[has_g].mean(0) - Rg[~has_g].mean(0)).cuda()
-        del R_base
 
-    # Measure u drift on current model (diagnostic, like 17c)
     if units:
         m_diag, _, _ = assemble_from_units(base_sd, base_cfg, block, units)
         _, R_diag = collect(m_diag, xp_fit, block)
@@ -504,97 +707,95 @@ def main():
               flush=True)
         del R_diag
 
-    # ---- Step 4: Single-layer vs +lines check (using --neutral binary veto + single-layer triad!) ----
-    # Note: active set under --neutral is strictly `legal` (favoured cells); veto target is `legal & ~ok` (+1 vs 0)
+    # Collect B-1 activations once (invariant to anything grown in B-1 or B)
+    b_prev = block - 1
+    m_b0 = GPT(GPTConfig(**ins_cfg0)).cuda()
+    m_b0.load_state_dict(ins_sd0)
+    X0, R0 = collect(m_b0.eval(), xp_fit, b_prev)
+    NX0 = {k: collect(m_b0, v, b_prev)[0] for k, v in negs.items()}
+    del m_b0
+    w_b0 = fit_one_const(X0, NX0, nfit)
+
+    # ---- Step 4: Unified cell unit (0-line first, then optional +lines) ----
     active_mask = legal
     y_veto = (legal & ~ok)[active_mask]
     folds_act = fold_pos[:, None].expand(n, empty.size(1))[active_mask]
 
-    # Current B-1 units already present (if any)
-    prev_only = [u for u in units if u["block_offset"] == -1]
-    ins_sd0, ins_cfg0 = insert_empty_block(base_sd, base_cfg, block)
-    m_pre, _, _ = assemble_from_units(base_sd, base_cfg, block, prev_only) if prev_only else (
-        lambda: (lambda m: (m.load_state_dict(ins_sd0), m.eval())[1])(GPT(GPTConfig(**ins_cfg0)).cuda())
-    )(), None, None
+    prev_base = prev_shell(units)
+    avoid_base = [u.get("avoid_dir") for u in units if u.get("avoid_dir") is not None]
+    m_pre = assemble_or_empty(base_sd, base_cfg, ins_sd0, ins_cfg0, block, prev_base)
     X_cur, _ = collect(m_pre, xp_fit, block)
     NX_cur = {k: collect(m_pre, v, block)[0] for k, v in negs.items()}
     del m_pre
 
-    w_c0 = fit_const_c(X_cur, is_cell, NX_cur, nfit)
-    w_e0, _, _, _, _, _ = fit_e_with_stats(
-        X_cur, is_cell, NX_cur, negs, nfit, True, tok, args.cell_share, args.mine, args.mine_at
-    )
-    c_on_cells = X_cur[is_cell].cuda().float() @ w_c0
-    print(f"[16b] w_c on cells: mean={c_on_cells.mean():.3f}, sd={c_on_cells.std():.4f}", flush=True)
-    cell_0 = fit_adaptive_window(
-        X_cur[:, POS][active_mask], y_veto, folds_act, w_c0, w_e0, X_cur[~is_cell],
-        NX_cur, nfit, tries, args.neg_budget, args.k_win, "cell-0line",
+    cell_0 = fit_unified_unit(
+        base_sd, base_cfg, ins_sd0, ins_cfg0, block, prev_base, avoid_base,
+        X0, R0, NX0, w_b0, xp_fit, negs, nfit, tok,
+        X_cur, NX_cur, is_cell, POS, active_mask, y_veto, folds_act,
+        tries, args, "cell-0line",
     )
 
     best_cell = cell_0
     added_lines_unit = None
-    X_use, NX_use = X_cur, NX_cur
 
     if cell_0 is not None and (cell_0["auroc"] < 0.995 or cell_0["bal_acc"] < 0.98):
-        # Try growing per-direction steps in B-1
-        b_prev = block - 1
-        m_b0 = GPT(GPTConfig(**ins_cfg0)).cuda()
-        m_b0.load_state_dict(ins_sd0)
-        X1, R1 = collect(m_b0.eval(), xp_fit, b_prev)
-        NX1 = {k: collect(m_b0, v, b_prev)[0] for k, v in negs.items()}
-        del m_b0
         w_e1, _, _, _, _, _ = fit_e_with_stats(
-            X1, is_cell, NX1, negs, nfit, True, tok, args.cell_share, args.mine, args.mine_at
+            X0, is_cell, NX0, negs, nfit, True, tok, args.cell_share, args.mine, args.mine_at
         )
         Y8 = torch.stack([G.parts(st).float() for st in sts_fit])
         fe_all = fold_pos[:, None].expand(n, empty.size(1))[empty]
-        W_l, _, _, _ = cv_lines_fit(X1[:, POS][empty], Y8[empty], fe_all, w_e1, args.k)
-        r_dir, sd_r, _ = quiet([(R1, None)])
+        W_l, _, _, _ = cv_lines_fit(X0[:, POS][empty], Y8[empty], fe_all, w_e1, args.k)
+        r_dir, sd_r, _ = quiet([(R0, None)], [d.cuda() for d in avoid_base])
         alpha_r = args.alpha * max(sd_r, 1e-3)
         g_l = torch.cat([neurons(w_e1, W_l[:, NAMES.index(d)], -0.75, -0.25, args.k, -1)[0] for d in lines], 0)
         u_l = torch.cat([neurons(w_e1, W_l[:, NAMES.index(d)], -0.75, -0.25, args.k, -1)[1] for d in lines], 0)
         d_l = (alpha_r * r_dir)[:, None].expand(-1, 2 * len(lines))
-        lines_cand = {"name": f"{args.rule}-lines", "kind": "lines", "block_offset": -1,
-                      "gate": g_l.cpu(), "up": u_l.cpu(), "down": d_l.cpu()}
+        lines_cand = {
+            "name": f"{args.rule}-lines", "kind": "lines", "mode": "lines",
+            "prev": (g_l.cpu(), u_l.cpu(), d_l.cpu()), "cur": None, "avoid_dir": r_dir.cpu(),
+        }
 
-        m_try, _, _ = assemble_from_units(base_sd, base_cfg, block, prev_only + [lines_cand])
+        prev_try = prev_base + [{"prev": lines_cand["prev"], "cur": None}]
+        m_try, _, _ = assemble_from_units(base_sd, base_cfg, block, prev_try)
         X_try, _ = collect(m_try, xp_fit, block)
         NX_try = {k: collect(m_try, v, block)[0] for k, v in negs.items()}
-        del m_try, X1, R1, NX1
-        w_c1 = fit_const_c(X_try, is_cell, NX_try, nfit)
-        w_e1b, _, _, _, _, _ = fit_e_with_stats(
-            X_try, is_cell, NX_try, negs, nfit, True, tok, args.cell_share, args.mine, args.mine_at
+        del m_try
+
+        cell_1 = fit_unified_unit(
+            base_sd, base_cfg, ins_sd0, ins_cfg0, block, prev_try, avoid_base + [r_dir.cpu()],
+            X0, R0, NX0, w_b0, xp_fit, negs, nfit, tok,
+            X_try, NX_try, is_cell, POS, active_mask, y_veto, folds_act,
+            tries, args, "cell+lines",
         )
-        cell_1 = fit_adaptive_window(
-            X_try[:, POS][active_mask], y_veto, folds_act, w_c1, w_e1b, X_try[~is_cell],
-            NX_try, nfit, tries, args.neg_budget, args.k_win, "cell+lines",
-        )
+        del X_try, NX_try
         gain_auc = cell_1["auroc"] - cell_0["auroc"]
         gain_acc = cell_1["bal_acc"] - cell_0["bal_acc"]
         print(f"[16b] lines comparison: auroc {cell_0['auroc']:.4f}->{cell_1['auroc']:.4f} ({gain_auc:+.4f}), "
               f"bal_acc {cell_0['bal_acc']:.4f}->{cell_1['bal_acc']:.4f} ({gain_acc:+.4f})", flush=True)
         if gain_auc >= args.lines_auroc_tol or gain_acc >= args.lines_acc_tol:
-            best_cell, added_lines_unit, X_use, NX_use = cell_1, lines_cand, X_try, NX_try
+            best_cell, added_lines_unit = cell_1, lines_cand
             print(f"[16b] -> KEEP lines (+{2 * len(lines)} neurons in B-1)", flush=True)
         else:
-            del X_try, NX_try
             print("[16b] -> REJECT lines (0 neurons in B-1)", flush=True)
     else:
-        print("[16b] -> SKIP lines (single-layer already near-perfect, 0 neurons in B-1)", flush=True)
+        print("[16b] -> SKIP lines (0-line already near-perfect, 0 line neurons in B-1)", flush=True)
+    del X_cur, NX_cur
 
-    # Scan c for cell unit (on top of any surviving prior units!)
+    def make_cell_dict(cand, c_val):
+        down_c = (-c_val * u_cell_fixed)[:, None].expand(-1, len(cand["gate"])).cpu()
+        return {
+            "name": f"{args.rule}-cell", "kind": "cell", "mode": cand["mode"],
+            "prev": cand["prev"], "cur": (cand["gate"], cand["up"], down_c),
+            "avoid_dir": cand["avoid_dir"],
+        }
+
+    # Scan c for cell unit
     base_units_for_scan = list(units) + ([added_lines_unit] if added_lines_unit is not None else [])
     c_final, cell_unit = 0.0, None
     if best_cell is not None:
         cs = {}
         for c in (0, 1.5, 2, 3, 4, 6, 8):
-            if c == 0:
-                cu = base_units_for_scan
-            else:
-                u_cand = {"name": f"{args.rule}-cell", "kind": "cell", "block_offset": 0,
-                          "gate": best_cell["gate"], "up": best_cell["up"],
-                          "down": (-c * u_cell_fixed)[:, None].expand(-1, len(best_cell["gate"])).cpu()}
-                cu = base_units_for_scan + [u_cand]
+            cu = base_units_for_scan if c == 0 else base_units_for_scan + [make_cell_dict(best_cell, c)]
             m_c, _, _ = assemble_from_units(base_sd, base_cfg, block, cu)
             cs[c] = mass(m_c, data_rule)
             del m_c
@@ -604,15 +805,13 @@ def main():
               + f" -> c={c_pick:g}", flush=True)
         if c_pick > 0 and best_m > cs[0][0] + 0.01:
             c_final = c_pick
-            cell_unit = {"name": f"{args.rule}-cell", "kind": "cell", "block_offset": 0,
-                         "gate": best_cell["gate"], "up": best_cell["up"],
-                         "down": (-c_final * u_cell_fixed)[:, None].expand(-1, len(best_cell["gate"])).cpu()}
+            cell_unit = make_cell_dict(best_cell, c_final)
             if added_lines_unit is not None:
                 units.append(added_lines_unit)
             units.append(cell_unit)
             cur_mass, cur_greedy = cs[c_final]
 
-    # ---- Step 5: Optional group-level veto (single-layer triad + --neutral!) ----
+    # ---- Step 5: Optional group-level veto (same unified single->cross escalation!) ----
     c_g_final, grp_info = 0.0, None
     if args.game in CANDIDATE_GROUPS:
         P_g, members = CANDIDATE_GROUPS[args.game]
@@ -621,33 +820,42 @@ def main():
         is_grp[:, P_g] = True
         has_g = legal[:, mem].any(-1)
         y_keep_g = (ok & legal)[:, mem].any(-1)
-        # Under --neutral: only rows that have a favoured cell (`has_g`) are active; veto target is `has_g & ~y_keep_g`
-        Xg_act = X_use[:, P_g][has_g]
         yg_veto = (~y_keep_g)[has_g]
         fg_act = fold_pos[:, None].expand(n, len(P_g))[has_g]
-        w_cg = fit_const_c(X_use, is_grp, NX_use, nfit)
-        w_eg, _, _, _, _, _ = fit_e_with_stats(
-            X_use, is_grp, NX_use, negs, nfit, True, tok, args.cell_share, args.mine, args.mine_at
+
+        prev_for_g = prev_shell(units)
+        avoid_for_g = [u.get("avoid_dir") for u in units if u.get("avoid_dir") is not None]
+        m_pg = assemble_or_empty(base_sd, base_cfg, ins_sd0, ins_cfg0, block, prev_for_g)
+        X_g, _ = collect(m_pg, xp_fit, block)
+        NX_g = {k: collect(m_pg, v, block)[0] for k, v in negs.items()}
+        del m_pg
+
+        grp_cand = fit_unified_unit(
+            base_sd, base_cfg, ins_sd0, ins_cfg0, block, prev_for_g, avoid_for_g,
+            X0, R0, NX0, w_b0, xp_fit, negs, nfit, tok,
+            X_g, NX_g, is_grp, P_g, has_g, yg_veto, fg_act,
+            tries, args, "group",
         )
-        grp_cand = fit_adaptive_window(
-            Xg_act, yg_veto, fg_act, w_cg, w_eg, X_use[~is_grp],
-            NX_use, nfit, tries, args.neg_budget, args.k_win, "group",
-        )
+        del X_g, NX_g
+
         if grp_cand is not None:
-            # Joint scan (c, c_g) if we just added cell_unit, else scan c_g alone
+            def make_grp_dict(cg_val):
+                down_g = (-cg_val * u_grp_fixed)[:, None].expand(-1, len(grp_cand["gate"])).cpu()
+                return {
+                    "name": f"{args.rule}-group", "kind": "group", "mode": grp_cand["mode"],
+                    "prev": grp_cand["prev"], "cur": (grp_cand["gate"], grp_cand["up"], down_g),
+                    "avoid_dir": grp_cand["avoid_dir"],
+                }
+
             units_no_cell = [u for u in units if u is not cell_unit]
             c_grid = (2, 3, 4, 6) if cell_unit is not None else (0,)
             cg_scan = {}
             for c in c_grid:
                 cu_base = list(units_no_cell)
                 if cell_unit is not None:
-                    cu_base.append({**cell_unit, "down": (-c * u_cell_fixed)[:, None].expand(-1, len(cell_unit["gate"])).cpu()})
+                    cu_base.append(make_cell_dict(best_cell, c))
                 for cg in (0, 2, 3, 4, 6, 8):
-                    cu = list(cu_base)
-                    if cg > 0:
-                        cu.append({"name": f"{args.rule}-group", "kind": "group", "block_offset": 0,
-                                   "gate": grp_cand["gate"], "up": grp_cand["up"],
-                                   "down": (-cg * u_grp_fixed)[:, None].expand(-1, len(grp_cand["gate"])).cpu()})
+                    cu = cu_base if cg == 0 else cu_base + [make_grp_dict(cg)]
                     m_cg, _, _ = assemble_from_units(base_sd, base_cfg, block, cu)
                     cg_scan[(c, cg)] = mass(m_cg, data_rule)
                     del m_cg
@@ -660,50 +868,32 @@ def main():
             if gain_g >= args.group_tol and cg_pick > 0:
                 if cell_unit is not None:
                     c_final = c_pick
-                    cell_unit["down"] = (-c_final * u_cell_fixed)[:, None].expand(-1, len(cell_unit["gate"])).cpu()
+                    cell_unit["cur"] = make_cell_dict(best_cell, c_final)["cur"]
                 c_g_final = cg_pick
-                units.append({"name": f"{args.rule}-group", "kind": "group", "block_offset": 0,
-                              "gate": grp_cand["gate"], "up": grp_cand["up"],
-                              "down": (-c_g_final * u_grp_fixed)[:, None].expand(-1, len(grp_cand["gate"])).cpu()})
+                units.append(make_grp_dict(c_g_final))
                 cur_mass, cur_greedy = cg_scan[(c_pick, cg_pick)]
-                grp_info = {k: grp_cand[k] for k in ("auroc", "bal_acc", "lam", "tier", "max_fire", "max_task")}
-                print(f"[16b] -> KEEP group (+4 neurons in B, c={c_final:g}, c_g={c_g_final:g})", flush=True)
+                grp_info = {k: grp_cand[k] for k in ("mode", "auroc", "bal_acc", "lam", "tier", "max_fire", "max_task")}
+                print(f"[16b] -> KEEP group ({grp_cand['mode']}, +4n, c={c_final:g}, c_g={c_g_final:g})", flush=True)
             else:
                 print("[16b] -> REJECT group (0 neurons)", flush=True)
 
-    # ---- Step 5b: Post-growth prune (prune-grow-prune) for partially-overlapping prior units ----
+    # ---- Step 5b: Post-growth atomic prune (prune-grow-prune) ----
     if args.prune and n_prior_kept > 0 and len(units) > n_prior_kept:
         prior_ids = {id(u) for u in units[:n_prior_kept]}
-        kept = list(units)
-        post_dropped = False
-        for offset_pass in (0, -1):
-            for idx in reversed(range(len(kept))):
-                if id(kept[idx]) not in prior_ids or kept[idx]["block_offset"] != offset_pass:
-                    continue
-                trial = kept[:idx] + kept[idx + 1 :]
-                m_tr, _, _ = assemble_from_units(base_sd, base_cfg, block, trial)
-                m_val, g_val = mass(m_tr, data_rule)
-                del m_tr
-                drop = (m_val >= cur_mass - args.prune_tol) and (g_val >= cur_greedy - args.prune_tol)
-                print(f"  [post-prune] test off {kept[idx]['name']}: mass {cur_mass:.3f} -> {m_val:.3f}, "
-                      f"greedy {cur_greedy:.3f} -> {g_val:.3f} -> {'PRUNE' if drop else 'KEEP'}", flush=True)
-                if drop:
-                    kept = trial
-                    cur_mass, cur_greedy = m_val, g_val
-                    post_dropped = True
-        units = kept
+        units, cur_mass, cur_greedy, post_dropped = prune_pass(
+            base_sd, base_cfg, block, units, data_rule, cur_mass, cur_greedy,
+            args.prune_tol, "post-prune", eligible_ids=prior_ids,
+        )
         if post_dropped and cell_unit is not None and cell_unit in units:
-            # Re-scan c for the new cell_unit now that conflicting prior units are gone
             others = [u for u in units if u is not cell_unit]
             cs = {}
             for c in (1.5, 2, 3, 4, 6, 8):
-                cu = others + [{**cell_unit, "down": (-c * u_cell_fixed)[:, None].expand(-1, len(cell_unit["gate"])).cpu()}]
-                m_c, _, _ = assemble_from_units(base_sd, base_cfg, block, cu)
+                m_c, _, _ = assemble_from_units(base_sd, base_cfg, block, others + [make_cell_dict(best_cell, c)])
                 cs[c] = mass(m_c, data_rule)
                 del m_c
             best_m = max(m for m, _ in cs.values())
             c_final = min(c for c, (m, _) in cs.items() if m >= best_m - 0.01)
-            cell_unit["down"] = (-c_final * u_cell_fixed)[:, None].expand(-1, len(cell_unit["gate"])).cpu()
+            cell_unit["cur"] = make_cell_dict(best_cell, c_final)["cur"]
             cur_mass, cur_greedy = cs[c_final]
             print("[16b] post-prune c rescan: " + ", ".join(f"{c:g}:{m:.3f}/{g:.3f}" for c, (m, g) in cs.items())
                   + f" -> c={c_final:g}", flush=True)
@@ -711,8 +901,8 @@ def main():
     # ---- Step 6: Assemble & save ----
     final_m, final_sd, final_cfg = assemble_from_units(base_sd, base_cfg, block, units)
     del final_m
-    n_prev = sum(len(u["gate"]) for u in units if u["block_offset"] == -1)
-    n_cur = sum(len(u["gate"]) for u in units if u["block_offset"] == 0)
+    n_prev = sum(len(u["prev"][0]) for u in units if u.get("prev") is not None)
+    n_cur = sum(len(u["cur"][0]) for u in units if u.get("cur") is not None)
     n_tot = n_prev + n_cur
     out_ck = {**base_ck, "model": final_sd, "model_config": final_cfg}
     out_ck["grow16b"] = {
@@ -723,13 +913,13 @@ def main():
             "rule": args.rule, "prune": bool(args.prune), "fit_games": args.fit_games,
             "neurons_prev": n_prev, "neurons_cur": n_cur, "total_neurons": n_tot,
             "c": c_final, "c_g": c_g_final, "mass": cur_mass, "greedy": cur_greedy,
-            "cell": {k: best_cell[k] for k in ("auroc", "bal_acc", "lam", "tier", "max_fire", "max_task")} if best_cell else None,
+            "cell": {k: best_cell[k] for k in ("mode", "auroc", "bal_acc", "lam", "tier", "max_fire", "max_task")} if best_cell else None,
             "group": grp_info,
         }],
     }
     Path(args.out).parent.mkdir(parents=True, exist_ok=True)
     torch.save(out_ck, args.out)
-    print(f"[16b] SAVED {args.out}: block={block}, units={[u['name'] for u in units]}, "
+    print(f"[16b] SAVED {args.out}: block={block}, units={[(u['name'], u['mode']) for u in units]}, "
           f"total_neurons={n_tot} (B-1:{n_prev}, B:{n_cur}), c={c_final:g}, c_g={c_g_final:g}", flush=True)
 
 
