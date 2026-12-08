@@ -16,6 +16,10 @@ Black and once as White. The openings are played by the normal rule (--open_plie
 position no move outflanks along two lines, nor along a row of the canonical board), as the held-out sets take their
 positions from normal games; the changed rule holds from there on.
 
+Stage 14v: --dump writes every position a model was to move at as QA items (compile_plant.py --add_items fits on them
+too: the edited model's own games under the new rule, to refine it with), and --seed draws other openings than the
+evaluation's.
+
     uv run python scripts/rule_play.py ckpt/11d-quint-bidir-canon-120k.pt ckpt/14s-two.pt --rule two --out runs/othello/rule-two.json
 """
 
@@ -127,13 +131,13 @@ def opponent_move(kind, me, opp, rule, rng):
     return max(sqs, key=after)
 
 
-def openings(n, plies, rule):
+def openings(n, plies, rule, seed=oe.EVAL_SEED_START):
     """n distinct positions after plies random moves by the normal rule, where the changed rule still has a move."""
     out = []
     for attempt in range(200 * n):
         if len(out) == n:
             return out
-        rng, g = random.Random(oe.EVAL_SEED_START + attempt), Game("normal")
+        rng, g = random.Random(seed + attempt), Game("normal")
         for _ in range(plies):
             if g.done:
                 break
@@ -144,7 +148,16 @@ def openings(n, plies, rule):
     raise ValueError(f"only {len(out)} distinct openings")
 
 
-def match(player, kind, rule, lines):
+def as_item(me, opp, name):
+    """A position the model was to move at, as a QA item of the training sets: the board as the model sees it
+    (canonical), the first square legal by the rule for an answer (the compiler reads only the board)."""
+    me, opp, _ = othello.canonical(me, opp)
+    lm = othello.legal_moves(me, opp)
+    return {"id": name, "context": othello.board_text(me, opp, show_legal=False), "question": othello.QUESTION,
+            "answers": [othello.SQ_NAMES[(lm & -lm).bit_length() - 1]]}
+
+
+def match(player, kind, rule, lines, dump=None):
     games, sides, rngs = [], [], []
     for i, start in enumerate(lines):
         for side in (0, 1):
@@ -162,6 +175,8 @@ def match(player, kind, rule, lines):
         if not active:
             break
         for i, sq in zip(active, player([games[i].boards() for i in active])):
+            if dump is not None:
+                dump.append(as_item(*games[i].boards(), f"p{kind}{i}-{model_moves[i]}"))
             model_moves[i] += 1
             if sq is None:
                 fail[i] = "bad_format"
@@ -195,9 +210,12 @@ def main():
     ap.add_argument("--games", type=int, default=472, help="per opponent (openings x 2 colours)")
     ap.add_argument("--open_plies", type=int, default=20, help="random moves by the normal rule before the changed one")
     ap.add_argument("--batch_size", type=int, default=128)
+    ap.add_argument("--seed", type=int, default=0, help="added to the openings' seeds (0: the evaluation's own)")
+    ap.add_argument("--dump", default="", help="jsonl: every position a model was to move at, as QA items")
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
-    lines = openings(args.games // 2, args.open_plies, args.rule)
+    lines = openings(args.games // 2, args.open_plies, args.rule, oe.EVAL_SEED_START + args.seed)
+    dump = [] if args.dump else None
     legal_by_rule = lambda me, opp: sum(1 << s for s in moves(me, opp, args.rule))
     othello.legal_moves = legal_by_rule  # what masked decoding chooses among (othello_eval reads it from the module)
     report = {"rule": args.rule, "games": args.games, "open_plies": args.open_plies, "runs": []}
@@ -207,7 +225,7 @@ def main():
             player = oe.model_player(model, tok, False, decode, args.batch_size, canon=True)
             for kind in args.opponents.split(","):
                 t0 = time.time()
-                r = match(player, kind, args.rule, lines)
+                r = match(player, kind, args.rule, lines, dump)
                 report["runs"].append({"ckpt": ckpt, "decode": decode, **r})
                 print(f"{Path(ckpt).stem:28s} {decode:6s} vs {kind:6s}  score {100 * r['score']:5.1f}% "
                       f"[{100 * r['ci95'][0]:.1f}, {100 * r['ci95'][1]:.1f}]  clean games {100 * r['clean_games']:5.1f}%  "
@@ -217,6 +235,9 @@ def main():
         torch.cuda.empty_cache()
     Path(args.out).parent.mkdir(parents=True, exist_ok=True)
     Path(args.out).write_text(json.dumps(report))
+    if args.dump:
+        Path(args.dump).write_text("".join(json.dumps(it) + "\n" for it in dump))
+        print(f"{len(dump)} positions written to {args.dump}")
 
 
 if __name__ == "__main__":

@@ -56,6 +56,25 @@ e: the write is c step m u, the same at the empty cells and about 0 where e < 0.
 Stage 14u: --fit_games G fits everything on every position of G whole games of the normal rule (count_plant.game_items)
 instead of --n_probe positions drawn one per game: how many games of the base at play the compiler needs.
 
+Stage 14v: --auto is the whole method, with where to mount and the two settings that depended on the data found from
+the games themselves (--fit_games), so the same command serves any rule and any number of games, and more games later
+just refine it:
+
+  where      --block -1: the oracle write (minus 3 u_L at the empty cells the rule vetoes, the true counts) at the input
+             of each block L, on the fitted positions where the rule has a move; the answer's mass on the rule's
+             squares is read off, and the rule goes into a new block at the latest L within 0.02 of the best (the
+             per-line steps and the sharp step in block L - 1)
+  e's fit    --cell_share S: the empty cells weigh S of the fit in all, whatever their number (a fixed --cell_weight
+             10 was 0.65 of it on 5000 positions, 0.10 on 5 games, where e at the cells fell to 0.87); S 0.65
+             (hard negatives weighing as much as a cell instead of 10 made it worse: e at the cells fell to 0.90 on
+             5 games and rose on the cube)
+  c          --c 0: the threshold's write scaled to each c of 1 .. 8 on the fitted positions where the rule has a
+             move; the smallest within 0.01 of the best mass on the rule's squares
+  the rest   --negatives 300 --plus 1000 --edges 0.05 --mine 10 --mine_at 0.35 --insert, as in 14t
+
+To refine it with more games later: --fit_games more of them, or --add_items the edited model's own games under the
+new rule (rule_play.py --dump), and compile again; nothing else changes.
+
 Stage 14q: --insert puts a new block at index --block, its attention all zero (so it adds nothing there) and its MLP
 only the rule's neurons; the later blocks move up one. The model spends its layers right up to where the answer reads
 the cells (block 4), so a rule of two steps (each line's own step, then a threshold on their sum) does not fit before
@@ -67,6 +86,7 @@ it; with --two_layer 3 --block 4 --insert both steps happen before block 4 as it
 """
 
 import argparse
+import json
 import sys
 from pathlib import Path
 
@@ -76,8 +96,9 @@ import torch.nn.functional as F
 
 from pinwheel.data import TokenData
 from pinwheel.interp.common import auroc, prompts
-from pinwheel.interp.hooks import capture
+from pinwheel.interp.hooks import capture, hook
 from pinwheel.interp.othello import NAMES, boards
+from pinwheel.interp.skill import OthelloSet, othello_scores
 from pinwheel.model import GPT, GPTConfig
 from pinwheel.qa import load_set
 from pinwheel.sft import encode
@@ -184,16 +205,76 @@ def quiet(Rs, n, avoid=None):
     return vec[:, 0].float(), lam[0].clamp(min=0).sqrt().item() / len(Rs) ** 0.5, lam[-1].sqrt().item()
 
 
+def rule_set(tok, items, rule, n_max=500):
+    """At most n_max of the positions where the rule has a move (evenly spread), with the rule's squares as their legal
+    ones; and the empty cells the rule vetoes, (N, 64)."""
+    bb = boards(items)
+    allowed = torch.stack([line_count(me, opp, LINES[rule]) for me, opp in bb]) > THETA[rule]
+    keep = allowed.any(1).nonzero()[:, 0].tolist()
+    keep = keep[:: -(-len(keep) // n_max)]
+    data, bb = OthelloSet(tok, [items[i] for i in keep]), [bb[i] for i in keep]
+    data.legal = allowed[keep]
+    empty = torch.stack([token_types(me, opp)[:, 0] for me, opp in bb])
+    return data, empty & ~data.legal, empty, torch.stack([line_count(me, opp, LINES["normal"]) for me, opp in bb]) > 0
+
+
+def mass(model, data):
+    """The answer's probability mass on the rule's squares, and how often its greedy answer is one."""
+    out = othello_scores(model, data, batch_size=len(data.x))["id"]
+    return out["legal_mass"], out["legal"]
+
+
+class Write(torch.nn.Module):
+    """The model with minus c veto u added to the empty cells' tokens at the input of block L."""
+
+    def __init__(self, model, L, c, veto, u):
+        super().__init__()
+        self.model, self.L, self.w = model, L, (c * veto.float().cuda())[..., None] * u
+
+    def forward(self, x, last=True):
+        def fn(h):
+            h = h.clone()
+            h[:, POS] -= self.w.to(h.dtype)
+            return h
+
+        with hook(self.model, "resid", self.L, fn):
+            return self.model(x, last=True)
+
+
+@torch.no_grad()
+def locate(model, tok, items, rule, c=3.0, tol=0.02):
+    """--block -1: the block whose input the rule's write is to reach (see the docstring)."""
+    data, veto, empty, legal = rule_set(tok, items, rule)
+    Ls = list(range(1, len(model.blocks)))
+    with capture(model, "resid", Ls) as rs, torch.autocast("cuda", dtype=torch.bfloat16):
+        model(data.x.cuda(), last=True)
+    res = {"none": mass(model, data)}
+    for L in Ls:
+        h = rs[L][0][:, POS].float()
+        u = h[legal.cuda()].mean(0) - h[(empty & ~legal).cuda()].mean(0)
+        res[L] = mass(Write(model, L, c, veto, u), data)
+    del rs
+    best = max(res[L][0] for L in Ls)
+    pick = max(L for L in Ls if res[L][0] >= best - tol)
+    print(f"where ({len(data.x)} positions): the answer's mass on the rule's squares, and greedy, with the oracle write "
+          f"at block L's input:\n  " + ", ".join(f"{L}: {m:.3f} / {g:.3f}" for L, (m, g) in res.items())
+          + f"\n  -> the rule's block at {pick}", flush=True)
+    return pick, {str(L): v for L, v in res.items()}
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("ckpt")
     ap.add_argument("--rule", choices=sorted(THETA), default="two")
-    ap.add_argument("--block", type=int, default=3, help="the MLP of the rule's neurons (3: they write into layer 4)")
-    ap.add_argument("--c", type=float, default=3.0)
+    ap.add_argument("--block", type=int, default=3, help="the MLP of the rule's neurons (3: they write into layer 4); -1: found")
+    ap.add_argument("--c", type=float, default=3.0, help="0: the smallest c within 0.01 of the best (see the docstring)")
+    ap.add_argument("--auto", action="store_true", help="the whole method, where and c from the games (see the docstring)")
+    ap.add_argument("--cell_share", type=float, default=0.0, help="> 0: the empty cells' share of e's fit")
     ap.add_argument("--k", type=float, default=8.0)
     ap.add_argument("--n_probe", type=int, default=6000)
     ap.add_argument("--n_val", type=int, default=1000)
     ap.add_argument("--fit_games", type=int, default=0, help="> 0: fit on every position of this many whole games")
+    ap.add_argument("--add_items", nargs="*", default=[], help="jsonl of more positions to fit on (rule_play.py --dump)")
     ap.add_argument("--negatives", type=int, default=0, help="items (and text windows) per other task")
     ap.add_argument("--plus", type=int, default=0, help="text windows with a + token, as negatives too")
     ap.add_argument("--calibrate", action="store_true")
@@ -211,12 +292,39 @@ def main():
     ap.add_argument("--data_dir", default="data/tok8192/fineweb-edu")
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
-    assert args.two_layer < args.block and args.sharpen < args.block
+    if args.auto:
+        for k, v in dict(block=-1, c=0.0, cell_share=0.65, negatives=300, plus=1000, edges=0.05, mine=10.0, mine_at=0.35,
+                         insert=True).items():
+            if getattr(args, k) == ap.get_default(k):  # what is given on the command line stays
+                setattr(args, k, v)
     torch.set_float32_matmul_precision("high")
     ck = torch.load(args.ckpt, map_location="cpu", weights_only=True)
     tok = load_tokenizer(Path(ck["train_config"]["data_dir"]).parent / "tokenizer.json")
     sd, d_ff = ck["model"], ck["model_config"]["d_ff"]
     theta, lines = THETA[args.rule], LINES[args.rule]
+    if args.fit_games:  # every position of that many whole games to fit on; held out, n_val positions of other games
+        fit = [it for g in game_items(args.fit_games) for it in g]
+        seen = {it["id"].rsplit("-", 1)[0] for it in fit}
+        val = [it for it in probe_items(2 * args.n_val) if it["id"].rsplit("-", 1)[0] not in seen][: args.n_val]
+        print(f"fitted on {args.fit_games} games ({len(fit)} positions)", flush=True)
+    else:
+        fit = probe_items(args.n_probe)
+        fit, val = fit[: -args.n_val], fit[-args.n_val :]
+    for path in args.add_items:
+        more = [json.loads(line) for line in open(path)]
+        print(f"and {len(more)} positions of {path}", flush=True)
+        fit += more
+    items = fit + val
+    n = len(items) - args.n_val
+    where = None
+    if args.block < 0:
+        base = GPT(GPTConfig(**ck["model_config"])).cuda()
+        base.load_state_dict(sd)
+        args.block, where = locate(base.eval(), tok, items[:n], args.rule)
+        del base
+        if args.auto:
+            args.two_layer = args.sharpen = args.block - 1
+    assert args.two_layer < args.block and args.sharpen < args.block
     if args.insert:  # an empty block at index block: attention all zero, every norm's gain 1
         L = ck["model_config"]["n_layer"]
         for i in reversed(range(args.block, L)):
@@ -249,18 +357,9 @@ def main():
         sd[p + "w_up.weight"][d_ff + slot : d_ff + slot + len(up)] = up.cpu().to(dt)
         sd[p + "w_down.weight"][:, d_ff + slot : d_ff + slot + len(gate)] = down.cpu().to(dt)
 
-    if args.fit_games:  # every position of that many whole games to fit on; held out, n_val positions of other games
-        fit = [it for g in game_items(args.fit_games) for it in g]
-        seen = {it["id"].rsplit("-", 1)[0] for it in fit}
-        val = [it for it in probe_items(2 * args.n_val) if it["id"].rsplit("-", 1)[0] not in seen][: args.n_val]
-        items = fit + val
-        print(f"fitted on {args.fit_games} games ({len(fit)} positions)", flush=True)
-    else:
-        items = probe_items(args.n_probe)
     bb = boards(items)
     xp = prompts(tok, items)
     N, T = xp.shape
-    n = N - args.n_val
     empty = torch.stack([token_types(me, opp)[:, 0] for me, opp in bb])  # (N, 64)
     count = torch.stack([line_count(me, opp, lines) for me, opp in bb])
     legal = torch.stack([line_count(me, opp, LINES["normal"]) for me, opp in bb]) > 0
@@ -268,6 +367,11 @@ def main():
     is_cell[:, POS] = empty
     negs = negative_prompts(tok, args.negatives, args.data_dir, args.plus) if args.negatives else {}
     nfit = {k: int(0.8 * len(v)) for k, v in negs.items()}
+    if args.cell_share:  # the cells' weight, so that they are that share of e's fit
+        cells = int(is_cell[:n].sum())
+        rest = n * T - cells + sum(nfit[k] * v.size(1) for k, v in negs.items())
+        args.cell_weight = max(1.0, args.cell_share / (1 - args.cell_share) * rest / cells)
+        print(f"e's fit: {cells} empty cells, {rest} other tokens: the cells weigh {args.cell_weight:.1f}", flush=True)
 
     def held(NX):
         return {k: v[nfit[k] :].reshape(-1, v.size(-1)).cuda().float() for k, v in NX.items()}
@@ -425,7 +529,7 @@ def main():
     other = ~is_cell[n:].cuda()
     mult = lambda Xs, es: es if w_m is None else Xs @ w_m  # noqa: E731
     leak = (ramp(e, Xv @ w_g, lo, hi, args.k) * mult(Xv, e))[other]
-    print(f"write elsewhere on Othello (step e, x c |u| = {args.c * u.norm():.1f}): mean |.| {leak.abs().mean():.4f}, "
+    print(f"write elsewhere on Othello (step e, x c |u|, |u| = {u.norm():.1f}): mean |.| {leak.abs().mean():.4f}, "
           f"share above 0.1 {(leak.abs() > 0.1).float().mean():.5f}")
     for k, v in NXv.items():
         ek = v @ w_e
@@ -433,12 +537,24 @@ def main():
         print(f"  write on {k}: mean |.| {lk.abs().mean():.4f}, share above 0.1 {(lk.abs() > 0.1).float().mean():.5f}")
 
     gate, up = neurons(w_e, w_g, lo, hi, args.k, 1, w_m)
+    cs = None
+    if args.c <= 0:  # the smallest c within 0.01 of the best mass on the rule's squares, on the fitted positions
+        data = rule_set(tok, items[:n], args.rule)[0]
+        cs = {}
+        for c in (1, 1.5, 2, 3, 4, 6, 8):
+            put(args.block, 0, gate, up, (-c * u)[:, None].expand(-1, 2))
+            cs[c] = mass(build(), data)
+        best = max(m for m, _ in cs.values())
+        args.c = min(c for c, (m, _) in cs.items() if m >= best - 0.01)
+        print("c: the mass on the rule's squares / greedy, on the fitted positions: " + ", ".join(
+            f"{c:g}: {m:.3f} / {g:.3f}" for c, (m, g) in cs.items()) + f" -> c {args.c:g}", flush=True)
     put(args.block, 0, gate, up, (-args.c * u)[:, None].expand(-1, 2))
     ck["model"], ck["model_config"] = sd, mcfg
     ck["compiled"] = {"rule": args.rule, "block": args.block, "c": args.c, "k": args.k, "base": args.ckpt,
                       "negatives": args.negatives, "plus": args.plus, "calibrate": args.calibrate, "edges": args.edges, "cell_weight": args.cell_weight, "mine": args.mine, "mine_at": args.mine_at, "two_layer": args.two_layer, "insert": args.insert,
-                      "sharpen": args.sharpen, "fit_games": args.fit_games, "sharpen_edges": list(args.sharpen_edges), "sharpen_k": args.sharpen_k,
-                      "lo": lo, "hi": hi}
+                      "sharpen": args.sharpen, "fit_games": args.fit_games, "add_items": args.add_items, "sharpen_edges": list(args.sharpen_edges), "sharpen_k": args.sharpen_k,
+                      "lo": lo, "hi": hi, "auto": args.auto, "cell_share": args.cell_share, "where": where,
+                      "c_scan": cs and {str(c): v for c, v in cs.items()}}
     Path(args.out).parent.mkdir(parents=True, exist_ok=True)
     torch.save(ck, args.out)
 
