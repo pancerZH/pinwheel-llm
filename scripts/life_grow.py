@@ -170,12 +170,15 @@ def kmeans2(Z, iters=30):
     return lab
 
 
-def unit(X, y_fit, y_net, groups, neg=(None, 0.2, 0.0)):
-    """A readout fitted to y_fit and its best interval by net gain on y_net (+1/-1/0), out of fold."""
-    # no intercept: the neurons compare x w with t e, so the score fitted to 0 on text must be x w itself (an intercept
-    # b would be compiled as b e, which is not b where e is not 1, and text tokens fired where e was near t / b)
+def unit(X, y_fit, y_net, groups, neg=(None, 0.2, 0.0), cmp=None):
+    """A readout fitted to y_fit and its best interval by net gain on y_net (+1/-1/0), out of fold, on the score the
+    neurons compile: x w over the comparator cmp (c at each row of X)."""
+    # no intercept: the neurons compare x w with t c, so the score fitted on text must be x w itself (an intercept b
+    # compiled as b e is not b where e is not 1; one on c, unpenalized, changed nothing)
     w, b, oof, alpha = ridge_cv(X, y_fit.astype(float), groups, Xn=neg[0], neg_share=neg[1], neg_y=neg[2],
                                 intercept=False)
+    if cmp is not None:  # c is 0.985 at the dead cells with 6 neighbours: the targets sat 1.5% higher than scored
+        oof = oof / cmp
     t1, t2, net = best_interval(oof, y_net)
     inside = (oof > t1) & (oof <= t2)
     tgt = oof[inside & y_fit] if (inside & y_fit).any() else oof[y_fit]
@@ -194,12 +197,12 @@ def unit(X, y_fit, y_net, groups, neg=(None, 0.2, 0.0)):
     return w, b, (t1, h1), (t2, h2), net, info
 
 
-def fit_units(X, y, groups, min_gain, neg=(None, 0.2, 0.0)):
+def fit_units(X, y, groups, min_gain, neg=(None, 0.2, 0.0), cmp=None):
     """One unit for the surprises y, or, when it recalls under 90% of them or its interval also holds over 5% as many
     non-targets, one for each of two clusters of them if that gains more out of fold. A unit is kept if its net gain
     is at least min_gain and 5% of its targets."""
     yn = np.where(y, 1, -1)
-    one = unit(X, y, yn, groups, neg)
+    one = unit(X, y, yn, groups, neg, cmp)
     best = [one] if one[4] >= max(min_gain, 0.05 * y.sum()) else []
     if (one[5]["oof_recall"] < 0.9 or one[5]["oof_false"] > 0.05 * y.sum()) and y.sum() >= 20:
         lab = kmeans2(X[y])
@@ -208,7 +211,7 @@ def fit_units(X, y, groups, min_gain, neg=(None, 0.2, 0.0)):
             yk = np.zeros_like(y)
             yk[np.flatnonzero(y)[lab == k]] = True
             if yk.sum() >= 3:
-                parts.append(unit(X, yk, np.where(yk, 1, np.where(y, 0, -1)), groups, neg))
+                parts.append(unit(X, yk, np.where(yk, 1, np.where(y, 0, -1)), groups, neg, cmp))
         parts = [p for p in parts if p[4] >= max(min_gain, 0.05 * p[5]["targets"])]
         if sum(p[4] for p in parts) > sum(p[4] for p in best) + min_gain:
             best = parts
@@ -291,6 +294,7 @@ def main():
     Xn = torch.cat([XTn, XOn]).numpy().astype(np.float64)  # every readout is also fitted to these:
     y_n = np.concatenate([np.full(len(XTn), a.neg_y), np.full(len(XOn), a.neg_y_life)])  # text, other Life
     X = XF[:nf, pos].reshape(-1, XF.size(-1)).numpy().astype(np.float64)  # the targets' features, fixed across rounds
+    cX = X @ w_c.numpy().astype(np.float64)  # the comparator at each of them
     groups = np.repeat(np.arange(nf), life.SIZE**2)
     truth_all = F.next.reshape(a.fit, -1)
     truth, truth_v = truth_all[:nf].reshape(-1), truth_all[nf:].reshape(-1)
@@ -333,7 +337,8 @@ def main():
             keep = slice(None)
             if a.neutral:  # cells the model already answers right in the write's direction: a push there breaks nothing
                 keep = ~((pa & truth) if sign > 0 else (~pa & ~truth))
-            for k, unit_ in enumerate(fit_units(X[keep], y[keep], groups[keep], a.min_gain, (Xn, a.neg_share, y_n))):
+            for k, unit_ in enumerate(fit_units(X[keep], y[keep], groups[keep], a.min_gain, (Xn, a.neg_share, y_n),
+                                              cX[keep])):
                 cands.append((f"{name}-{k}", int(y.sum()), sign, unit_))
         grew = 0
         for name, n_y, sign, (w, b, t1, t2, net, info) in sorted(cands, key=lambda c: -c[3][4]):
