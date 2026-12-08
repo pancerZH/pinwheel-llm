@@ -29,11 +29,12 @@ Every prediction was registered in the plan before its run. The short version:
     The cube and Minesweeper lose no answer.
 - **The method transfers to Minesweeper with one change (stage 15).**
   - Minesweeper's answer names the row first, so the decision is made in two places. Vetoing cells alone reaches at most 0.82, so the compiler also vetoes row labels.
-  - Rule nb3 (a cell may be opened only once 3 of its 8 neighbours are revealed): **0.74 / 0.81 / 0.86** at 10 / 50 games / all positions (base 0.52), with the other skills about unchanged.
+  - Rule nb3 (a cell may be opened only once 3 of its 8 neighbours are revealed): **0.79 / 0.83 / 0.85** at 10 / 50 games / all positions (base 0.52), with the other skills about unchanged.
+  - With the true vetoes in place of the compiled readouts the method tops out at 0.92–0.93: what is left is the base keeping its own (vetoed) cell in the row it picks.
 - **Limits.**
   - The bus can only veto: a write that enables a move loses to the model's downstream evaluation.
   - RMSNorm compresses the count, so three-line rules stay at 0.76–0.85.
-  - An attention head that gathers each Minesweeper row into its label could not be compiled.
+  - In Minesweeper a veto does not always move the base off its own cell, and an attention head that gathers each row into its label could not be compiled.
 
 ## The Rules and How They Are Scored
 
@@ -236,21 +237,45 @@ Single-move legality under nb3, by the number of games fitted:
 | Base | 0.515 | 0.515 | 0.515 | — |
 | 15a: cells only | 0.680 | 0.771 | 0.780 | |
 | 15b: plus row labels | 0.715 | 0.845 | 0.843 | Text KL 1.4e-3; cube loses 11 answers; Othello one-step answers −82 / +29 of 12000 |
-| 15e: plus isolation | **0.741** | **0.814** | **0.856** | Text KL 2.5e-4; cube 0; Othello −12 / +12; 2048 −3 / +1 |
+| 15e: plus isolation | 0.741 | 0.814 | **0.856** | Text KL 2.5e-4; cube 0; Othello −12 / +12; 2048 −3 / +1 |
+| 15m: readouts by cross-validation (`--auto` now) | **0.788** | **0.834** | 0.854 | Text KL 2.5e-4; cube 0; Othello −11 / +10; 2048 −3 / +2 |
 
-The isolation fixes cost some of 15b's learning at 50 games, but not at 10 games or on all positions.
+The isolation fixes cost some of 15b's learning at 50 games, but not at 10 games or on all positions. 15m at 20 games: 0.818.
 
 - **Whole games.** Under nb3 a whole game is nearly always fatal.
   - An oracle that keeps to the rule meets a "forced" step in 199 of 200 games: a step where some cell is allowed but none is proven safe. In 168 games every allowed cell at that step is a mine, and the oracle wins only 1 game.
   - So win rate does not measure learning. `mines_rule.py` counts legality on *bound* steps, where some allowed cell is proven safe, and reports forced steps separately.
   - 15e is legal on 62 / 73 / 79% of bound steps (base 34%), and keeps to the rule on 24–29% of forced steps (base 5%).
-- **Othello still works with the generalized compiler.** Two-line rule from 10 games: 0.914.
+- **Othello still works with the generalized compiler.** Two-line rule from 10 games: 0.914 with 15e, 0.926 with the cross-validated readouts.
 - **Reproducible across machines.** The same 10-game compile, on a different GPU, chose the same block, c and c_g and scored 0.741 again.
 - **A gather head failed twice.** The idea was an attention head in the inserted block that gathers each row's cells into its label.
   - 15f matched rows by content. The cells carry no linear row code: a 9-way readout gets only 0.69–0.73, and other rows' cells outscored the row's own.
   - 15g transplanted the base's own row-gathering head, L7.h4. The row readout rose only from 0.908 to 0.922, and held-out legality fell to 0.704 / 0.795 / 0.817.
   - A purely positional window cannot be built from RoPE's frequencies.
   - The information is there: the maximum of a row's cell readouts predicts the row label's target at AUROC 0.966 from 10 games. What is missing is a channel that gathers it accurately into the label.
+
+### Where the rest is lost (15h–15n)
+
+- **Swapping each level's readout for the truth.** In 15e's inserted block the activations of the cell neurons, the row neurons, or both, are replaced by the true vetoes, with the same c and u.
+
+  | 15e fitted on | As compiled | True cells | True rows | Both true |
+  |---|---|---|---|---|
+  | 10 games | 0.741 | 0.873 | 0.753 | 0.886 |
+  | All positions | 0.856 | 0.891 | 0.880 | 0.915 |
+
+  On 10 games nearly all the loss is the cell count. Wrong rows were mostly the cell readout's errors carried up to the row, not the row readout itself.
+- **Data is counted in positions.** A Minesweeper game is about 16 steps, so 10 games are 156 positions; 10 Othello games are 322.
+- **The fix.** The count's readout, a ridge regression over the 640 residual dimensions with a fixed strength of 1e-4, fitted the 156 positions too closely, and its step edges sat on its fitted values.
+  - `--cv_count` picks its strength by cross-validation over contiguous positions (whole games) and places the edges on out-of-fold values.
+  - `--cv_lines` does the same for each line's readout; it adds only +0.002 to +0.012.
+  - With a row level, c and c_g are scanned together. This gains nothing on held-out positions, but picks a smaller c (3 instead of 6 on all positions).
+  - Reading the count back off the per-line steps alone (2 numbers instead of 640) was tried and dropped. It was never the better one under cross-validation, and it lowered Othello's two-line rule to 0.889: the 640-number readout also carries the model's own count.
+  - Without the new options the compile is unchanged, to the bit (0 of 123 tensors differ).
+- **The ceiling.** On the base, with both true vetoes at block 5 and the model decoding freely:
+  - Strength matters: c 3 with a row veto of 6 or 8 gives 0.922 or 0.929, while c 6 with 4 gives 0.877.
+  - When the row veto pushes the model to another row, its column is legal 96.6% of the time.
+  - In the row the base picks itself, 94.6%: 30 of its 35 failures choose the base's own cell, vetoed. A stronger veto does not help (41 failures at c 6). Writing earlier as well (block 2 and block 5) gives 0.920.
+- **A measurement trap.** An earlier test forced the row letter to every row with an allowed safe cell. It found the column legal only 0.81 of the time in rows the model would not pick, often carrying over the column of its own cell. But the teacher always opens the first provably safe cell in reading order, so most of those forced rows never occur in training. Forced inputs should be limited to states the model reaches by itself.
 
 ## Conclusions
 
@@ -269,14 +294,14 @@ The isolation fixes cost some of 15b's learning at 50 games, but not at 10 games
 5. **The clean answer sheet is reached for Othello.**
    - From 10 ordinary games, with no answer of the new rule and no training: two lines 0.93, horizontal 0.99, vertical 0.96, three lines 0.76.
    - The other games lose no answer, and text KL is at the level of bf16 rounding.
-   - Minesweeper is learned partly: 0.74 from 10 games, 0.86 from all positions.
+   - Minesweeper is learned partly: 0.79 from 10 games, 0.85 from all positions, against a ceiling of about 0.92 for this kind of edit.
 
 ## Limitations
 
 - **Only subtractive rules.** A veto works; enabling a move the base thinks illegal loses to its downstream evaluation.
 - **The inputs are given by hand.** The game program supplies the concept labels, and a person writes the rule's formula.
 - **Counts above two are compressed.** RMSNorm squeezes them, so three-line rules misveto about 9% of three-line cells.
-- **Minesweeper's row level is the bottleneck.** The row label needs an aggregate the compiled readout gets only at AUROC 0.82–0.91 from 10 games.
+- **Minesweeper's ceiling.** Even with the true vetoes the base sometimes keeps its own vetoed cell in the row it picks, which caps this kind of edit at about 0.92–0.93.
 - **Some measurable shift remains.** Paired over ten thousand items, Δbpb is on the order of 1e-4. Text was not used as a gate.
 
 ## Reusable Tools
