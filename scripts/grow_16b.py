@@ -10,9 +10,9 @@ clean skeleton for Stage 16c:
        - Compute unconstrained pure rule OOF baseline (auroc_free, bal_acc_free) in block B.
        - Tier 1 (single-layer, 4n in B, 0 in B-1): global constant w_c + closed oof/c window +
          adaptive negative margin (--tries "0.05:0,0.1:-1,0.2:-1") checked per external task.
-         Stay single-layer iff max_fire <= --neg_budget AND accuracy drop vs free <= --acc_drop_tol.
-       - Tier 2 (cross-layer, 2n in B-1 + 2n in B = 4n): triggered automatically when single-layer
-         faces an isolation-vs-accuracy conflict. Sharpens the task/position indicator w_e0 in B-1
+       - Tier 2 (cross-layer, 2n in B-1 + 2n in B = 4n), always fitted next to it; the unit is the one with
+         the higher out-of-fold balanced accuracy (single-layer on a tie), or the cross-layer one when no
+         single-layer tier keeps max_fire <= --neg_budget and the cross-layer one fires less. Sharpens the task/position indicator w_e0 in B-1
          into a quiet orthogonal channel s_dir (zero on all other tasks), reads back w_m in B, and
          fits an unconstrained pure binary veto readout w_z (output O(e*m) ~= 0 on all other tasks).
   3. Atomic units + anchored base bus u + prune-grow-prune continual switching:
@@ -401,9 +401,9 @@ def fit_unified_unit(
 
     1. Fit unconstrained pure rule OOF baseline (free) in B.
     2. Try Tier 1 single-layer (4n in B, 0 in B-1) with adaptive negative margin.
-       Stay single-layer iff max_fire <= neg_budget AND drop vs free <= acc_drop_tol.
-    3. Otherwise escalate to Tier 2 cross-layer (2n B-1 sharpen w_e0 -> quiet s_dir, 2n B pure w_z * w_m)
-       and pick whichever achieves cleaner isolation / higher balanced accuracy.
+    3. Fit Tier 2 cross-layer (2n B-1 sharpen w_e0 -> quiet s_dir, 2n B pure w_z * w_m).
+    4. Keep the one with the higher out-of-fold balanced accuracy (single-layer on a tie), unless the
+       single-layer one breaks the fire budget and the cross-layer one fires less.
     """
     X_act = X_cur[:, pos_idx][active_mask]
     w_c = fit_const_c(X_cur, is_target, NX_cur, nfit)
@@ -423,28 +423,11 @@ def fit_unified_unit(
     if single is None:
         return None
 
-    drop_acc = free["bal_acc"] - single["bal_acc"]
-    drop_auc = free["auroc"] - single["auroc"]
-    single_ok = (
-        single["max_fire"] <= args.neg_budget
-        and single["max_hard"] <= 5 * args.neg_budget
-        and drop_acc <= args.acc_drop_tol
-        and drop_auc <= args.auc_drop_tol
-    )
-    if (single_ok and args.force_mode != "cross") or args.force_mode == "single":
-        print(f"  [{label}] -> STAY single-layer (4n in B, 0 in B-1; E[a^2]={single['max_fire']:.2e}, "
-              f"hard={single['max_hard']:.2e}, drop_acc={drop_acc:+.4f})", flush=True)
+    if args.force_mode == "single":
+        print(f"  [{label}] -> single-layer (forced)", flush=True)
         return single
 
-    # ---- Escalate to Tier 2: cross-layer sharpened mask (2n in B-1 + 2n in B = 4n) ----
-    reason = []
-    if single["max_fire"] > args.neg_budget or single["max_hard"] > 5 * args.neg_budget:
-        reason.append(f"E[a^2]={single['max_fire']:.2e}/hard={single['max_hard']:.2e}")
-    if drop_acc > args.acc_drop_tol:
-        reason.append(f"drop_acc={drop_acc:+.4f}>{args.acc_drop_tol:g}")
-    if drop_auc > args.auc_drop_tol:
-        reason.append(f"drop_auc={drop_auc:+.4f}>{args.auc_drop_tol:g}")
-    print(f"  [{label}] single conflict ({', '.join(reason)}) -> TRY cross-layer (2n B-1 + 2n B)", flush=True)
+    # ---- Tier 2: cross-layer sharpened mask (2n in B-1 + 2n in B = 4n) ----
 
     w_e0, NX0v, _, _, _, _ = fit_e_with_stats(
         X0, is_target, NX0, negs, nfit, True, tok, args.cell_share, args.mine, args.mine_at
@@ -491,20 +474,17 @@ def fit_unified_unit(
           f"bal_acc={cross['bal_acc']:.4f} (tpr={cross['tpr']:.3f}, fpr={cross['fpr']:.3f}), "
           f"edges=[{lo:.3f},{hi:.3f}], E[a^2]={max_fire_s:.2e} hard={max_hard_s:.2e} ({max_task_s})", flush=True)
 
-    # Pick cross if it improves accuracy while staying clean on real tasks, OR fixes single fire violation
+    # Cross if it is more accurate out of fold while staying clean on real tasks, or fixes a single fire violation
     cross_clean = max_fire_s <= max(args.neg_budget * 2, single["max_fire"] * 2) and max_hard_s <= 5 * args.neg_budget
     better = (
         args.force_mode == "cross"
         or ((single["max_fire"] > args.neg_budget or single["max_hard"] > 5 * args.neg_budget)
             and max_fire_s < single["max_fire"] and max_hard_s <= single["max_hard"])
-        or (cross["bal_acc"] > single["bal_acc"] + 0.005 and cross_clean)
+        or (cross["bal_acc"] > single["bal_acc"] and cross_clean)
     )
-    if better:
-        print(f"  [{label}] -> ESCALATE cross-layer (2n B-1 + 2n B; bal_acc {single['bal_acc']:.4f}->{cross['bal_acc']:.4f}, "
-              f"E[a^2] {single['max_fire']:.2e}->{max_fire_s:.2e})", flush=True)
-        return cross
-    print(f"  [{label}] -> KEEP single-layer (cross did not improve)", flush=True)
-    return single
+    print(f"  [{label}] -> {'cross' if better else 'single'}-layer (out-of-fold bal_acc single {single['bal_acc']:.4f}, "
+          f"cross {cross['bal_acc']:.4f}; E[a^2] {single['max_fire']:.2e} / {max_fire_s:.2e})", flush=True)
+    return cross if better else single
 
 
 def make_eval_data(G, tok, items, rule, n_max=500):
@@ -568,8 +548,6 @@ def main():
     ap.add_argument("--prune_tol", type=float, default=0.005)
     ap.add_argument("--tries", default="0.05:0,0.1:-1,0.2:-1")
     ap.add_argument("--neg_budget", type=float, default=1e-4)
-    ap.add_argument("--acc_drop_tol", type=float, default=0.01)
-    ap.add_argument("--auc_drop_tol", type=float, default=0.005)
     ap.add_argument("--force_mode", choices=("auto", "single", "cross"), default="auto")
     ap.add_argument("--lines_auroc_tol", type=float, default=0.005)
     ap.add_argument("--lines_acc_tol", type=float, default=0.01)
