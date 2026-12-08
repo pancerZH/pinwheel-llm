@@ -18,7 +18,8 @@ scores with the best out-of-fold net gain: a step (two neurons) or a window (fou
 of a count fits one readout. When a readout recalls under 90% of its targets, they are also split in two by k-means
 on their residuals and fitted apart, if that gains more. A unit is kept only if its out-of-fold net gain is at least
 --min_gain cells and 5% of its targets. It stops when a round keeps none, and undoes a round after which the
-surprises on the observed boards did not fall by --min_gain. e is a ridge readout (no intercept: the projections have none) of
+surprises did not fall on the observed boards held out from the fitting (--holdout, the last fifth by default:
+every readout and threshold comes from the others), by at least 1% (early stopping on observations alone). e is a ridge readout (no intercept: the projections have none) of
 "an answer position that predicts a cell", fitted to 1 there and 0 on every other token of Life sequences and of
 text, so the step is near 0 away from the cells; it also stands in for the constant (the neurons compare g with t e).
 u is the mean residual leaving block B at cells the model answers alive minus dead, on old-world boards. The step is
@@ -201,6 +202,7 @@ def main():
     p.add_argument("--n", type=int, default=2000)
     p.add_argument("--split", choices=("state", "none"), default="state")
     p.add_argument("--min_gain", type=int, default=3)
+    p.add_argument("--holdout", type=float, default=0.2)  # share of the observed boards kept for the stopping test
     p.add_argument("--text", type=int, default=200)  # text windows of 256 tokens for e's zeros
     p.add_argument("--out")
     a = p.parse_args()
@@ -222,8 +224,9 @@ def main():
     XT = mlp_inputs(base, text_ids(a.text, 256), a.block)
     is_t = torch.zeros(XF.shape[:2], dtype=torch.bool)
     is_t[:, pos] = True
-    Xe = torch.cat([XF.reshape(-1, XF.size(-1)), XT.reshape(-1, XT.size(-1))])
-    ye = torch.cat([is_t.reshape(-1).float(), torch.zeros(XT.shape[0] * XT.shape[1])])
+    ne = min(a.fit, 1000)  # e needs no more boards (and all of 5000 would not fit on the GPU)
+    Xe = torch.cat([XF[:ne].reshape(-1, XF.size(-1)), XT.reshape(-1, XT.size(-1))])
+    ye = torch.cat([is_t[:ne].reshape(-1).float(), torch.zeros(XT.shape[0] * XT.shape[1])])
     wt = torch.where(ye > 0, 0.5 / ye.sum(), 0.5 / (1 - ye).sum())
     w_e, _ = solve(Xe, ye, wt, 1e-3, intercept=False)
     e_at = lambda X: (X.cuda().double() @ w_e).float().cpu()  # noqa: E731
@@ -232,9 +235,11 @@ def main():
           f"99.9% {eF[~is_t].abs().quantile(0.999):.3f}, text 99.9% {eT.abs().quantile(0.999):.3f}", flush=True)
     res = {"ckpt": a.ckpt, "rule": a.rule, "block": a.block, "c": a.c, "fit": a.fit, "rounds": []}
 
-    X = XF[:, pos].reshape(-1, XF.size(-1)).numpy().astype(np.float64)  # the targets' features, fixed across rounds
-    groups = np.repeat(np.arange(a.fit), life.SIZE**2)
-    truth = F.next.reshape(-1)
+    nf = a.fit - int(round(a.holdout * a.fit))  # boards the readouts are fitted on; the rest decide when to stop
+    X = XF[:nf, pos].reshape(-1, XF.size(-1)).numpy().astype(np.float64)  # the targets' features, fixed across rounds
+    groups = np.repeat(np.arange(nf), life.SIZE**2)
+    truth_all = F.next.reshape(a.fit, -1)
+    truth, truth_v = truth_all[:nf].reshape(-1), truth_all[nf:].reshape(-1)
     diff = entry_masks(E, a.old, a.rule).reshape(len(E.boards), -1) != 0
 
     def score(tag):
@@ -249,23 +254,24 @@ def main():
         return r
 
     res["base"] = score("base")
-    n_surprise = None
+    n_val = None
     for rnd in range(a.rounds):
         _, _, alive = run(G.model, F)
-        pa = alive.reshape(-1)
+        pa, pv = alive[:nf].reshape(-1), alive[nf:].reshape(-1)
         wd, wa = truth & ~pa, ~truth & pa
-        total = int(wd.sum() + wa.sum())
-        if n_surprise is not None and total > n_surprise - a.min_gain:  # the last round did not really help
-            print(f"  surprises {n_surprise} -> {total}: the last round is undone; stop", flush=True)
+        val = int((truth_v != pv).sum())
+        if n_val is not None and nf < a.fit and val > n_val - max(1, 0.01 * n_val):
+            print(f"  surprises on the held-out observed boards {n_val} -> {val}: the last round is undone; stop",
+                  flush=True)
             G.neurons = G.neurons[:kept]
             G.model = G.build()
             res["rounds"][-1]["undone"] = True
             break
-        n_surprise, kept = total, len(G.neurons)
-        entry = {"round": rnd, "wrongly_dead": int(wd.sum()), "wrongly_alive": int(wa.sum())}
-        print(f"round {rnd}: surprises on the {a.fit} observed boards: {wd.sum()} wrongly dead, {wa.sum()} wrongly "
-              f"alive", flush=True)
-        state = F.state.reshape(-1)
+        n_val, kept = val, len(G.neurons)
+        entry = {"round": rnd, "wrongly_dead": int(wd.sum()), "wrongly_alive": int(wa.sum()), "held_out": val}
+        print(f"round {rnd}: surprises on the {nf} observed boards fitted: {wd.sum()} wrongly dead, {wa.sum()} wrongly "
+              f"alive; on the {a.fit - nf} held out: {val}", flush=True)
+        state = F.state[:nf].reshape(-1)
         groups_y = [("plus", wd, 1.0), ("minus", wa, -1.0)]
         if a.split == "state":
             groups_y = [(f"{n}-{'alive' if v else 'dead'}", y & (state == v), sg) for n, y, sg in groups_y for v in (0, 1)]
