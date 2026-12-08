@@ -25,6 +25,7 @@
 | `pinwheel/mimic.py` | Mimicking initialization: plant association and previous-token attention heads in a randomly initialized model |
 | `pinwheel/cube.py` | 3×3×3 Rubik's Cube simulator (3D-derived 18 outer-face moves) and exact lookup-table 8-stage CFOP teacher |
 | `pinwheel/mines.py` | 9×9 Beginner Minesweeper (10 mines) simulator and exact CSP + global mine-count probability teacher |
+| `pinwheel/life.py` | Conway's Game of Life and Life-like `Bxx/Syy` rules on a 10×10 board with a dead edge (or a torus): one token per cell, random soups and known patterns (stage 17) |
 | `pinwheel/patching.py` | Activation patching through nnsight (Zhang & Nanda 2024): STR / Gaussian-noise corruption, head / residual / attention / MLP sites with sliding windows, logit-difference, probability and KL effects, 2-SD detection (requires `uv sync --group interp`) |
 | `pinwheel/neurons.py` | Task-specific FFN neurons (Leng & Xiong 2024): attribution sum of dL/dω·ω per SwiGLU channel, top-k% selection, deactivation, Jaccard overlap |
 | `pinwheel/probe.py` | Linear probes with early stopping and probe directions for interventions (Nanda, Lee & Wattenberg 2023) |
@@ -74,6 +75,8 @@
 | `scripts/compile_plant.py` + `scripts/plant_games.py` | Stage 14l–15: compile a rule into added SwiGLU neurons (optionally in an inserted block) of a prefix-LM checkpoint; `--auto` finds the block and strengths from the games; Othello and Minesweeper through one game interface |
 | `scripts/offtarget.py` | Stage 14o: per-token KL and changed answers of an edited checkpoint on text and the other games' dev sets |
 | `scripts/rule_play.py` / `scripts/mines_rule.py` | Stage 14s/15: held-out positions and whole games under a changed rule (Othello, Minesweeper) |
+| `scripts/life_data.py` / `scripts/life_eval.py` | Stage 17a: Game of Life SFT sets (the next generation, exact by simulation), and one-step accuracy with the 18-entry (state, live neighbours) error table, rollouts on the model's own output and gliders |
+| `scripts/life_probe.py` | Stage 17a: linear probes of a cell's next state, live-neighbour count and own state at its token in the prompt and at the answer position that predicts it |
 | `scripts/observe_bus.py` | Stage 14u: exact split of the legality bus entering a block into every head's and MLP neuron's share |
 | `scripts/stage2_preflight.py` | Stage 2 batch-size sweep and WSD confirmation runner |
 | `scripts/muon.sh` | Stage 2e 300M-token AdamW reference and Muon LR sweep |

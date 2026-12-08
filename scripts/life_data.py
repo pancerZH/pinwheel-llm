@@ -3,7 +3,8 @@
 Each board is a random soup (over the whole board or a part of it) or 1-3 known patterns, evolved 0-60 generations
 (pinwheel.life.random_board). The subset says which: soup-fresh, soup-aged, pattern-fresh, pattern-aged.
 
-Seed ranges (strictly disjoint): train 0.., dev 10_000_000.., eval 20_000_000.. (scripts/life_eval.py).
+Seed ranges (strictly disjoint): train from --start (default 0, below 10_000_000), dev 10_000_000.., eval
+20_000_000.. (scripts/life_eval.py).
 
     uv run python scripts/life_data.py --n 1000000 --suffix=-1m --workers 16
 """
@@ -48,6 +49,7 @@ def write(path, start: int, n: int, rule: str, workers: int) -> None:
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--n", type=int, default=1_000_000)
+    p.add_argument("--start", type=int, default=0)  # first training seed: a second set from 1_000_000 shares no board seed
     p.add_argument("--dev", type=int, default=2000)
     p.add_argument("--suffix", default="")
     p.add_argument("--rule", default=life.CONWAY)
@@ -55,7 +57,8 @@ def main():
     a = p.parse_args()
     name = "life" if a.rule == life.CONWAY else "life-" + a.rule.replace("/", "").lower()
     QA_DIR.mkdir(parents=True, exist_ok=True)
-    write(QA_DIR / f"{name}-train{a.suffix}.jsonl", 0, a.n, a.rule, a.workers)
+    assert a.start + a.n <= DEV_SEED_START
+    write(QA_DIR / f"{name}-train{a.suffix}.jsonl", a.start, a.n, a.rule, a.workers)
     if a.dev:
         write(QA_DIR / f"{name}-dev.jsonl", DEV_SEED_START, a.dev, a.rule, a.workers)
 
