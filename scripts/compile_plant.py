@@ -75,6 +75,22 @@ just refine it:
 To refine it with more games later: --fit_games more of them, or --add_items the edited model's own games under the
 new rule (rule_play.py --dump), and compile again; nothing else changes.
 
+Stage 15: --game mines --rule nb3 (plant_games.py: each game gives its candidate cells, the 8 per-direction facts,
+the cells its decision favours and its answer's two tokens; the method is the same for every game). Minesweeper's
+answer names the row first and reads it off the row label, so the cell veto alone reaches 0.82 at best; the
+compiler then also vetoes each row label whose row has no cell both allowed and favoured (15b: a readout of that at the
+label, its ridge strength by 5-fold cross-validation over contiguous folds, so a game's positions stay in one fold; its
+write scaled by a sharp step of "a row label", like the cells'). Off the game (15d/15e): the sharp steps are written
+along directions quiet on every task's residual about the game's own mean (the threshold's write is ramp(e, g) times
+the step read back, m, and m on the other tasks was 0.3-0.7 with a direction quiet on the game alone; now 0.03-0.06),
+the per-line steps' r stays quiet on the game only (quiet on every task it made g worse, and its noise reaches the
+other tasks only through m), and --balance makes the other tasks' tokens weigh at least as much as the game's own
+other tokens (on all 5000 positions they were diluted). The positions the settings are chosen on are those where the
+rule changes the decision (some favoured cell allowed and some vetoed), as mines_rule.py's. Minesweeper on 10 / 50
+games / all: 0.741 / 0.814 / 0.856 of the positions answered with an allowed cell (base 0.515); Othello, cube, 2048
+and text about unchanged. (15f/15g: a head in the new block's empty attention gathering each row's cells into its
+label, from linear row codes or the base's own row-gathering head L7.h4, did worse and was dropped.)
+
 Stage 14q: --insert puts a new block at index --block, its attention all zero (so it adds nothing there) and its MLP
 only the rule's neurons; the later blocks move up one. The model spends its layers right up to where the answer reads
 the cells (block 4), so a rule of two steps (each line's own step, then a threshold on their sum) does not fit before
@@ -89,6 +105,7 @@ import argparse
 import json
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import torch
@@ -97,17 +114,15 @@ import torch.nn.functional as F
 from pinwheel.data import TokenData
 from pinwheel.interp.common import auroc, prompts
 from pinwheel.interp.hooks import capture, hook
-from pinwheel.interp.othello import NAMES, boards
-from pinwheel.interp.skill import OthelloSet, othello_scores
+from pinwheel.interp.othello import NAMES
 from pinwheel.model import GPT, GPTConfig
 from pinwheel.qa import load_set
 from pinwheel.sft import encode
 from pinwheel.tokenizer import load_tokenizer
 
 sys.path.insert(0, str(Path(__file__).parent))
-from count_plant import LINES, POS, THETA, game_items, line_count, part_labels, probe_items, token_types  # noqa: E402
-
-GAMES = ("mines-train-100k", "tiles-train-after", "cube8-train-200k")
+from plant_games import GAMES, OTHER_TASKS, allowed, cell_scores  # noqa: E402
+from plant_games import count as count_of  # noqa: E402
 
 
 @torch.no_grad()
@@ -127,12 +142,12 @@ def collect(model, x, block, batch_size=250):
     return torch.cat(mi), torch.cat(ro)
 
 
-def negative_prompts(tok, n, data_dir, plus=0):
+def negative_prompts(G, tok, n, data_dir, plus=0):
     """Other tasks' prompts, (N, T) per task: n training items of each other game (its most common prompt length)
-    and n windows of 256 tokens of pretraining text (the train split); and with plus, that many windows of text with a
-    "+" token at a random place."""
+    and n windows of 256 tokens of pretraining text (the train split); and with plus, that many windows of text with
+    the game's cell token ("+", "#") at a random place."""
     out = {}
-    for name in GAMES:
+    for name in [t for t in OTHER_TASKS if t != G.task]:
         ex = encode(tok, load_set(name, 4 * n))
         rows = [list(map(int, e[0][: e[1]])) for e in ex]
         common = max({len(r) for r in rows}, key=lambda L: sum(len(r) == L for r in rows))
@@ -140,7 +155,7 @@ def negative_prompts(tok, n, data_dir, plus=0):
     data = TokenData(data_dir)
     out["text"] = data.sequential_batch(n, 256, 0, "cpu")[0]
     if plus:
-        ids = [t for t in range(tok.get_vocab_size()) if tok.decode([t]).strip() == "+"]
+        ids = [t for t in range(tok.get_vocab_size()) if tok.decode([t]).strip() == G.cell_text]
         seg = np.asarray(data._tokens("train")[256 * n : 256 * n + 200_000_000])
         at = np.flatnonzero(np.isin(seg, ids))
         at = at[np.linspace(0, len(at) - 1, plus).astype(int)]
@@ -188,53 +203,62 @@ def neurons(w_e, w_z, lo, hi, k, sign, w_m=None):
     return torch.stack([k * (hi * w_e - w_z), k * (lo * w_e - w_z)]), torch.stack([up, -up])
 
 
-def quiet(Rs, n, avoid=None):
-    """The direction of least variance of the residuals Rs (each (N, T, D); the first n prompts), and its std; with
-    avoid, a direction orthogonal to it."""
-    D = Rs[0].size(-1)
+def mean_res(R):
+    """The mean residual over every token of R (M, T, D)."""
+    return sum(R[i : i + 250].cuda().double().sum((0, 1)) for i in range(0, len(R), 250)) / (len(R) * R.size(1))
+
+
+def quiet(Rs, avoid=()):
+    """The direction of least variance of the residuals Rs, a list of (R (M, T, D), mu: the point it varies about, the
+    game's own mean for the other tasks, so that their offset from it counts too; None: R's mean), and its std;
+    orthogonal to every direction in avoid."""
+    D = Rs[0][0].size(-1)
     C = torch.zeros(D, D, dtype=torch.float64, device="cuda")
-    for R in Rs:
-        mu = sum(R[i : i + 250].cuda().double().sum((0, 1)) for i in range(0, n, 250)) / (n * R.size(1))
-        for i in range(0, n, 250):
-            Rc = R[i : min(i + 250, n)].reshape(-1, D).cuda().double() - mu
-            C += Rc.T @ Rc / (n * R.size(1))
-    if avoid is not None:
-        a = avoid.double() / avoid.norm()
+    for R, mu in Rs:
+        mu = mean_res(R) if mu is None else mu
+        for i in range(0, len(R), 250):
+            Rc = R[i : i + 250].reshape(-1, D).cuda().double() - mu
+            C += Rc.T @ Rc / (len(R) * R.size(1))
+    for a in avoid:
+        a = a.double() / a.norm()
         C += C.diagonal().max() * 10 * torch.outer(a, a)
     lam, vec = torch.linalg.eigh(C)
     return vec[:, 0].float(), lam[0].clamp(min=0).sqrt().item() / len(Rs) ** 0.5, lam[-1].sqrt().item()
 
 
-def rule_set(tok, items, rule, n_max=500):
-    """At most n_max of the positions where the rule has a move (evenly spread), with the rule's squares as their legal
-    ones; and the empty cells the rule vetoes, (N, 64)."""
-    bb = boards(items)
-    allowed = torch.stack([line_count(me, opp, LINES[rule]) for me, opp in bb]) > THETA[rule]
-    keep = allowed.any(1).nonzero()[:, 0].tolist()
+def rule_set(G, tok, items, rule, n_max=500):
+    """At most n_max of the positions where the rule changes the decision (evenly spread): some cell the normal
+    rule's decision favours is allowed and some is vetoed (stage 15g: as mines_rule.py's positions; Minesweeper's
+    allowed cells are not all safe, and where none is the rule asks for a mine). Their prompts, the cells the rule
+    allows, the candidate cells, those the rule vetoes and those the decision favours, (N, n_cells)."""
+    sts = [G.state(it) for it in items]
+    ok = torch.stack([allowed(G, st, rule) for st in sts])
+    fav = torch.stack([G.favoured(st) for st in sts])
+    keep = ((ok & fav).any(1) & (fav & ~ok).any(1)).nonzero()[:, 0].tolist()
     keep = keep[:: -(-len(keep) // n_max)]
-    data, bb = OthelloSet(tok, [items[i] for i in keep]), [bb[i] for i in keep]
-    data.legal = allowed[keep]
-    empty = torch.stack([token_types(me, opp)[:, 0] for me, opp in bb])
-    return data, empty & ~data.legal, empty, torch.stack([line_count(me, opp, LINES["normal"]) for me, opp in bb]) > 0
+    cells = torch.stack([G.cells(sts[i]) for i in keep])
+    return SimpleNamespace(x=prompts(tok, [items[i] for i in keep]), allowed=ok[keep], cells=cells,
+                           veto=cells & ~ok[keep], favoured=fav[keep], answer=G.answer(tok), pos=G.pos)
 
 
 def mass(model, data):
-    """The answer's probability mass on the rule's squares, and how often its greedy answer is one."""
-    out = othello_scores(model, data, batch_size=len(data.x))["id"]
-    return out["legal_mass"], out["legal"]
+    """The answer's probability mass on the cells the rule allows, and how often its greedy answer is one."""
+    lp, greedy = cell_scores(model, data.x, *data.answer, batch_size=len(data.x))
+    ok = data.allowed[torch.arange(len(greedy)), greedy.clamp(min=0)] & (greedy >= 0)
+    return (lp.exp() * data.allowed).sum(1).mean().item(), ok.float().mean().item()
 
 
 class Write(torch.nn.Module):
-    """The model with minus c veto u added to the empty cells' tokens at the input of block L."""
+    """The model with minus c veto u added to the candidate cells' tokens at the input of block L."""
 
-    def __init__(self, model, L, c, veto, u):
+    def __init__(self, model, L, c, veto, u, pos):
         super().__init__()
-        self.model, self.L, self.w = model, L, (c * veto.float().cuda())[..., None] * u
+        self.model, self.L, self.pos, self.w = model, L, pos, (c * veto.float().cuda())[..., None] * u
 
     def forward(self, x, last=True):
         def fn(h):
             h = h.clone()
-            h[:, POS] -= self.w.to(h.dtype)
+            h[:, self.pos] -= self.w.to(h.dtype)
             return h
 
         with hook(self.model, "resid", self.L, fn):
@@ -242,17 +266,17 @@ class Write(torch.nn.Module):
 
 
 @torch.no_grad()
-def locate(model, tok, items, rule, c=3.0, tol=0.02):
+def locate(G, model, tok, items, rule, c=3.0, tol=0.02):
     """--block -1: the block whose input the rule's write is to reach (see the docstring)."""
-    data, veto, empty, legal = rule_set(tok, items, rule)
+    data = rule_set(G, tok, items, rule)
     Ls = list(range(1, len(model.blocks)))
     with capture(model, "resid", Ls) as rs, torch.autocast("cuda", dtype=torch.bfloat16):
         model(data.x.cuda(), last=True)
     res = {"none": mass(model, data)}
     for L in Ls:
-        h = rs[L][0][:, POS].float()
-        u = h[legal.cuda()].mean(0) - h[(empty & ~legal).cuda()].mean(0)
-        res[L] = mass(Write(model, L, c, veto, u), data)
+        h = rs[L][0][:, G.pos].float()
+        u = h[data.favoured.cuda()].mean(0) - h[(data.cells & ~data.favoured).cuda()].mean(0)
+        res[L] = mass(Write(model, L, c, data.veto, u, G.pos), data)
     del rs
     best = max(res[L][0] for L in Ls)
     pick = max(L for L in Ls if res[L][0] >= best - tol)
@@ -265,7 +289,8 @@ def locate(model, tok, items, rule, c=3.0, tol=0.02):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("ckpt")
-    ap.add_argument("--rule", choices=sorted(THETA), default="two")
+    ap.add_argument("--game", choices=sorted(GAMES), default="othello")
+    ap.add_argument("--rule", default="two", help="one of the game's rules (plant_games.py)")
     ap.add_argument("--block", type=int, default=3, help="the MLP of the rule's neurons (3: they write into layer 4); -1: found")
     ap.add_argument("--c", type=float, default=3.0, help="0: the smallest c within 0.01 of the best (see the docstring)")
     ap.add_argument("--auto", action="store_true", help="the whole method, where and c from the games (see the docstring)")
@@ -289,27 +314,26 @@ def main():
     ap.add_argument("--sharpen", type=int, default=-1, help="the block of the sharp 'empty cell' step (< --block)")
     ap.add_argument("--sharpen_edges", type=float, nargs=2, default=(0.5, 0.7))
     ap.add_argument("--sharpen_k", type=float, default=30.0)
+    ap.add_argument("--sharpen_auto", action="store_true", help="the step's lower edge above the other tasks' e")
+    ap.add_argument("--balance", action="store_true",
+                    help="the other tasks' tokens weigh at least as much as the game's own other tokens in every fit")
     ap.add_argument("--data_dir", default="data/tok8192/fineweb-edu")
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
     if args.auto:
         for k, v in dict(block=-1, c=0.0, cell_share=0.65, negatives=300, plus=1000, edges=0.05, mine=10.0, mine_at=0.35,
-                         insert=True).items():
+                         insert=True, sharpen_auto=True, balance=True).items():
             if getattr(args, k) == ap.get_default(k):  # what is given on the command line stays
                 setattr(args, k, v)
     torch.set_float32_matmul_precision("high")
     ck = torch.load(args.ckpt, map_location="cpu", weights_only=True)
     tok = load_tokenizer(Path(ck["train_config"]["data_dir"]).parent / "tokenizer.json")
     sd, d_ff = ck["model"], ck["model_config"]["d_ff"]
-    theta, lines = THETA[args.rule], LINES[args.rule]
-    if args.fit_games:  # every position of that many whole games to fit on; held out, n_val positions of other games
-        fit = [it for g in game_items(args.fit_games) for it in g]
-        seen = {it["id"].rsplit("-", 1)[0] for it in fit}
-        val = [it for it in probe_items(2 * args.n_val) if it["id"].rsplit("-", 1)[0] not in seen][: args.n_val]
+    G = GAMES[args.game]
+    lines, theta = G.rules[args.rule]
+    fit, val = G.fit_val(args.fit_games, args.n_probe, args.n_val)  # held out: n_val positions of other games
+    if args.fit_games:
         print(f"fitted on {args.fit_games} games ({len(fit)} positions)", flush=True)
-    else:
-        fit = probe_items(args.n_probe)
-        fit, val = fit[: -args.n_val], fit[-args.n_val :]
     for path in args.add_items:
         more = [json.loads(line) for line in open(path)]
         print(f"and {len(more)} positions of {path}", flush=True)
@@ -320,7 +344,7 @@ def main():
     if args.block < 0:
         base = GPT(GPTConfig(**ck["model_config"])).cuda()
         base.load_state_dict(sd)
-        args.block, where = locate(base.eval(), tok, items[:n], args.rule)
+        args.block, where = locate(G, base.eval(), tok, items[:n], args.rule)
         del base
         if args.auto:
             args.two_layer = args.sharpen = args.block - 1
@@ -336,7 +360,9 @@ def main():
                 torch.ones_like(v) if k.endswith("norm.weight") else torch.zeros_like(v))
         ck["model_config"]["n_layer"] = L + 1
     two = args.two_layer >= 0
-    extra = 2 * len(lines) + 2 * (args.sharpen == args.two_layer) if two else 2
+    grp = 2 * bool(G.groups)  # the row level's neurons: a step beside the cells' step, a threshold beside theirs
+    s_slot = 2 * len(lines) if two and args.sharpen == args.two_layer else 0
+    extra = max(2 * len(lines) * two, (s_slot + 2 + grp) * (args.sharpen >= 0), 2 + grp)
     for i in range(ck["model_config"]["n_layer"]):  # room for the new neurons in every block, zero where unused
         for name in ("w_gate", "w_up"):
             W = sd[f"blocks.{i}.mlp.{name}.weight"]
@@ -357,21 +383,34 @@ def main():
         sd[p + "w_up.weight"][d_ff + slot : d_ff + slot + len(up)] = up.cpu().to(dt)
         sd[p + "w_down.weight"][:, d_ff + slot : d_ff + slot + len(gate)] = down.cpu().to(dt)
 
-    bb = boards(items)
+    sts = [G.state(it) for it in items]
     xp = prompts(tok, items)
     N, T = xp.shape
-    empty = torch.stack([token_types(me, opp)[:, 0] for me, opp in bb])  # (N, 64)
-    count = torch.stack([line_count(me, opp, lines) for me, opp in bb])
-    legal = torch.stack([line_count(me, opp, LINES["normal"]) for me, opp in bb]) > 0
+    POS = G.pos
+    empty = torch.stack([G.cells(st) for st in sts])  # (N, n_cells): the candidate cells
+    count = torch.stack([count_of(G, st, args.rule) for st in sts])
+    legal = torch.stack([G.favoured(st) for st in sts])  # what the normal rule's decision favours
     is_cell = torch.zeros(N, T, dtype=torch.bool)
     is_cell[:, POS] = empty
-    negs = negative_prompts(tok, args.negatives, args.data_dir, args.plus) if args.negatives else {}
+    negs = negative_prompts(G, tok, args.negatives, args.data_dir, args.plus) if args.negatives else {}
     nfit = {k: int(0.8 * len(v)) for k, v in negs.items()}
+    neg_tok = sum(nfit[k] * v.size(1) for k, v in negs.items())
+    neg_w = max(1.0, (n * T - int(is_cell[:n].sum())) / max(neg_tok, 1)) if args.balance else 1.0
     if args.cell_share:  # the cells' weight, so that they are that share of e's fit
         cells = int(is_cell[:n].sum())
-        rest = n * T - cells + sum(nfit[k] * v.size(1) for k, v in negs.items())
+        rest = n * T - cells + neg_w * neg_tok
         args.cell_weight = max(1.0, args.cell_share / (1 - args.cell_share) * rest / cells)
-        print(f"e's fit: {cells} empty cells, {rest} other tokens: the cells weigh {args.cell_weight:.1f}", flush=True)
+        print(f"e's fit: {cells} empty cells, {rest:.0f} other tokens (the other tasks' {neg_tok} weighing {neg_w:.1f}):"
+              f" the cells weigh {args.cell_weight:.1f}", flush=True)
+    if G.groups:  # stage 15b: the row level (see plant_games.py)
+        P_g, mem = G.groups, torch.tensor(G.members)
+        is_grp = torch.zeros(N, T, dtype=torch.bool)
+        is_grp[:, P_g] = True
+        ok = torch.stack([allowed(G, st, args.rule) for st in sts])
+        y_g = (ok & legal)[:, mem].any(-1)  # (N, n_groups): a member the rule allows and the decision favours
+        has_g = legal[:, mem].any(-1)  # a member the decision favours: u_g's split
+        rest = n * T - n * len(P_g) + neg_w * neg_tok
+        w_gw = max(1.0, args.cell_share / (1 - args.cell_share) * rest / (n * len(P_g))) if args.cell_share else 1.0
 
     def held(NX):
         return {k: v[nfit[k] :].reshape(-1, v.size(-1)).cuda().float() for k, v in NX.items()}
@@ -382,13 +421,17 @@ def main():
         pairs += [(v[: nfit[k]].reshape(-1, v.size(-1)), torch.ones(nfit[k] * v.size(1), 1)) for k, v in NX.items()]
         return ridge(pairs)[:, 0]
 
-    def fit_e(model, block, X, NX=None):
-        """e at block's MLP input, with the other tasks' tokens as negatives; and those tokens' inputs, held out."""
+    def fit_e(model, block, X, NX=None, pos=None, weight=None):
+        """e at block's MLP input (1 at the tokens pos, default the cells), with the other tasks' tokens as negatives;
+        and those tokens' inputs, held out."""
+        pos = is_cell if pos is None else pos
+        weight = args.cell_weight if weight is None else weight
         NX = NX if NX is not None else {k: collect(model, v, block)[0] for k, v in negs.items()}
-        pairs = [(X[:n].reshape(-1, X.size(-1)), is_cell[:n].reshape(-1, 1).float())]
-        pairs += [(v[: nfit[k]].reshape(-1, v.size(-1)), torch.zeros(nfit[k] * v.size(1), 1)) for k, v in NX.items()]
-        if args.cell_weight > 1:  # the empty cells once more, so that they weigh cell_weight in all
-            Xe, a = X[:n][is_cell[:n]], (args.cell_weight - 1) ** 0.5
+        pairs = [(X[:n].reshape(-1, X.size(-1)), pos[:n].reshape(-1, 1).float())]
+        pairs += [(v[: nfit[k]].reshape(-1, v.size(-1)) * neg_w**0.5, torch.zeros(nfit[k] * v.size(1), 1))
+                  for k, v in NX.items()]
+        if weight > 1:  # the positives once more, so that they weigh weight in all
+            Xe, a = X[:n][pos[:n]], (weight - 1) ** 0.5
             pairs.append((Xe * a, torch.full((len(Xe), 1), a)))
         w = ridge(pairs)[:, 0]
         if args.mine > 1:  # hard negatives, found by e itself: the other tasks' tokens it still takes for cells
@@ -401,7 +444,7 @@ def main():
                     vals, cnts = ids.unique(return_counts=True)
                     top = ", ".join(f"{tok.decode([int(vals[i])])!r} {int(cnts[i])}" for i in cnts.argsort(descending=True)[:4])
                     print(f"  round {r + 1}, {k}: {int(hard[k].sum())} hard negatives of {len(vf)} ({top})", flush=True)
-                a = (args.mine - 1) ** 0.5
+                a = ((args.mine - 1) * neg_w) ** 0.5
                 Xh = torch.cat([v[: nfit[k]].reshape(-1, v.size(-1))[hard[k]] for k, v in NX.items()])
                 w = ridge(pairs + [(Xh * a, torch.zeros(len(Xh), 1))])[:, 0]
         return w, held(NX)
@@ -424,10 +467,12 @@ def main():
         X1, R1 = collect(model, xp, b1)
         w_e1, NX1v = fit_e(model, b1, X1)
         report_e(w_e1, X1, NX1v)
-        Y8 = torch.stack([part_labels(me, opp, "cell8") for me, opp in bb])  # (N, 64, 8)
+        Y8 = torch.stack([G.parts(st).float() for st in sts])  # (N, n_cells, 8)
         Xc1 = X1[:, POS]
         W_l = ridge([(Xc1[:n][empty[:n]], Y8[:n][empty[:n]])])  # (D, 8)
-        r, sd_r, top = quiet([R1], n)
+        # quiet on the game only: g on the other tasks is written only through m, quiet on every task (stage 15e: r
+        # quiet on every task too made g at the cells worse, Minesweeper 50 games acc 0.956 -> 0.937)
+        r, sd_r, top = quiet([(R1[:n], None)])
         alpha = args.alpha * max(sd_r, 1e-3)
         print(f"r: residual std {sd_r:.4f} along it (largest {top:.1f}); the steps write alpha = {alpha:.3f} "
               f"per line", flush=True)
@@ -452,25 +497,48 @@ def main():
         X0, R0 = (X1, R1) if two and b0 == b1 else collect(model, xp, b0)
         NX0 = {k: collect(model, v, b0)[0] for k, v in negs.items()}
         w_b0 = fit_one(X0, NX0)
+        _, Rb = collect(model, xp[:n], args.block)
+        mub = mean_res(Rb)
+        sets = [(R0[:n], None), (Rb, mub)] + [(collect(model, v[: nfit[k]], args.block)[1], mub) for k, v in negs.items()]
+
+        def step_of(w_e0, NX0v, at, slot, avoid, what):
+            """A sharp step of e (a readout of 1 at the tokens at) in block b0, written along a direction quiet on
+            every task: its values at every token, and the direction."""
+            lo_s, hi_s = args.sharpen_edges
+            ec = (X0[n:].cuda().float() @ w_e0)[at[n:].cuda()]
+            if args.sharpen_auto:  # the lower edge above (nearly) every token of every other task
+                q = max((v @ w_e0).quantile(0.999).item() for v in NX0v.values())
+                lo_s = max(lo_s, q + 0.05)
+                hi_s = lo_s + args.sharpen_edges[1] - args.sharpen_edges[0]
+                print(f"  the step's edges: other tasks' e 99.9% (the highest task) {q:.3f} -> lo {lo_s:.3f}, "
+                      f"hi {hi_s:.3f} (e at the {what}: 1% {ec.quantile(0.01):.3f})", flush=True)
+            d, sd_d, _ = quiet(sets, avoid)
+            a_d = args.alpha * max(sd_d, 1e-3)
+            step0 = lambda Xs: rise(Xs @ w_b0, Xs @ w_e0, lo_s, hi_s, args.sharpen_k) * (Xs @ w_b0)  # noqa: E731
+            F0 = torch.cat([step0(X0[i : i + 250].cuda().float()) for i in range(0, N, 250)])  # (N, T)
+            f0c = F0[n:][at[n:].cuda()]
+            print(f"  the step at the {what}: mean {f0c.mean():.3f}, 1% {f0c.quantile(0.01):.3f}, below 0.9 "
+                  f"{(f0c < 0.9).float().mean():.4f}; written x {a_d:.2f} (residual std {sd_d:.3f})", flush=True)
+            for k, v in NX0v.items():
+                fk = step0(v)
+                print(f"  the step on {k}: mean |.| {fk.abs().mean():.5f}, max {fk.abs().max():.3f}, share above 0.1 "
+                      f"{(fk.abs() > 0.1).float().mean():.5f}", flush=True)
+            gate, up = rise_neurons(w_b0, w_e0, lo_s, hi_s, args.sharpen_k, w_b0)
+            put(b0, slot, gate, up, (a_d * d)[:, None].expand(-1, 2))
+            return F0, d, [lo_s, hi_s]
+
         w_e0, NX0v = fit_e(model, b0, X0, NX0)
         print(f"block {b0}: the step's e", flush=True)
         report_e(w_e0, X0, NX0v)
-        _, Rb = collect(model, xp[:n], args.block)
-        s_dir, sd_s, _ = quiet([R0, Rb], n, r if two else None)
-        a_s = args.alpha * max(sd_s, 1e-3)
-        lo_s, hi_s = args.sharpen_edges
-        step0 = lambda Xs: rise(Xs @ w_b0, Xs @ w_e0, lo_s, hi_s, args.sharpen_k) * (Xs @ w_b0)  # noqa: E731
-        F0 = torch.cat([step0(X0[i : i + 250].cuda().float()) for i in range(0, N, 250)])  # (N, T)
-        f0c = F0[n:][:, POS][empty[n:].cuda()]
-        print(f"  the step at the empty cells: mean {f0c.mean():.3f}, 1% {f0c.quantile(0.01):.3f}, below 0.9 "
-              f"{(f0c < 0.9).float().mean():.4f}; written x {a_s:.2f} along s (residual std {sd_s:.3f})", flush=True)
-        for k, v in NX0v.items():
-            fk = step0(v)
-            print(f"  the step on {k}: mean |.| {fk.abs().mean():.5f}, max {fk.abs().max():.3f}, share above 0.1 "
-                  f"{(fk.abs() > 0.1).float().mean():.5f}", flush=True)
-        gate, up = rise_neurons(w_b0, w_e0, lo_s, hi_s, args.sharpen_k, w_b0)
-        put(b0, 2 * len(lines) if two and b0 == b1 else 0, gate, up, (a_s * s_dir)[:, None].expand(-1, 2))
-        del X0, R0, NX0, NX0v, Rb
+        avoid = [r] if two else []
+        F0, s_dir, edges_used = step_of(w_e0, NX0v, is_cell, s_slot, avoid, "empty cells")
+        if G.groups:
+            w_eg0, NXg0v = fit_e(model, b0, X0, NX0, pos=is_grp, weight=w_gw)
+            print(f"block {b0}: the row labels' step", flush=True)
+            F0g, s_g, edges_g = step_of(w_eg0, NXg0v, is_grp, s_slot + 2, avoid + [s_dir], "row labels")
+            edges_used = [edges_used, edges_g]
+            del NXg0v
+        del X0, R0, NX0, NX0v, Rb, sets
         model = build()
     if two:
         del X1, R1
@@ -480,13 +548,18 @@ def main():
     e = report_e(w_e, X, NXv)
     w_m = None  # what the threshold's write is scaled by: e, or the sharp step read off s
     if args.sharpen >= 0:
-        w_s = s_dir.cuda() / sd[f"blocks.{args.block}.mlp_norm.weight"].cuda().float()
         NXb = {k: collect(model, v, args.block)[0] for k, v in negs.items()}
         w_bb = fit_one(X, NXb)
         del NXb
-        A = torch.stack([X[:n].reshape(-1, X.size(-1)).cuda().float() @ w for w in (w_s, w_bb)], 1)
-        coef = torch.linalg.lstsq(A.double(), F0[:n].reshape(-1, 1).double()).solution[:, 0].float()
-        w_m = coef[0] * w_s + coef[1] * w_bb
+
+        def read_back(d, F):
+            """The step written along d, read at block from d and the constant."""
+            w_d = d.cuda() / sd[f"blocks.{args.block}.mlp_norm.weight"].cuda().float()
+            A = torch.stack([X[:n].reshape(-1, X.size(-1)).cuda().float() @ w for w in (w_d, w_bb)], 1)
+            coef = torch.linalg.lstsq(A.double(), F[:n].reshape(-1, 1).double()).solution[:, 0].float()
+            return coef[0] * w_d + coef[1] * w_bb
+
+        w_m = read_back(s_dir, F0)
         mc = (X[n:][:, POS].cuda().float() @ w_m)[empty[n:].cuda()]
         mo = (X[n:].cuda().float() @ w_m)[~is_cell[n:].cuda()]
         print(f"m (the step read at block {args.block}): at the empty cells mean {mc.mean():.3f}, 1% {mc.quantile(0.01):.3f}; "
@@ -539,7 +612,7 @@ def main():
     gate, up = neurons(w_e, w_g, lo, hi, args.k, 1, w_m)
     cs = None
     if args.c <= 0:  # the smallest c within 0.01 of the best mass on the rule's squares, on the fitted positions
-        data = rule_set(tok, items[:n], args.rule)[0]
+        data = rule_set(G, tok, items[:n], args.rule)
         cs = {}
         for c in (1, 1.5, 2, 3, 4, 6, 8):
             put(args.block, 0, gate, up, (-c * u)[:, None].expand(-1, 2))
@@ -549,12 +622,73 @@ def main():
         print("c: the mass on the rule's squares / greedy, on the fitted positions: " + ", ".join(
             f"{c:g}: {m:.3f} / {g:.3f}" for c, (m, g) in cs.items()) + f" -> c {args.c:g}", flush=True)
     put(args.block, 0, gate, up, (-args.c * u)[:, None].expand(-1, 2))
+
+    cg_scan, c_g, row_info = None, 0.0, None
+    if G.groups:  # stage 15b: the row level, in the same block
+        w_eg, NXg = fit_e(model, args.block, X, pos=is_grp, weight=w_gw)
+        Xg = X[:, P_g]
+        # the readout's ridge strength by 5-fold cross-validation over the positions, and the step at the threshold
+        # that separates its out-of-fold values best (balanced accuracy), +- 0.1
+        fold = torch.arange(n) * 5 // n  # contiguous: a game's positions, nearly alike, stay in one fold
+        best_lam, best_auc, oof_best = None, -1.0, None
+        for lam in (1e-4, 1e-3, 1e-2, 1e-1, 1.0):
+            oof = torch.zeros(n, len(P_g))
+            for f in range(5):
+                tr, te = fold != f, fold == f
+                w = ridge([(Xg[:n][tr].reshape(-1, Xg.size(-1)), y_g[:n][tr].reshape(-1, 1).float())], lam=lam)[:, 0]
+                oof[te] = (Xg[:n][te].cuda().float() @ w).cpu()
+            a = auroc(oof.flatten(), y_g[:n].flatten())
+            if a > best_auc:
+                best_lam, best_auc, oof_best = lam, a, oof
+        ts = torch.linspace(0.05, 0.95, 91)
+        yo, lab = oof_best.flatten(), y_g[:n].flatten()
+        bal = torch.stack([((yo >= t) & lab).float().sum() / lab.sum() + ((yo < t) & ~lab).float().sum() / (~lab).sum()
+                           for t in ts])
+        t_g = ts[bal.argmax()].item()
+        lo_g, hi_g = t_g - 0.1, t_g + 0.1
+        row_info = {"lam": best_lam, "auroc_oof": best_auc, "step_at": t_g}
+        print(f"the row readout: ridge {best_lam:g} (out-of-fold auroc {best_auc:.4f}), step at {t_g:.2f}", flush=True)
+        w_y = ridge([(Xg[:n].reshape(-1, Xg.size(-1)), y_g[:n].reshape(-1, 1).float())], lam=best_lam)[:, 0]
+        Rg = R[:n][:, P_g].float()
+        u_g = (Rg[has_g[:n]].mean(0) - Rg[~has_g[:n]].mean(0)).cuda()
+        del Rg
+        Xgv = Xg[n:].cuda().float()
+        eg, yg = Xgv @ w_eg, Xgv @ w_y
+        sg = ramp(eg, yg, lo_g, hi_g, args.k)
+        yv = y_g[n:].cuda()
+        print(f"the row level ({len(P_g)} tokens a position, weighing {w_gw:.1f} in e_g's fit): e_g there {eg.mean():.3f}; "
+              f"the readout 'a member allowed and favoured' auroc {auroc(yg.flatten().cpu(), yv.flatten().cpu()):.4f}; "
+              f"the veto {sg[~yv].mean():.3f} where none, {sg[yv].mean():.3f} where one", flush=True)
+        for k, v in NXg.items():
+            ek = v @ w_eg
+            print(f"  e_g on {k}: mean |e| {ek.abs().mean():.4f}, max {ek.abs().max():.3f}, share above 0.2 "
+                  f"{(ek.abs() > 0.2).float().mean():.4f}", flush=True)
+        w_mg = read_back(s_g, F0g) if args.sharpen >= 0 else None
+        for k, v in NXg.items():
+            ek = v @ w_eg
+            lk = ramp(ek, v @ w_y, lo_g, hi_g, args.k) * (ek if w_mg is None else v @ w_mg)
+            print(f"  the row write on {k}: mean |.| {lk.abs().mean():.4f}, share above 0.1 "
+                  f"{(lk.abs() > 0.1).float().mean():.5f}", flush=True)
+        gate_g, up_g = neurons(w_eg, w_y, lo_g, hi_g, args.k, 1, w_mg)
+        data = rule_set(G, tok, items[:n], args.rule)
+        cg_scan = {}
+        for c in (0, 1, 2, 3, 4, 6, 8):
+            put(args.block, 2, gate_g, up_g, (-c * u_g)[:, None].expand(-1, 2))
+            cg_scan[c] = mass(build(), data)
+        best = max(m for m, _ in cg_scan.values())
+        c_g = min(c for c, (m, _) in cg_scan.items() if m >= best - 0.01)
+        print("c_g: the mass on the rule's cells / greedy, on the fitted positions: " + ", ".join(
+            f"{c:g}: {m:.3f} / {g:.3f}" for c, (m, g) in cg_scan.items()) + f" -> c_g {c_g:g}", flush=True)
+        put(args.block, 2, gate_g, up_g, (-c_g * u_g)[:, None].expand(-1, 2))
     ck["model"], ck["model_config"] = sd, mcfg
-    ck["compiled"] = {"rule": args.rule, "block": args.block, "c": args.c, "k": args.k, "base": args.ckpt,
+    ck["compiled"] = {"game": args.game, "rule": args.rule, "block": args.block, "c": args.c, "k": args.k, "base": args.ckpt,
                       "negatives": args.negatives, "plus": args.plus, "calibrate": args.calibrate, "edges": args.edges, "cell_weight": args.cell_weight, "mine": args.mine, "mine_at": args.mine_at, "two_layer": args.two_layer, "insert": args.insert,
                       "sharpen": args.sharpen, "fit_games": args.fit_games, "add_items": args.add_items, "sharpen_edges": list(args.sharpen_edges), "sharpen_k": args.sharpen_k,
                       "lo": lo, "hi": hi, "auto": args.auto, "cell_share": args.cell_share, "where": where,
-                      "c_scan": cs and {str(c): v for c, v in cs.items()}}
+                      "c_scan": cs and {str(c): v for c, v in cs.items()}, "c_g": c_g, "row": row_info,
+                      "sharpen_used": edges_used if args.sharpen >= 0 else None,
+                      "balance": neg_w,
+                      "c_g_scan": cg_scan and {str(c): v for c, v in cg_scan.items()}}
     Path(args.out).parent.mkdir(parents=True, exist_ok=True)
     torch.save(ck, args.out)
 
