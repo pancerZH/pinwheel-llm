@@ -124,10 +124,10 @@ def table(B, cell_right):
     return t
 
 
-def ridge_cv(X, y, groups, alphas=(1e-4, 1e-3, 1e-2, 1e-1, 1), Xn=None, neg_share=0.2, intercept=True):
+def ridge_cv(X, y, groups, alphas=(1e-4, 1e-3, 1e-2, 1e-1, 1), Xn=None, neg_share=0.2, neg_y=0.0, intercept=True):
     """Ridge readout of y (0/1) from X (rows RMS-normalized by the caller), the two classes weighted equally (the
     targets are rare: a fraction of a percent of the cells), ridge strength by 5-fold cross-validation over boards on
-    the net gain of the best threshold. Xn: rows fitted to 0 in every fold (other tokens the readout must stay low on,
+    the net gain of the best threshold. Xn: rows fitted to neg_y (one value or one per row) in every fold (other tokens the readout must stay low on,
     such as text), weighing neg_share of the total. intercept=False: no intercept (b = 0). Returns (w, b, out-of-fold scores with the chosen strength,
     strength)."""
     folds = groups % 5
@@ -137,7 +137,7 @@ def ridge_cv(X, y, groups, alphas=(1e-4, 1e-3, 1e-2, 1e-1, 1), Xn=None, neg_shar
         Xf, yf, wf = X[rows], y[rows], wt[rows]
         if Xn is not None:
             wf = wf / wf.sum() * (1 - neg_share)
-            Xf, yf = np.concatenate([Xf, Xn]), np.concatenate([yf, np.zeros(len(Xn))])
+            Xf, yf = np.concatenate([Xf, Xn]), np.concatenate([yf, np.broadcast_to(neg_y, (len(Xn),))])
             wf = np.concatenate([wf, np.full(len(Xn), neg_share / len(Xn))])
         return _ridge(Xf, yf, wf, a, intercept)
 

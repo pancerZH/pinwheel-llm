@@ -7,8 +7,10 @@ old world (the model's own decisions there give the write direction u). Every ro
      its surprise: wrongly dead (the new world made them alive) or wrongly alive;
   2. for each kind with something to gain, a ridge readout g of block B's MLP input at the answer positions (the
      positions that predict a cell) is fitted to those cells (both classes weighted equally, strength by 5-fold
-     cross-validation over boards), with the threshold t of the best net gain (cells fixed minus cells broken);
-  3. g is compiled into two neurons appended to block B's MLP: a step of g at t, scaled by e, written along +-c u.
+     cross-validation over boards), with the interval of its scores of the best net gain (cells fixed minus cells
+     broken, out of fold);
+  3. g is compiled into four neurons appended to block B's MLP: a window of g, scaled by e, written along +-c u, and
+     kept if fewer held-out observed boards are answered wrong.
 
 With --split state (the default) the surprises are fitted apart by the cell's own state in the observed board (dead
 cells that came alive, live cells that survived, ...): that state is part of the observation, not a label, and one
@@ -25,17 +27,19 @@ last fifth by default: every readout and threshold comes from the others; whole 
 counts too); it stops when a round keeps none (early stopping on observations alone). e is a ridge readout (no
 intercept: the projections have none) of "an answer position that predicts a cell", fitted to 1 there and 0 on every
 other token of Life sequences and of text (the cells weigh half, the other Life tokens and text a quarter each), so
-the step is near 0 away from the cells. Every readout is also fitted to 0 on --text_neg text tokens and as many other
-tokens of the Life sequences, for a model that still speaks and an answer that keeps its format. With --neutral (the
-default) a readout is fitted and scored without the cells the model already answers right in its write's direction
-(alive for a write toward alive): pushing them further breaks nothing, and leaving them out lets a band of a count be
-a step (live cells with 2 neighbours die in Day & Night: a step below 3, the cells with 0 or 1 already answered dead).
+the step is near 0 away from the cells. Every readout is also fitted to --neg_y (-1: a margin under the windows) on
+--text_neg text tokens and to 0 on as many other tokens of the Life sequences (weighing --neg_share of the fit), for a
+model that still speaks (fitted to 0, text tokens fell into the windows: bpb +0.04 for B3/S2) and an answer that keeps
+its format. With --neutral (the default) a readout is fitted and scored without the cells the model already answers
+right in its write's direction (alive for a write toward alive): pushing them further breaks nothing, and leaving them
+out lets a band of a count be a step (live cells with 2 neighbours die in Day & Night: a step below 3, the cells with
+0 or 1 already answered dead).
 u is the mean residual leaving block B at cells the model answers alive minus dead, on old-world boards. The step is
 compile_plant's rise: (silu(k (z - lo c)) - silu(k (z - hi c))) / (k (hi - lo)), times e, for z = x w, with c = x w_c
 a direction near 1 everywhere and steadiest at the cells (sd about 1% there, where e varies 5%: a narrow window
 compared with t e missed a third of its cells).
 
-    uv run python scripts/life_grow.py ckpt/17a-life-bidir-1m.pt --rule B36/S23 --fit 200 --out ckpt/17b-highlife.pt
+    uv run python scripts/life_grow.py ckpt/17a-life-bidir-1m-replay.pt --rule B36/S23 --out ckpt/17b-highlife.pt
 """
 
 import argparse
@@ -166,11 +170,12 @@ def kmeans2(Z, iters=30):
     return lab
 
 
-def unit(X, y_fit, y_net, groups, Xn=None, neg_share=0.2):
+def unit(X, y_fit, y_net, groups, neg=(None, 0.2, 0.0)):
     """A readout fitted to y_fit and its best interval by net gain on y_net (+1/-1/0), out of fold."""
     # no intercept: the neurons compare x w with t e, so the score fitted to 0 on text must be x w itself (an intercept
     # b would be compiled as b e, which is not b where e is not 1, and text tokens fired where e was near t / b)
-    w, b, oof, alpha = ridge_cv(X, y_fit.astype(float), groups, Xn=Xn, neg_share=neg_share, intercept=False)
+    w, b, oof, alpha = ridge_cv(X, y_fit.astype(float), groups, Xn=neg[0], neg_share=neg[1], neg_y=neg[2],
+                                intercept=False)
     t1, t2, net = best_interval(oof, y_net)
     inside = (oof > t1) & (oof <= t2)
     tgt = oof[inside & y_fit] if (inside & y_fit).any() else oof[y_fit]
@@ -189,12 +194,12 @@ def unit(X, y_fit, y_net, groups, Xn=None, neg_share=0.2):
     return w, b, (t1, h1), (t2, h2), net, info
 
 
-def fit_units(X, y, groups, min_gain, Xn=None, neg_share=0.2):
+def fit_units(X, y, groups, min_gain, neg=(None, 0.2, 0.0)):
     """One unit for the surprises y, or, when it recalls under 90% of them or its interval also holds over 5% as many
     non-targets, one for each of two clusters of them if that gains more out of fold. A unit is kept if its net gain
     is at least min_gain and 5% of its targets."""
     yn = np.where(y, 1, -1)
-    one = unit(X, y, yn, groups, Xn, neg_share)
+    one = unit(X, y, yn, groups, neg)
     best = [one] if one[4] >= max(min_gain, 0.05 * y.sum()) else []
     if (one[5]["oof_recall"] < 0.9 or one[5]["oof_false"] > 0.05 * y.sum()) and y.sum() >= 20:
         lab = kmeans2(X[y])
@@ -203,7 +208,7 @@ def fit_units(X, y, groups, min_gain, Xn=None, neg_share=0.2):
             yk = np.zeros_like(y)
             yk[np.flatnonzero(y)[lab == k]] = True
             if yk.sum() >= 3:
-                parts.append(unit(X, yk, np.where(yk, 1, np.where(y, 0, -1)), groups, Xn, neg_share))
+                parts.append(unit(X, yk, np.where(yk, 1, np.where(y, 0, -1)), groups, neg))
         parts = [p for p in parts if p[4] >= max(min_gain, 0.05 * p[5]["targets"])]
         if sum(p[4] for p in parts) > sum(p[4] for p in best) + min_gain:
             best = parts
@@ -218,7 +223,7 @@ def main():
     p.add_argument("--block", type=int, default=8)
     p.add_argument("--c", type=float, default=4.0)
     p.add_argument("--k", type=float, default=20.0)  # steepness: k (hi - lo)
-    p.add_argument("--fit", type=int, default=200)
+    p.add_argument("--fit", type=int, default=2000)
     p.add_argument("--rounds", type=int, default=6)
     p.add_argument("--n", type=int, default=2000)
     p.add_argument("--split", choices=("state", "none"), default="state")
@@ -227,7 +232,9 @@ def main():
     p.add_argument("--text", type=int, default=1000)  # text windows of 256 tokens: e's zeros, and the readouts'
     p.add_argument("--text_neg", type=int, default=20000)  # text tokens, and as many other Life tokens, that every
     # readout is also fitted to 0 on (a write at the answer's other positions broke its format)
-    p.add_argument("--neg_share", type=float, default=0.2)  # the weight of those text tokens in each readout's fit
+    p.add_argument("--neg_share", type=float, default=0.1)  # the weight of those tokens in each readout's fit
+    p.add_argument("--neg_y", type=float, default=-1.0)  # what the text is fitted to (below 0: a margin under the windows)
+    p.add_argument("--neg_y_life", type=float, default=0.0)  # what the other Life tokens are fitted to
     p.add_argument("--neutral", type=int, default=1)  # leave out the cells a write could only push further the right way
     p.add_argument("--out")
     a = p.parse_args()
@@ -281,7 +288,8 @@ def main():
     print(f"c: at the cells sd {cF.std():.4f} (0.1% {cF.quantile(0.001):.3f}, 99.9% {cF.quantile(0.999):.3f}), text "
           f"0.1% {cT.quantile(0.001):.3f}", flush=True)
 
-    Xn = torch.cat([XTn, XOn]).numpy().astype(np.float64)  # every readout is also fitted to 0 on these
+    Xn = torch.cat([XTn, XOn]).numpy().astype(np.float64)  # every readout is also fitted to these:
+    y_n = np.concatenate([np.full(len(XTn), a.neg_y), np.full(len(XOn), a.neg_y_life)])  # text, other Life
     X = XF[:nf, pos].reshape(-1, XF.size(-1)).numpy().astype(np.float64)  # the targets' features, fixed across rounds
     groups = np.repeat(np.arange(nf), life.SIZE**2)
     truth_all = F.next.reshape(a.fit, -1)
@@ -325,7 +333,7 @@ def main():
             keep = slice(None)
             if a.neutral:  # cells the model already answers right in the write's direction: a push there breaks nothing
                 keep = ~((pa & truth) if sign > 0 else (~pa & ~truth))
-            for k, unit_ in enumerate(fit_units(X[keep], y[keep], groups[keep], a.min_gain, Xn, a.neg_share)):
+            for k, unit_ in enumerate(fit_units(X[keep], y[keep], groups[keep], a.min_gain, (Xn, a.neg_share, y_n))):
                 cands.append((f"{name}-{k}", int(y.sum()), sign, unit_))
         grew = 0
         for name, n_y, sign, (w, b, t1, t2, net, info) in sorted(cands, key=lambda c: -c[3][4]):
