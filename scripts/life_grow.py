@@ -232,6 +232,7 @@ def main():
     p.add_argument("--n", type=int, default=2000)
     p.add_argument("--split", choices=("state", "none"), default="state")
     p.add_argument("--min_gain", type=int, default=3)
+    p.add_argument("--seed", type=int, default=0)  # which observations (and text samples): a repeat with other data
     p.add_argument("--holdout", type=float, default=0.2)  # share of the observed boards kept for the stopping test
     p.add_argument("--text", type=int, default=1000)  # text windows of 256 tokens: e's zeros, and the readouts'
     p.add_argument("--text_neg", type=int, default=20000)  # text tokens, and as many other Life tokens, that every
@@ -247,7 +248,7 @@ def main():
     a = p.parse_args()
     G = Grower(a.ckpt, a.block, a.c, a.k)
     tok, base = G.tok, G.model
-    F = Boards(tok, FIT_SEED_START, a.fit, a.rule)
+    F = Boards(tok, FIT_SEED_START + 100_000 * a.seed, a.fit, a.rule)  # the observations
     D = Boards(tok, OLD_SEED_START, 300, a.old)
     E = Boards(tok, EVAL_SEED_START, a.n, a.rule)
     S = Boards(tok, OLD_SEED_START + 100_000, a.n, a.old)  # the old world, to see what the growth changed there
@@ -282,7 +283,7 @@ def main():
     # rest split between the other Life tokens and text); the neurons compare a readout with t c. e varies 5% at the
     # cells (it must also be 0 elsewhere) and a narrow window compared with t e missed a third of its cells; a c fitted
     # at the cells alone is near 0 on some text, where it put the thresholds near 0
-    gen = torch.Generator().manual_seed(0)
+    gen = torch.Generator().manual_seed(a.seed)
     XTf = XT.reshape(-1, XT.size(-1))
     XO = XF[:nf][~is_t[:nf]]  # the other tokens of the Life sequences fitted on
     perm = torch.randperm(len(XTf), generator=gen)

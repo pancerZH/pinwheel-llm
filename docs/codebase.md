@@ -77,6 +77,9 @@
 | `scripts/rule_play.py` / `scripts/mines_rule.py` | Stage 14s/15: held-out positions and whole games under a changed rule (Othello, Minesweeper) |
 | `scripts/life_data.py` / `scripts/life_eval.py` | Stage 17a: Game of Life SFT sets (the next generation, exact by simulation), and one-step accuracy with the 18-entry (state, live neighbours) error table, rollouts on the model's own output and gliders |
 | `scripts/life_probe.py` | Stage 17a: linear probes of a cell's next state, live-neighbour count and own state at its token in the prompt and at the answer position that predicts it |
+| `scripts/life_rule_write.py` | Stage 17b: when the world switches to another Life-like rule, writes of the model's own alive-minus-dead direction at one layer with hooks (oracle masks, or readouts grown on its surprises); scored teacher-forced |
+| `scripts/life_grow.py` | Stage 17b: a Life model grows SwiGLU neurons (windows of ridge readouts on its surprises, compiled against a constant direction) from observed boards of the new world alone, until held-out observations stop improving; tested by `tests/test_life_grow.py` |
+| `scripts/life_rollout_figure.py` | Stage 17b: a rule's rollout from one start, the world and each checkpoint fed its own frames, wrong cells in red |
 | `scripts/observe_bus.py` | Stage 14u: exact split of the legality bus entering a block into every head's and MLP neuron's share |
 | `scripts/stage2_preflight.py` | Stage 2 batch-size sweep and WSD confirmation runner |
 | `scripts/muon.sh` | Stage 2e 300M-token AdamW reference and Muon LR sweep |
