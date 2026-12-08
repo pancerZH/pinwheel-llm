@@ -28,7 +28,7 @@ def test_kmeans2_splits_two_blobs():
 
 
 def test_rise_neurons_make_a_step():
-    # what Grower.add compiles: e rise(e, z, lo, hi, k) from two SwiGLU neurons, with e standing in for the constant
+    # what Grower.pair compiles: e rise(e, z, lo, hi, k) from two SwiGLU neurons, with e standing in for the constant
     e, z = torch.ones(5), torch.tensor([0.0, 0.89, 0.9, 0.91, 2.0])
     lo, hi = 0.89, 0.91
     k = 20 / (hi - lo)

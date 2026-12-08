@@ -40,6 +40,12 @@ compile_plant's rise: (silu(k (z - lo c)) - silu(k (z - hi c))) / (k (hi - lo)),
 a direction near 1 everywhere and steadiest at the cells (sd about 1% there, where e varies 5%: a narrow window
 compared with t e missed a third of its cells).
 
+A world can switch again (stage 17c): a model grown before keeps its units (the neurons each kept readout became) and
+its u (computed again, u would also carry their writes). With --prune (the default) each of its units is first
+switched off for good unless more held-out observed boards or cells are then answered wrong (cells too: right after
+a switch nearly every board is wrong, and Day & Night lost the unit HighLife grew for it with boards alone), and the
+rounds grow what the new world still needs; with --prune 0 the new units are only added to the old.
+
     uv run python scripts/life_grow.py ckpt/17a-life-bidir-1m-replay.pt --rule B36/S23 --out ckpt/17b-highlife.pt
 """
 
@@ -100,10 +106,26 @@ class Grower:
     def __init__(self, ckpt, block, c, k_sharp):
         ck = torch.load(ckpt, map_location="cpu", weights_only=True)
         self.ck, self.block, self.c, self.k_sharp = ck, block, c, k_sharp
-        self.cfg, self.sd = ck["model_config"], ck["model"]
-        self.neurons = []  # (gate (2, d), up (2, d), down (d, 2))
+        self.cfg, self.sd = dict(ck["model_config"]), dict(ck["model"])
+        self.units, self.u = [], None  # each unit a list of neuron pairs (gate (2, d), up (2, d), down (d, 2))
+        if "grown" in ck:  # grown before: its units come off the base weights, and its u is kept
+            gr, d_ff = ck["grown"], self.cfg["d_ff"] - ck["grown"]["neurons"]
+            assert gr["block"] == block and "units" in gr, "a model grown elsewhere, or before units were recorded"
+            for b in range(self.cfg["n_layer"]):
+                p = f"blocks.{b}.mlp."
+                g, up, dn = (self.sd[p + k] for k in ("w_gate.weight", "w_up.weight", "w_down.weight"))
+                if b == block:
+                    pairs = iter([(g[i : i + 2], up[i : i + 2], dn[:, i : i + 2]) for i in range(d_ff, len(g), 2)])
+                self.sd[p + "w_gate.weight"], self.sd[p + "w_up.weight"] = g[:d_ff], up[:d_ff]
+                self.sd[p + "w_down.weight"] = dn[:, :d_ff]
+            self.cfg["d_ff"], self.u = d_ff, gr["u"]
+            self.units = [[next(pairs) for _ in range(k)] for k in gr["units"]]
         self.tok = load_tokenizer(Path(ck["train_config"]["data_dir"]).parent / "tokenizer.json")
         self.model = self.build()
+
+    @property
+    def neurons(self):
+        return [pair for un in self.units for pair in un]
 
     def build(self):
         n, d_ff = 2 * len(self.neurons), self.cfg["d_ff"]
@@ -125,19 +147,19 @@ class Grower:
         self.state = sd
         return m.eval()
 
-    def add(self, w_z, w_c, w_e, lo, hi, sign, u):
+    def pair(self, w_z, w_c, w_e, lo, hi, sign, u):
         """Two neurons: e rise(z / c, lo, hi, k), written along sign c u (c = x w_c, a constant at the cells)."""
         k = self.k_sharp / (hi - lo)
         gate = torch.stack([k * (w_z - lo * w_c), k * (w_z - hi * w_c)])
         up = torch.stack([w_e, -w_e]) / (k * (hi - lo))
         down = (sign * self.c * u)[:, None].repeat(1, 2)
-        self.neurons.append((gate.float().cpu(), up.float().cpu(), down.float().cpu()))
-        self.model = self.build()
+        return gate.float().cpu(), up.float().cpu(), down.float().cpu()
 
     def save(self, path, note):
         n = 2 * len(self.neurons)
         torch.save({**self.ck, "model": self.state, "model_config": {**self.cfg, "d_ff": self.cfg["d_ff"] + n},
-                    "grown": {"block": self.block, "neurons": n, "note": note}}, path)
+                    "grown": {"block": self.block, "neurons": n, "units": [len(un) for un in self.units], "u": self.u,
+                              "note": note}}, path)
 
 
 def best_interval(s, y):
@@ -244,6 +266,7 @@ def main():
     p.add_argument("--text_budget", type=float, default=5e-5)
     p.add_argument("--neg_y_life", type=float, default=0.0)  # what the other Life tokens are fitted to
     p.add_argument("--neutral", type=int, default=1)  # leave out the cells a write could only push further the right way
+    p.add_argument("--prune", type=int, default=1)  # first switch off the units grown before that the new world needs not
     p.add_argument("--out")
     a = p.parse_args()
     G = Grower(a.ckpt, a.block, a.c, a.k)
@@ -258,6 +281,12 @@ def main():
     (_, _, alive_d), hd = run(base, D, a.block + 1, "answer", grab=True)
     hd, alive_d = hd.reshape(-1, hd.size(-1)), torch.as_tensor(alive_d.reshape(-1))
     u = hd[alive_d].mean(0) - hd[~alive_d].mean(0)
+    if G.u is None:
+        G.u = u
+    else:  # fixed at the first growth: the units grown since write along it too, and would feed back into it
+        print(f"u: kept from the first growth (here it would be {u.norm() / G.u.norm():.4f} times as long, cosine "
+              f"{torch.cosine_similarity(u, G.u, 0):.5f})", flush=True)
+        u = G.u
 
     # e: 1 at the answer positions that predict a cell, 0 at every other token of Life sequences and of text
     XF = mlp_inputs(base, F.ids, a.block)  # (N, T, d)
@@ -330,6 +359,27 @@ def main():
     def held_out_wrong():
         return int((~run(G.model, V)[0]).sum()) if nf < a.fit else 0
 
+    def held_out_wrong_cells():  # boards and cells: right after a switch nearly every held-out board is wrong
+        right, cells, _ = run(G.model, V)
+        return int((~right).sum()), int((~cells).sum())
+
+    if a.prune and G.units:  # each unit grown before is switched off for good unless the held-out boards then get worse
+        val, i, res["pruned"] = held_out_wrong_cells(), 0, []
+        for j in range(len(G.units)):
+            un = G.units.pop(i)
+            G.model = G.build()
+            v = held_out_wrong_cells()
+            if v[0] <= val[0] and v[1] <= val[1]:
+                print(f"  pruned unit {j} ({2 * len(un)} neurons): held-out boards, cells wrong {val} -> {v}", flush=True)
+                val = v
+                res["pruned"].append(j)
+            else:
+                print(f"  kept unit {j} ({2 * len(un)} neurons): held-out boards, cells wrong {val} -> {v} without it")
+                G.units.insert(i, un)
+                G.model = G.build()
+                i += 1
+        res["after_pruning"] = score("after pruning")
+
     for rnd in range(a.rounds):
         _, _, alive = run(G.model, F)
         pa = alive[:nf].reshape(-1)
@@ -360,16 +410,18 @@ def main():
                 cands.append((f"{name}-{k}", int(y.sum()), sign, unit_))
         grew = 0
         for name, n_y, sign, (w, b, t1, t2, net, info) in sorted(cands, key=lambda c: -c[3][4]):
-            n0 = len(G.neurons)
+            new = []
             w_z = torch.tensor(w, dtype=torch.float32) + b * w_c  # b is 0: the readouts have no intercept
             w_e_c = w_e.float().cpu()
             if np.isfinite(t1[0]):
-                G.add(w_z, w_c, w_e_c, t1[0] - t1[1], t1[0] + t1[1], sign, u)
+                new.append(G.pair(w_z, w_c, w_e_c, t1[0] - t1[1], t1[0] + t1[1], sign, u))
             if np.isfinite(t2[0]):  # the upper edge of a window, or the only edge of a falling step
                 if np.isfinite(t1[0]):
-                    G.add(w_z, w_c, w_e_c, t2[0] - t2[1], t2[0] + t2[1], -sign, u)
+                    new.append(G.pair(w_z, w_c, w_e_c, t2[0] - t2[1], t2[0] + t2[1], -sign, u))
                 else:
-                    G.add(-w_z, -w_c, w_e_c, -t2[0] - t2[1], -t2[0] + t2[1], sign, u)
+                    new.append(G.pair(-w_z, -w_c, w_e_c, -t2[0] - t2[1], -t2[0] + t2[1], sign, u))
+            G.units.append(new)
+            G.model = G.build()
             v = held_out_wrong()
             info["held_out_after"] = v
             info["kept"] = nf == a.fit or v <= val - max(1, 0.01 * val)
@@ -381,7 +433,7 @@ def main():
                 val, grew = v, grew + 1
                 print(f"  grew {what}", flush=True)
             else:
-                G.neurons = G.neurons[:n0]
+                G.units.pop()
                 G.model = G.build()
                 print(f"  tried and dropped {what}", flush=True)
             entry[name] = info
