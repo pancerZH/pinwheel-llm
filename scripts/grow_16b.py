@@ -431,7 +431,7 @@ def fit_unified_unit(
         and drop_acc <= args.acc_drop_tol
         and drop_auc <= args.auc_drop_tol
     )
-    if single_ok or args.force_mode == "single":
+    if (single_ok and args.force_mode != "cross") or args.force_mode == "single":
         print(f"  [{label}] -> STAY single-layer (4n in B, 0 in B-1; E[a^2]={single['max_fire']:.2e}, "
               f"hard={single['max_hard']:.2e}, drop_acc={drop_acc:+.4f})", flush=True)
         return single
