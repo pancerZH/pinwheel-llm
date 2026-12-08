@@ -562,6 +562,7 @@ def main():
     ap.add_argument("--game", choices=sorted(GAMES), default="othello")
     ap.add_argument("--rule", default="two", help="game rule name, or 'normal' (return to base rule)")
     ap.add_argument("--fit_games", type=int, default=10)
+    ap.add_argument("--fit_start", type=int, default=0, help="fit on games [fit_start, fit_start + fit_games)")
     ap.add_argument("--n_val", type=int, default=1000)
     ap.add_argument("--prune", type=int, default=1, help="1: prune-grow-prune (default); 0: pure append")
     ap.add_argument("--prune_tol", type=float, default=0.005)
@@ -614,8 +615,9 @@ def main():
         history = []
 
     tok = load_tokenizer(Path(base_ck["train_config"]["data_dir"]).parent / "tokenizer.json")
-    fit, _ = game_slice(G, 0, args.fit_games, args.n_val)
-    print(f"[16b] game={args.game} rule={args.rule} fit_games={args.fit_games} ({len(fit)} positions), "
+    fit, _ = game_slice(G, args.fit_start, args.fit_start + args.fit_games, args.n_val)
+    print(f"[16b] game={args.game} rule={args.rule} fit_games={args.fit_start}-{args.fit_start + args.fit_games} "
+          f"({len(fit)} positions), "
           f"prune={args.prune}, mode={args.force_mode}", flush=True)
 
     data_rule = make_eval_data(G, tok, fit, args.rule)
@@ -910,7 +912,7 @@ def main():
         "u_cell": u_cell_fixed.cpu(),
         "u_group": u_grp_fixed.cpu() if u_grp_fixed is not None else None,
         "history": history + [{
-            "rule": args.rule, "prune": bool(args.prune), "fit_games": args.fit_games,
+            "rule": args.rule, "prune": bool(args.prune), "fit_games": [args.fit_start, args.fit_start + args.fit_games],
             "neurons_prev": n_prev, "neurons_cur": n_cur, "total_neurons": n_tot,
             "c": c_final, "c_g": c_g_final, "mass": cur_mass, "greedy": cur_greedy,
             "cell": {k: best_cell[k] for k in ("mode", "auroc", "bal_acc", "lam", "tier", "max_fire", "max_task")} if best_cell else None,
