@@ -91,6 +91,16 @@ games / all: 0.741 / 0.814 / 0.856 of the positions answered with an allowed cel
 and text about unchanged. (15f/15g: a head in the new block's empty attention gathering each row's cells into its
 label, from linear row codes or the base's own row-gathering head L7.h4, did worse and was dropped.)
 
+Stage 15h-15n (in --auto): with the true vetoes in place of the readouts, on 10 games the cell count cost 0.13 and the
+row readout 0.01; the count's readout (640 numbers, ridge 1e-4) fitted the 156 positions of 10 games too closely and
+its edges were placed on its fitted values. --cv_count picks the count's ridge strength by cross-validation over
+contiguous positions (games) and places the edges on its out-of-fold values, --cv_lines does the same for each line's
+readout; reading the count back off r alone (the sum of the per-line steps, 2 numbers) was never the better one, and
+did worse on Othello. With a row level, c and c_g are scanned together (c alone, with no row veto, came out too high).
+Minesweeper on 10 / 20 / 50 games / all: 0.788 / 0.818 / 0.834 / 0.854 (15e 0.741 / 0.777 / 0.814 / 0.856); Othello
+two lines on 10 games 0.926 (0.914). What is left above that is mostly the base keeping its own cell in its own row:
+with the true vetoes 0.92-0.93, and 30 of the 35 failures in the row the base picks choose the base's own vetoed cell.
+
 Stage 14q: --insert puts a new block at index --block, its attention all zero (so it adds nothing there) and its MLP
 only the rule's neurons; the later blocks move up one. The model spends its layers right up to where the answer reads
 the cells (block 4), so a rule of two steps (each line's own step, then a threshold on their sum) does not fit before
@@ -315,6 +325,8 @@ def main():
     ap.add_argument("--sharpen_edges", type=float, nargs=2, default=(0.5, 0.7))
     ap.add_argument("--sharpen_k", type=float, default=30.0)
     ap.add_argument("--sharpen_auto", action="store_true", help="the step's lower edge above the other tasks' e")
+    ap.add_argument("--cv_lines", action="store_true", help="each line's readout's ridge strength by cross-validation over games")
+    ap.add_argument("--cv_count", action="store_true", help="the count's ridge strength and its edges by cross-validation over games")
     ap.add_argument("--balance", action="store_true",
                     help="the other tasks' tokens weigh at least as much as the game's own other tokens in every fit")
     ap.add_argument("--data_dir", default="data/tok8192/fineweb-edu")
@@ -322,7 +334,7 @@ def main():
     args = ap.parse_args()
     if args.auto:
         for k, v in dict(block=-1, c=0.0, cell_share=0.65, negatives=300, plus=1000, edges=0.05, mine=10.0, mine_at=0.35,
-                         insert=True, sharpen_auto=True, balance=True).items():
+                         insert=True, sharpen_auto=True, balance=True, cv_lines=True, cv_count=True).items():
             if getattr(args, k) == ap.get_default(k):  # what is given on the command line stays
                 setattr(args, k, v)
     torch.set_float32_matmul_precision("high")
@@ -469,7 +481,26 @@ def main():
         report_e(w_e1, X1, NX1v)
         Y8 = torch.stack([G.parts(st).float() for st in sts])  # (N, n_cells, 8)
         Xc1 = X1[:, POS]
-        W_l = ridge([(Xc1[:n][empty[:n]], Y8[:n][empty[:n]])])  # (D, 8)
+        Xe1, Ye1 = Xc1[:n][empty[:n]], Y8[:n][empty[:n]]
+        if args.cv_lines:  # each line's ridge strength by 5-fold cross-validation over contiguous positions (games)
+            fe = (torch.arange(n) * 5 // n)[:, None].expand(n, empty.size(1))[empty[:n]]
+            ee = (Xe1.cuda().float() @ w_e1)[:, None]
+            lams = (1e-4, 1e-3, 1e-2, 1e-1, 1.0)
+            acc = torch.zeros(len(lams), Ye1.size(1))
+            for a, lam in enumerate(lams):
+                oof = torch.zeros(Ye1.shape, device="cuda")
+                for f in range(5):
+                    tr, te = fe != f, fe == f
+                    oof[te.cuda()] = Xe1[te].cuda().float() @ ridge([(Xe1[tr], Ye1[tr])], lam=lam)
+                acc[a] = (((1 - ramp(ee, oof, 0.25, 0.75, args.k)) > 0.5) == Ye1.cuda().bool()).float().mean(0).cpu()
+            best = acc.argmax(0).tolist()
+            W_l = torch.stack([ridge([(Xe1, Ye1[:, j : j + 1])], lam=lams[b])[:, 0] for j, b in enumerate(best)], 1)
+            print("the lines' ridge strengths (out-of-fold acc at 1e-4 -> chosen): " + ", ".join(
+                f"{d} {lams[b]:g} ({acc[0, j]:.3f} -> {acc[b, j]:.3f})" for j, (d, b) in enumerate(zip(NAMES, best))), flush=True)
+            del ee, oof
+        else:
+            W_l = ridge([(Xe1, Ye1)])  # (D, 8)
+        del Xe1, Ye1
         # quiet on the game only: g on the other tasks is written only through m, quiet on every task (stage 15e: r
         # quiet on every task too made g at the cells worse, Minesweeper 50 games acc 0.956 -> 0.937)
         r, sd_r, top = quiet([(R1[:n], None)])
@@ -569,11 +600,33 @@ def main():
             print(f"  m on {k}: mean |m| {mk.abs().mean():.4f}, max {mk.abs().max():.3f}, share above 0.1 "
                   f"{(mk.abs() > 0.1).float().mean():.5f}", flush=True)
     Xc = X[:, POS]
-    w_g = ridge([(Xc[:n][empty[:n]], count[:n][empty[:n]][:, None])])[:, 0]
+    Xe, ce = Xc[:n][empty[:n]], count[:n][empty[:n]].float()
+    if args.cv_count:  # the count's ridge strength, and its edges, by 5-fold cross-validation over contiguous positions
+        # (games). Stage 15i-15l: read back off the per-line steps' r alone (2 numbers) was never chosen, and did worse
+        fits = {f"ridge {lam:g}": (lambda A, y, lam=lam: ridge([(A, y[:, None])], lam=lam)[:, 0])
+                for lam in (1e-4, 1e-3, 1e-2, 1e-1, 1.0)}
+        fe = (torch.arange(n) * 5 // n)[:, None].expand(n, empty.size(1))[empty[:n]]
+        lg = legal[:n][empty[:n]]
+        oofs = {}
+        for name, fit in fits.items():
+            oof = torch.zeros(len(Xe))
+            for f in range(5):
+                tr, te = fe != f, fe == f
+                oof[te] = (Xe[te].cuda().float() @ fit(Xe[tr], ce[tr])).cpu()
+            oofs[name] = (auroc(oof[lg], ce[lg] > theta), oof)
+        name = max(oofs, key=lambda k: oofs[k][0])
+        print("the count's readout, out-of-fold auroc at the legal cells: " + ", ".join(
+            f"{k} {v[0]:.4f}" for k, v in oofs.items()) + f" -> {name}", flush=True)
+        w_g, g_fit = fits[name](Xe, ce), oofs[name][1].cuda()  # the edges from the out-of-fold values
+        count_info = {"readout": name, "auroc_oof": {k: v[0] for k, v in oofs.items()}}
+        del oofs
+    else:
+        w_g = ridge([(Xe, ce[:, None])])[:, 0]
+        g_fit, count_info = Xe.cuda().float() @ w_g, None
+    del Xe, ce
     Rf = R[:n][:, POS].float()
     u = (Rf[legal[:n]].mean(0) - Rf[empty[:n] & ~legal[:n]].mean(0)).cuda()
     del Rf
-    g_fit = Xc[:n][empty[:n]].cuda().float() @ w_g
     c_fit = count[:n][empty[:n]].cuda()
     if args.edges:  # the neurons compare g with t e, so place the edges on g / e at the legal cells
         q = (g_fit / (Xc[:n][empty[:n]].cuda().float() @ w_e).clamp(min=0.3))[legal[:n][empty[:n]].cuda()]
@@ -610,8 +663,8 @@ def main():
         print(f"  write on {k}: mean |.| {lk.abs().mean():.4f}, share above 0.1 {(lk.abs() > 0.1).float().mean():.5f}")
 
     gate, up = neurons(w_e, w_g, lo, hi, args.k, 1, w_m)
-    cs = None
-    if args.c <= 0:  # the smallest c within 0.01 of the best mass on the rule's squares, on the fitted positions
+    cs, c_auto = None, args.c <= 0
+    if c_auto and not G.groups:  # the smallest c within 0.01 of the best mass on the rule's squares, on the fitted positions
         data = rule_set(G, tok, items[:n], args.rule)
         cs = {}
         for c in (1, 1.5, 2, 3, 4, 6, 8):
@@ -621,7 +674,8 @@ def main():
         args.c = min(c for c, (m, _) in cs.items() if m >= best - 0.01)
         print("c: the mass on the rule's squares / greedy, on the fitted positions: " + ", ".join(
             f"{c:g}: {m:.3f} / {g:.3f}" for c, (m, g) in cs.items()) + f" -> c {args.c:g}", flush=True)
-    put(args.block, 0, gate, up, (-args.c * u)[:, None].expand(-1, 2))
+    if not (c_auto and G.groups):  # with a row level, c is scanned with c_g below
+        put(args.block, 0, gate, up, (-args.c * u)[:, None].expand(-1, 2))
 
     cg_scan, c_g, row_info = None, 0.0, None
     if G.groups:  # stage 15b: the row level, in the same block
@@ -671,24 +725,29 @@ def main():
                   f"{(lk.abs() > 0.1).float().mean():.5f}", flush=True)
         gate_g, up_g = neurons(w_eg, w_y, lo_g, hi_g, args.k, 1, w_mg)
         data = rule_set(G, tok, items[:n], args.rule)
+        # c and c_g together (stage 15l): c scanned alone, with no row veto, came out too high (6 where 3 is best)
         cg_scan = {}
-        for c in (0, 1, 2, 3, 4, 6, 8):
-            put(args.block, 2, gate_g, up_g, (-c * u_g)[:, None].expand(-1, 2))
-            cg_scan[c] = mass(build(), data)
+        for c in (2, 3, 4, 6) if c_auto else (args.c,):
+            put(args.block, 0, gate, up, (-c * u)[:, None].expand(-1, 2))
+            for cg in (0, 2, 3, 4, 6, 8):
+                put(args.block, 2, gate_g, up_g, (-cg * u_g)[:, None].expand(-1, 2))
+                cg_scan[(c, cg)] = mass(build(), data)
         best = max(m for m, _ in cg_scan.values())
-        c_g = min(c for c, (m, _) in cg_scan.items() if m >= best - 0.01)
-        print("c_g: the mass on the rule's cells / greedy, on the fitted positions: " + ", ".join(
-            f"{c:g}: {m:.3f} / {g:.3f}" for c, (m, g) in cg_scan.items()) + f" -> c_g {c_g:g}", flush=True)
+        args.c, c_g = min(k for k, (m, _) in cg_scan.items() if m >= best - 0.01)
+        print("c / c_g: the mass on the rule's cells / greedy, on the fitted positions: " + ", ".join(
+            f"{c:g}/{cg:g}: {m:.3f} / {g:.3f}" for (c, cg), (m, g) in cg_scan.items())
+            + f" -> c {args.c:g}, c_g {c_g:g}", flush=True)
+        put(args.block, 0, gate, up, (-args.c * u)[:, None].expand(-1, 2))
         put(args.block, 2, gate_g, up_g, (-c_g * u_g)[:, None].expand(-1, 2))
     ck["model"], ck["model_config"] = sd, mcfg
     ck["compiled"] = {"game": args.game, "rule": args.rule, "block": args.block, "c": args.c, "k": args.k, "base": args.ckpt,
                       "negatives": args.negatives, "plus": args.plus, "calibrate": args.calibrate, "edges": args.edges, "cell_weight": args.cell_weight, "mine": args.mine, "mine_at": args.mine_at, "two_layer": args.two_layer, "insert": args.insert,
                       "sharpen": args.sharpen, "fit_games": args.fit_games, "add_items": args.add_items, "sharpen_edges": list(args.sharpen_edges), "sharpen_k": args.sharpen_k,
                       "lo": lo, "hi": hi, "auto": args.auto, "cell_share": args.cell_share, "where": where,
-                      "c_scan": cs and {str(c): v for c, v in cs.items()}, "c_g": c_g, "row": row_info,
+                      "c_scan": cs and {str(c): v for c, v in cs.items()}, "c_g": c_g, "row": row_info, "count": count_info, "cv_lines": args.cv_lines,
                       "sharpen_used": edges_used if args.sharpen >= 0 else None,
                       "balance": neg_w,
-                      "c_g_scan": cg_scan and {str(c): v for c, v in cg_scan.items()}}
+                      "c_g_scan": cg_scan and {f"{c:g}/{cg:g}": v for (c, cg), v in cg_scan.items()}}
     Path(args.out).parent.mkdir(parents=True, exist_ok=True)
     torch.save(ck, args.out)
 
