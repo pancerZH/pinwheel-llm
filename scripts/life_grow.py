@@ -15,13 +15,19 @@ cells that came alive, live cells that survived, ...): that state is part of the
 readout cannot cover two regions (Day & Night: dead cells with 6+ neighbours and live ones with 4 or 6+ both came
 alive where the model said dead; fitted as one class the growth never converged). A readout's write covers the interval of its
 scores with the best out-of-fold net gain: a step (two neurons) or a window (four: a step up and one down), so a band
-of a count fits one readout. When a readout recalls under 90% of its targets, they are also split in two by k-means
-on their residuals and fitted apart, if that gains more. A unit is kept only if its out-of-fold net gain is at least
---min_gain cells and 5% of its targets. It stops when a round keeps none, and undoes a round after which the
-surprises did not fall on the observed boards held out from the fitting (--holdout, the last fifth by default:
-every readout and threshold comes from the others), by at least 1% (early stopping on observations alone). e is a ridge readout (no intercept: the projections have none) of
+of a count fits one readout. When a readout recalls under 90% of its targets, or its interval holds over 5% as many
+non-targets, they are also split in two by k-means on their features and fitted apart, if that gains more. A unit is kept only if its out-of-fold net gain is at least
+--min_gain cells and 5% of its targets. It stops when a round keeps none, and undoes a round after which the count of
+observed boards answered wrong did not fall by at least 1% among those held out from the fitting (--holdout, the last
+fifth by default: every readout and threshold comes from the others) (early stopping on observations alone; whole boards, so a
+broken answer format counts too). e is a ridge readout (no intercept: the projections have none) of
 "an answer position that predicts a cell", fitted to 1 there and 0 on every other token of Life sequences and of
-text, so the step is near 0 away from the cells; it also stands in for the constant (the neurons compare g with t e).
+text (the cells weigh half, the other Life tokens and text a quarter each), so the step is near 0 away from the
+cells; it also stands in for the constant (the neurons compare g with t e). Every readout is also fitted to 0 on
+--text_neg text tokens, for a model that still speaks. With --neutral (the default) a readout is fitted and scored
+without the cells the model already answers right in its write's direction (alive for a write toward alive): pushing
+them further breaks nothing, and leaving them out lets a band of a count be a step (live cells with 2 neighbours die
+in Day & Night: a step below 3, the cells with 0 or 1 already answered dead).
 u is the mean residual leaving block B at cells the model answers alive minus dead, on old-world boards. The step is
 compile_plant's rise: (silu(k (z - lo e)) - silu(k (z - hi e))) / (k (hi - lo)), times e, for z = x (w + b w_e).
 
@@ -66,16 +72,18 @@ def text_ids(n, T, data="data/tok8192/fineweb-edu/val.bin", seed=0):
     return torch.tensor(np.stack([tokens[s : s + T] for s in starts]).astype(np.int64))
 
 
-def solve(X, y, wt, alpha, intercept=True):
-    """Weighted ridge (float64 on the GPU)."""
-    X, y, wt = (torch.as_tensor(v, dtype=torch.float64, device="cuda") for v in (X, y, wt))
+def solve(X, y, wt, alpha, chunk=50_000):
+    """Weighted ridge without intercept (the projections have no bias), float64 on the GPU, X^T W X built in chunks."""
     wt = wt / wt.sum()
-    mu = wt @ X if intercept else torch.zeros(X.size(1), dtype=X.dtype, device=X.device)
-    ym = wt @ y if intercept else torch.zeros((), dtype=X.dtype, device=X.device)
-    Xc = X - mu
-    A = Xc.T @ (Xc * wt[:, None]) + alpha * torch.eye(X.size(1), dtype=X.dtype, device=X.device)
-    w = torch.linalg.solve(A, Xc.T @ (wt * (y - ym)))
-    return w, (ym - mu @ w).item()
+    d = X.size(1)
+    A = torch.zeros(d, d, dtype=torch.float64, device="cuda")
+    B = torch.zeros(d, dtype=torch.float64, device="cuda")
+    for k in range(0, len(X), chunk):
+        x = X[k : k + chunk].cuda().double()
+        w = wt[k : k + chunk].cuda().double()
+        A += x.T @ (x * w[:, None])
+        B += x.T @ (w * y[k : k + chunk].cuda().double())
+    return torch.linalg.solve(A + alpha * torch.eye(d, dtype=torch.float64, device="cuda"), B)
 
 
 class Grower:
@@ -153,9 +161,9 @@ def kmeans2(Z, iters=30):
     return lab
 
 
-def unit(X, y_fit, y_net, groups):
+def unit(X, y_fit, y_net, groups, Xn=None, neg_share=0.2):
     """A readout fitted to y_fit and its best interval by net gain on y_net (+1/-1/0), out of fold."""
-    w, b, oof, alpha = ridge_cv(X, y_fit.astype(float), groups)
+    w, b, oof, alpha = ridge_cv(X, y_fit.astype(float), groups, Xn=Xn, neg_share=neg_share)
     t1, t2, net = best_interval(oof, y_net)
     inside = (oof > t1) & (oof <= t2)
     tgt = oof[inside & y_fit] if (inside & y_fit).any() else oof[y_fit]
@@ -169,20 +177,21 @@ def unit(X, y_fit, y_net, groups):
     return w, b, (t1, h1), (t2, h2), net, info
 
 
-def fit_units(X, y, groups, min_gain):
-    """One unit for the surprises y, or one for each of two clusters of them when that gains more out of fold. A unit
-    is kept if its net gain is at least min_gain and 5% of its targets."""
+def fit_units(X, y, groups, min_gain, Xn=None, neg_share=0.2):
+    """One unit for the surprises y, or, when it recalls under 90% of them or its interval also holds over 5% as many
+    non-targets, one for each of two clusters of them if that gains more out of fold. A unit is kept if its net gain
+    is at least min_gain and 5% of its targets."""
     yn = np.where(y, 1, -1)
-    one = unit(X, y, yn, groups)
+    one = unit(X, y, yn, groups, Xn, neg_share)
     best = [one] if one[4] >= max(min_gain, 0.05 * y.sum()) else []
-    if one[5]["oof_recall"] < 0.9 and y.sum() >= 20:
+    if (one[5]["oof_recall"] < 0.9 or one[5]["oof_false"] > 0.05 * y.sum()) and y.sum() >= 20:
         lab = kmeans2(X[y])
         parts = []
         for k in (0, 1):
             yk = np.zeros_like(y)
             yk[np.flatnonzero(y)[lab == k]] = True
             if yk.sum() >= 3:
-                parts.append(unit(X, yk, np.where(yk, 1, np.where(y, 0, -1)), groups))
+                parts.append(unit(X, yk, np.where(yk, 1, np.where(y, 0, -1)), groups, Xn, neg_share))
         parts = [p for p in parts if p[4] >= max(min_gain, 0.05 * p[5]["targets"])]
         if sum(p[4] for p in parts) > sum(p[4] for p in best) + min_gain:
             best = parts
@@ -203,7 +212,10 @@ def main():
     p.add_argument("--split", choices=("state", "none"), default="state")
     p.add_argument("--min_gain", type=int, default=3)
     p.add_argument("--holdout", type=float, default=0.2)  # share of the observed boards kept for the stopping test
-    p.add_argument("--text", type=int, default=200)  # text windows of 256 tokens for e's zeros
+    p.add_argument("--text", type=int, default=1000)  # text windows of 256 tokens: e's zeros, and the readouts'
+    p.add_argument("--text_neg", type=int, default=20000)  # text tokens every readout is also fitted to 0 on
+    p.add_argument("--neg_share", type=float, default=0.2)  # the weight of those text tokens in each readout's fit
+    p.add_argument("--neutral", type=int, default=1)  # leave out the cells a write could only push further the right way
     p.add_argument("--out")
     a = p.parse_args()
     G = Grower(a.ckpt, a.block, a.c, a.k)
@@ -225,16 +237,21 @@ def main():
     is_t = torch.zeros(XF.shape[:2], dtype=torch.bool)
     is_t[:, pos] = True
     ne = min(a.fit, 1000)  # e needs no more boards (and all of 5000 would not fit on the GPU)
-    Xe = torch.cat([XF[:ne].reshape(-1, XF.size(-1)), XT.reshape(-1, XT.size(-1))])
-    ye = torch.cat([is_t[:ne].reshape(-1).float(), torch.zeros(XT.shape[0] * XT.shape[1])])
-    wt = torch.where(ye > 0, 0.5 / ye.sum(), 0.5 / (1 - ye).sum())
-    w_e, _ = solve(Xe, ye, wt, 1e-3, intercept=False)
+    Xl = XF[:ne].reshape(-1, XF.size(-1))
+    yl = is_t[:ne].reshape(-1).float()
+    Xe = torch.cat([Xl, XT.reshape(-1, XT.size(-1))])
+    ye = torch.cat([yl, torch.zeros(XT.shape[0] * XT.shape[1])])
+    nt = XT.shape[0] * XT.shape[1]  # cells half the weight, the rest of the Life tokens a quarter, text a quarter
+    wt = torch.cat([torch.where(yl > 0, 0.5 / yl.sum(), 0.25 / (1 - yl).sum()), torch.full((nt,), 0.25 / nt)])
+    w_e = solve(Xe, ye, wt, 1e-3)
     e_at = lambda X: (X.cuda().double() @ w_e).float().cpu()  # noqa: E731
     eF, eT = e_at(XF.reshape(-1, XF.size(-1))).reshape(XF.shape[:2]), e_at(XT.reshape(-1, XT.size(-1)))
     print(f"e: at the cells mean {eF[is_t].mean():.3f} (1% {eF[is_t].quantile(0.01):.3f}), other Life tokens "
           f"99.9% {eF[~is_t].abs().quantile(0.999):.3f}, text 99.9% {eT.abs().quantile(0.999):.3f}", flush=True)
     res = {"ckpt": a.ckpt, "rule": a.rule, "block": a.block, "c": a.c, "fit": a.fit, "rounds": []}
 
+    XTf = XT.reshape(-1, XT.size(-1))
+    Xn = XTf[torch.randperm(len(XTf), generator=torch.Generator().manual_seed(0))[: a.text_neg]].numpy().astype(np.float64)
     nf = a.fit - int(round(a.holdout * a.fit))  # boards the readouts are fitted on; the rest decide when to stop
     X = XF[:nf, pos].reshape(-1, XF.size(-1)).numpy().astype(np.float64)  # the targets' features, fixed across rounds
     groups = np.repeat(np.arange(nf), life.SIZE**2)
@@ -256,13 +273,12 @@ def main():
     res["base"] = score("base")
     n_val = None
     for rnd in range(a.rounds):
-        _, _, alive = run(G.model, F)
+        right_all, _, alive = run(G.model, F)
         pa, pv = alive[:nf].reshape(-1), alive[nf:].reshape(-1)
         wd, wa = truth & ~pa, ~truth & pa
-        val = int((truth_v != pv).sum())
+        val = int((~right_all[nf:]).sum())  # held-out boards with any answer token wrong (format too)
         if n_val is not None and nf < a.fit and val > n_val - max(1, 0.01 * n_val):
-            print(f"  surprises on the held-out observed boards {n_val} -> {val}: the last round is undone; stop",
-                  flush=True)
+            print(f"  wrong held-out observed boards {n_val} -> {val}: the last round is undone; stop", flush=True)
             G.neurons = G.neurons[:kept]
             G.model = G.build()
             res["rounds"][-1]["undone"] = True
@@ -270,7 +286,7 @@ def main():
         n_val, kept = val, len(G.neurons)
         entry = {"round": rnd, "wrongly_dead": int(wd.sum()), "wrongly_alive": int(wa.sum()), "held_out": val}
         print(f"round {rnd}: surprises on the {nf} observed boards fitted: {wd.sum()} wrongly dead, {wa.sum()} wrongly "
-              f"alive; on the {a.fit - nf} held out: {val}", flush=True)
+              f"alive; held-out boards wrong: {val} of {a.fit - nf}", flush=True)
         state = F.state[:nf].reshape(-1)
         groups_y = [("plus", wd, 1.0), ("minus", wa, -1.0)]
         if a.split == "state":
@@ -279,7 +295,10 @@ def main():
         for name, y, sign in groups_y:
             if y.sum() < 3:
                 continue
-            units = fit_units(X, y, groups, a.min_gain)
+            keep = slice(None)
+            if a.neutral:  # cells the model already answers right in the write's direction: a push there breaks nothing
+                keep = ~((pa & truth) if sign > 0 else (~pa & ~truth))
+            units = fit_units(X[keep], y[keep], groups[keep], a.min_gain, Xn, a.neg_share)
             for k, (w, b, t1, t2, net, info) in enumerate(units):
                 w_z = torch.tensor(w, dtype=torch.float32) + b * w_e.float().cpu()
                 w_e_c = w_e.float().cpu()

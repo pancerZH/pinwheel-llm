@@ -124,24 +124,35 @@ def table(B, cell_right):
     return t
 
 
-def ridge_cv(X, y, groups, alphas=(1e-4, 1e-3, 1e-2, 1e-1, 1)):
+def ridge_cv(X, y, groups, alphas=(1e-4, 1e-3, 1e-2, 1e-1, 1), Xn=None, neg_share=0.2):
     """Ridge readout of y (0/1) from X (rows RMS-normalized by the caller), the two classes weighted equally (the
     targets are rare: a fraction of a percent of the cells), ridge strength by 5-fold cross-validation over boards on
-    the net gain of the best threshold. Returns (w, b, out-of-fold scores with the chosen strength, strength)."""
+    the net gain of the best threshold. Xn: rows fitted to 0 in every fold (other tokens the readout must stay low on,
+    such as text), weighing neg_share of the total. Returns (w, b, out-of-fold scores with the chosen strength,
+    strength)."""
     folds = groups % 5
     wt = np.where(y > 0, 0.5 / max(y.sum(), 1), 0.5 / max((1 - y).sum(), 1))
+
+    def fit(rows, a):
+        Xf, yf, wf = X[rows], y[rows], wt[rows]
+        if Xn is not None:
+            wf = wf / wf.sum() * (1 - neg_share)
+            Xf, yf = np.concatenate([Xf, Xn]), np.concatenate([yf, np.zeros(len(Xn))])
+            wf = np.concatenate([wf, np.full(len(Xn), neg_share / len(Xn))])
+        return _ridge(Xf, yf, wf, a)
+
     best = None
     for a in alphas:
         oof = np.zeros(len(y))
         for f in range(5):
             tr, te = folds != f, folds == f
-            w, b = _ridge(X[tr], y[tr], wt[tr], a)
+            w, b = fit(tr, a)
             oof[te] = X[te] @ w + b
         t = best_threshold(oof, y > 0)
         gain = np.sum((oof > t) & (y > 0)) - np.sum((oof > t) & (y == 0))
         if best is None or gain > best[0]:
             best = (gain, a, oof)
-    w, b = _ridge(X, y, wt, best[1])
+    w, b = fit(np.ones(len(y), bool), best[1])
     return w, b, best[2], best[1]
 
 
