@@ -1,8 +1,14 @@
 """Evaluate a Game of Life checkpoint (stage 17): one step on held-out boards, and rollouts on its own output.
 
-One step: greedy answers to `--n` boards (seeds from 20_000_000, the same generator as the training sets): the share
-of answers that parse, of boards right in every cell, of cells right, and the errors by (cell alive, live neighbours),
-the 18 entries of the rule's table, by subset.
+One step: `--n` boards (seeds from 20_000_000, the same generator as the training sets): the share of answers whose
+format is right, of boards right in every cell, of cells right, and the errors by (cell alive, live neighbours), the 18
+entries of the rule's table, by subset.
+
+Teacher-forced by default: one pass over the true answers. Greedy decoding gives the true answer exactly when every
+answer token is the argmax after the true ones before it, so the boards right and a rollout's first wrong generation
+(before it the model was fed the true boards) are what greedy decoding gives, at a hundredth of the time; a cell is
+predicted after the true cells before it (greedy decoding's cells after a first mistake follow the mistake). `--greedy`
+decodes as before (the share of answers that parse in place of the format's).
 
 Rollout: `--rollouts` fresh starts (pinwheel.life.random_start, not evolved: a soup or patterns, so the board keeps
 changing for a while; seeds from 21_000_000) fed back their own predicted next board for `--steps` generations
@@ -26,7 +32,7 @@ import torch
 from pinwheel import life
 from pinwheel.bench import paired_rate_report
 from pinwheel.model import GPT, GPTConfig
-from pinwheel.qa import greedy_answers, prompt_ids_batch
+from pinwheel.qa import answer_ids_batch, greedy_answers, prompt_ids_batch
 from pinwheel.tokenizer import load_tokenizer
 
 EVAL_SEED_START = 20_000_000
@@ -52,14 +58,40 @@ def predict(model, tok, boards, batch_size=256):
     return [life.parse_board(t) for t in texts]
 
 
-def one_step(model, tok, n, rule):
+@torch.no_grad()
+def teacher_forced(model, tok, boards, nexts, batch_size=250):
+    """Per board: every answer token right after the true ones before it, the format tokens right, and the board of
+    cells predicted (each after the true answer before it)."""
+    prompts = prompt_ids_batch(tok, [(life.prompt_context(b), life.QUESTION) for b in boards])
+    ids = torch.tensor([p + a for p, a in zip(prompts, answer_ids_batch(tok, [life.answer_text(x) for x in nexts]))])
+    L = len(prompts[0])
+    cell_ids = torch.tensor([tok.token_to_id(life.DEAD), tok.token_to_id(life.ALIVE)])
+    is_cell = torch.isin(ids[0, L:], cell_ids)
+    assert int(is_cell.sum()) == life.SIZE**2
+    exact, fmt, cells = [], [], []
+    for k in range(0, len(ids), batch_size):
+        x = ids[k : k + batch_size].cuda()
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            pred = model(x)[:, L - 1 : -1].argmax(-1).cpu()
+        ok = pred == x[:, L:].cpu()
+        exact.append(ok.all(1))
+        fmt.append(ok[:, ~is_cell].all(1))
+        cells.append((pred[:, is_cell] == tok.token_to_id(life.ALIVE)).reshape(-1, life.SIZE, life.SIZE))
+    return torch.cat(exact).numpy(), torch.cat(fmt).numpy(), torch.cat(cells).numpy()
+
+
+def one_step(model, tok, n, rule, greedy=False):
     items = [life.random_board(np.random.default_rng(EVAL_SEED_START + i), rule) for i in range(n)]
     boards = [b for _, _, b in items]
-    preds = predict(model, tok, boards)
+    if greedy:
+        preds = predict(model, tok, boards)
+        exact_tf = fmt = [None] * n
+    else:
+        exact_tf, fmt, preds = teacher_forced(model, tok, boards, [life.step(b, rule) for b in boards])
     table_n, table_err = Counter(), Counter()
     exact, cells_ok, parsed = [], 0, 0
     by_subset = Counter(), Counter()
-    for (kind, age, b), p in zip(items, preds):
+    for (kind, age, b), p, ex, fm in zip(items, preds, exact_tf, fmt):
         true = life.step(b, rule)
         nb = life.neighbours(b)
         sub = f"{kind}-{'fresh' if age == 0 else 'aged'}"
@@ -71,8 +103,8 @@ def one_step(model, tok, n, rule):
                     table_err[s, k] += int(m.sum())
                 else:
                     table_err[s, k] += int((m & (p != true)).sum())
-        ok = p is not None and bool((p == true).all())
-        parsed += p is not None
+        ok = bool(ex) if not greedy else p is not None and bool((p == true).all())
+        parsed += bool(fm) if not greedy else p is not None
         cells_ok += 0 if p is None else int((p == true).sum())
         exact.append(ok)
         by_subset[0][sub] += 1
@@ -88,8 +120,16 @@ def one_step(model, tok, n, rule):
     }
 
 
-def rollout(model, tok, starts, steps, rule):
+def rollout(model, tok, starts, steps, rule, greedy=False):
     """Generation of each start's first wrong board (steps + 1 if none was wrong)."""
+    if not greedy:  # every generation of every start at once, fed the true boards
+        frames = [[b] for b in starts]
+        for f in frames:
+            for _ in range(steps):
+                f.append(life.step(f[-1], rule))
+        ok = teacher_forced(model, tok, [f[t] for f in frames for t in range(steps)],
+                            [f[t + 1] for f in frames for t in range(steps)])[0].reshape(len(starts), steps)
+        return [steps + 1 if r.all() else int(np.argmin(r)) + 1 for r in ok]
     cur, true = list(starts), list(starts)
     first_wrong = [steps + 1] * len(starts)
     alive = list(range(len(starts)))
@@ -137,7 +177,8 @@ def gliders():
 
 def summarize(res):
     lines = [f"{res['ckpt']}  rule {res['rule']}",
-             f"one step on {res['one_step']['n']} boards: parsed {100 * res['one_step']['parsed']:.2f}%, "
+             f"one step on {res['one_step']['n']} boards: {'parsed' if res.get('greedy', True) else 'format right'} "
+             f"{100 * res['one_step']['parsed']:.2f}%, "
              f"board exact {100 * res['one_step']['board_exact']:.2f}%, cell acc {100 * res['one_step']['cell_acc']:.4f}%"]
     lines.append("  by subset (boards, exact): " + ", ".join(
         f"{k} {n} {100 * c / n:.2f}%" for k, (n, c) in res["one_step"]["by_subset"].items()))
@@ -177,17 +218,19 @@ def main():
     p.add_argument("--rollouts", type=int, default=500)
     p.add_argument("--steps", type=int, default=40)
     p.add_argument("--glider_steps", type=int, default=40)
+    p.add_argument("--greedy", action="store_true")  # decode the answers instead of teacher forcing
     p.add_argument("--out")
     p.add_argument("--compare", nargs=2)
     a = p.parse_args()
     if a.compare:
         return compare(*a.compare)
     model, tok = load_model(a.ckpt, "cuda")
-    res = {"ckpt": a.ckpt, "rule": a.rule, "one_step": one_step(model, tok, a.n, a.rule)}
+    res = {"ckpt": a.ckpt, "rule": a.rule, "greedy": a.greedy, "one_step": one_step(model, tok, a.n, a.rule, a.greedy)}
     starts = [life.random_start(np.random.default_rng(ROLLOUT_SEED_START + i))[1] for i in range(a.rollouts)]
-    res["rollout"] = {"steps": a.steps, "first_wrong": rollout(model, tok, starts, a.steps, a.rule),
+    res["rollout"] = {"steps": a.steps, "first_wrong": rollout(model, tok, starts, a.steps, a.rule, a.greedy),
                       "changing": [changing(b, a.steps, a.rule) for b in starts]}
-    res["gliders"] = {"steps": a.glider_steps, "first_wrong": rollout(model, tok, gliders(), a.glider_steps, a.rule)}
+    res["gliders"] = {"steps": a.glider_steps,
+                      "first_wrong": rollout(model, tok, gliders(), a.glider_steps, a.rule, a.greedy)}
     print(summarize(res))
     if a.out:
         Path(a.out).parent.mkdir(parents=True, exist_ok=True)
