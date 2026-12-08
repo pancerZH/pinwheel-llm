@@ -10,7 +10,15 @@ old world (the model's own decisions there give the write direction u). Every ro
      cross-validation over boards), with the threshold t of the best net gain (cells fixed minus cells broken);
   3. g is compiled into two neurons appended to block B's MLP: a step of g at t, scaled by e, written along +-c u.
 
-It stops when a round finds no readout that gains. e is a ridge readout (no intercept: the projections have none) of
+With --split state (the default) the surprises are fitted apart by the cell's own state in the observed board (dead
+cells that came alive, live cells that survived, ...): that state is part of the observation, not a label, and one
+readout cannot cover two regions (Day & Night: dead cells with 6+ neighbours and live ones with 4 or 6+ both came
+alive where the model said dead; fitted as one class the growth never converged). A readout's write covers the interval of its
+scores with the best out-of-fold net gain: a step (two neurons) or a window (four: a step up and one down), so a band
+of a count fits one readout. When a readout recalls under 90% of its targets, they are also split in two by k-means
+on their residuals and fitted apart, if that gains more. A unit is kept only if its out-of-fold net gain is at least
+--min_gain cells and 5% of its targets. It stops when a round keeps none, and undoes a round after which the
+surprises on the observed boards did not fall by --min_gain. e is a ridge readout (no intercept: the projections have none) of
 "an answer position that predicts a cell", fitted to 1 there and 0 on every other token of Life sequences and of
 text, so the step is near 0 away from the cells; it also stands in for the constant (the neurons compare g with t e).
 u is the mean residual leaving block B at cells the model answers alive minus dead, on old-world boards. The step is
@@ -29,7 +37,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).parent))
 from life_rule_write import (  # noqa: E402
-    EVAL_SEED_START, FIT_SEED_START, OLD_SEED_START, Boards, best_threshold, entry_masks, ridge_cv, run, table,
+    EVAL_SEED_START, FIT_SEED_START, OLD_SEED_START, Boards, entry_masks, ridge_cv, run, table,
 )
 
 from pinwheel import life  # noqa: E402
@@ -113,6 +121,73 @@ class Grower:
                     "grown": {"block": self.block, "neurons": n, "note": note}}, path)
 
 
+def best_interval(s, y):
+    """The score interval (t1, t2] holding the most targets minus non-targets (maximum subarray over the sorted
+    scores): (t1, t2, net), t1 = -inf / t2 = inf for an open end. y: +1 target, -1 non-target, 0 neutral."""
+    order = np.argsort(s)
+    v, ss = y[order], s[order]
+    best, cur, i0, bi, bj = 0, 0, 0, 0, -1
+    for i, x in enumerate(v):
+        if cur <= 0:
+            cur, i0 = 0, i
+        cur += x
+        if cur > best:
+            best, bi, bj = cur, i0, i
+    if bj < 0:
+        return -np.inf, np.inf, 0
+    t1 = -np.inf if bi == 0 else (ss[bi - 1] + ss[bi]) / 2
+    t2 = np.inf if bj == len(ss) - 1 else (ss[bj] + ss[bj + 1]) / 2
+    return t1, t2, int(best)
+
+
+def kmeans2(Z, iters=30):
+    """Two clusters of the rows of Z (standardized), from the two rows farthest apart along the top direction."""
+    Z = (Z - Z.mean(0)) / (Z.std(0) + 1e-6)
+    top = np.linalg.svd(Z - Z.mean(0), full_matrices=False)[2][0]
+    proj = Z @ top
+    cent = np.stack([Z[np.argmin(proj)], Z[np.argmax(proj)]])
+    for _ in range(iters):
+        lab = np.argmin(((Z[:, None] - cent[None]) ** 2).sum(-1), 1)
+        cent = np.stack([Z[lab == k].mean(0) if (lab == k).any() else cent[k] for k in (0, 1)])
+    return lab
+
+
+def unit(X, y_fit, y_net, groups):
+    """A readout fitted to y_fit and its best interval by net gain on y_net (+1/-1/0), out of fold."""
+    w, b, oof, alpha = ridge_cv(X, y_fit.astype(float), groups)
+    t1, t2, net = best_interval(oof, y_net)
+    inside = (oof > t1) & (oof <= t2)
+    tgt = oof[inside & y_fit] if (inside & y_fit).any() else oof[y_fit]
+    sd = max(oof[y_fit].std(), 1e-6)
+    h1 = max(0.5 * (np.quantile(tgt, 0.05) - t1), 1e-3 * sd) if np.isfinite(t1) else 0.0
+    h2 = max(0.5 * (t2 - np.quantile(tgt, 0.95)), 1e-3 * sd) if np.isfinite(t2) else 0.0
+    shape = "window" if np.isfinite(t1) and np.isfinite(t2) else "step"
+    info = {"targets": int(y_fit.sum()), "alpha": alpha, "interval": [float(t1), float(t2)], "net": net,
+            "shape": shape, "neurons": 4 if shape == "window" else 2,
+            "oof_recall": float(np.mean(inside[y_fit])), "oof_false": int(np.sum(inside & (y_net < 0)))}
+    return w, b, (t1, h1), (t2, h2), net, info
+
+
+def fit_units(X, y, groups, min_gain):
+    """One unit for the surprises y, or one for each of two clusters of them when that gains more out of fold. A unit
+    is kept if its net gain is at least min_gain and 5% of its targets."""
+    yn = np.where(y, 1, -1)
+    one = unit(X, y, yn, groups)
+    best = [one] if one[4] >= max(min_gain, 0.05 * y.sum()) else []
+    if one[5]["oof_recall"] < 0.9 and y.sum() >= 20:
+        lab = kmeans2(X[y])
+        parts = []
+        for k in (0, 1):
+            yk = np.zeros_like(y)
+            yk[np.flatnonzero(y)[lab == k]] = True
+            if yk.sum() >= 3:
+                parts.append(unit(X, yk, np.where(yk, 1, np.where(y, 0, -1)), groups))
+        parts = [p for p in parts if p[4] >= max(min_gain, 0.05 * p[5]["targets"])]
+        if sum(p[4] for p in parts) > sum(p[4] for p in best) + min_gain:
+            best = parts
+    return best
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("ckpt")
@@ -124,6 +199,8 @@ def main():
     p.add_argument("--fit", type=int, default=200)
     p.add_argument("--rounds", type=int, default=6)
     p.add_argument("--n", type=int, default=2000)
+    p.add_argument("--split", choices=("state", "none"), default="state")
+    p.add_argument("--min_gain", type=int, default=3)
     p.add_argument("--text", type=int, default=200)  # text windows of 256 tokens for e's zeros
     p.add_argument("--out")
     a = p.parse_args()
@@ -172,37 +249,52 @@ def main():
         return r
 
     res["base"] = score("base")
+    n_surprise = None
     for rnd in range(a.rounds):
         _, _, alive = run(G.model, F)
         pa = alive.reshape(-1)
         wd, wa = truth & ~pa, ~truth & pa
+        total = int(wd.sum() + wa.sum())
+        if n_surprise is not None and total > n_surprise - a.min_gain:  # the last round did not really help
+            print(f"  surprises {n_surprise} -> {total}: the last round is undone; stop", flush=True)
+            G.neurons = G.neurons[:kept]
+            G.model = G.build()
+            res["rounds"][-1]["undone"] = True
+            break
+        n_surprise, kept = total, len(G.neurons)
         entry = {"round": rnd, "wrongly_dead": int(wd.sum()), "wrongly_alive": int(wa.sum())}
         print(f"round {rnd}: surprises on the {a.fit} observed boards: {wd.sum()} wrongly dead, {wa.sum()} wrongly "
               f"alive", flush=True)
+        state = F.state.reshape(-1)
+        groups_y = [("plus", wd, 1.0), ("minus", wa, -1.0)]
+        if a.split == "state":
+            groups_y = [(f"{n}-{'alive' if v else 'dead'}", y & (state == v), sg) for n, y, sg in groups_y for v in (0, 1)]
         grew = 0
-        for name, y, sign in (("plus", wd, 1.0), ("minus", wa, -1.0)):
+        for name, y, sign in groups_y:
             if y.sum() < 3:
                 continue
-            w, b, oof, alpha = ridge_cv(X, y.astype(float), groups)
-            t = best_threshold(oof, y)
-            if not np.isfinite(t):
-                continue
-            q = np.quantile(oof[y], 0.05)
-            half = 0.5 * (q - t) if q > t else 0.05 * oof[y].std()
-            lo, hi = t - half, t + half
-            w_z = torch.tensor(w, dtype=torch.float32) + b * w_e.float().cpu()
-            G.add(w_z, w_e.float().cpu(), lo, hi, sign, u)
-            entry[name] = {"targets": int(y.sum()), "alpha": alpha, "threshold": t, "edges": [lo, hi],
-                           "oof_recall": float(np.mean(oof[y] > t)), "oof_false": int(np.sum(oof[~y] > t))}
-            print(f"  grew 2 neurons for the {int(y.sum())} wrongly {'dead' if sign > 0 else 'alive'} cells "
-                  f"(ridge {alpha:g}, out-of-fold recall {entry[name]['oof_recall']:.3f}, false "
-                  f"{entry[name]['oof_false']}), step edges {lo:.3f}..{hi:.3f}", flush=True)
-            grew += 1
+            units = fit_units(X, y, groups, a.min_gain)
+            for k, (w, b, t1, t2, net, info) in enumerate(units):
+                w_z = torch.tensor(w, dtype=torch.float32) + b * w_e.float().cpu()
+                w_e_c = w_e.float().cpu()
+                if np.isfinite(t1[0]):
+                    G.add(w_z, w_e_c, t1[0] - t1[1], t1[0] + t1[1], sign, u)
+                if np.isfinite(t2[0]):  # the upper edge of a window, or the only edge of a falling step
+                    if np.isfinite(t1[0]):
+                        G.add(w_z, w_e_c, t2[0] - t2[1], t2[0] + t2[1], -sign, u)
+                    else:
+                        G.add(-w_z, w_e_c, -t2[0] - t2[1], -t2[0] + t2[1], sign, u)
+                entry[f"{name}-{k}"] = info
+                print(f"  grew {info['neurons']} neurons for {info['targets']} of the {int(y.sum())} {name} surprises "
+                      f"({info['shape']} {t1[0]:.3f}..{t2[0]:.3f}, out-of-fold recall {info['oof_recall']:.3f}, "
+                      f"false {info['oof_false']}, net {net})", flush=True)
+                grew += 1
         res["rounds"].append(entry)
         if not grew:
             print("  nothing left to gain: stop", flush=True)
             break
         entry["score"] = score(f"after round {rnd}")
+    res["final"] = score("final")
     if a.out:
         G.save(a.out, f"grown for {a.rule} from {a.fit} boards of it, block {a.block}, c {a.c}")
         Path(a.out).with_suffix(".json").write_text(json.dumps(res))
