@@ -29,7 +29,7 @@
 | `pinwheel/neurons.py` | Task-specific FFN neurons (Leng & Xiong 2024): attribution sum of dL/dω·ω per SwiGLU channel, top-k% selection, deactivation, Jaccard overlap |
 | `pinwheel/probe.py` | Linear probes with early stopping and probe directions for interventions (Nanda, Lee & Wattenberg 2023) |
 | `pinwheel/crosscoder.py` | Sparse acausal crosscoders, L1-of-norms (Lindsey et al. 2024) or BatchTopK, with relative decoder norm, decoder cosine and Latent Scaling for model diffing (Minder et al. 2025) |
-| `pinwheel/interp/` | What the interpretability scripts share: hooks at the residual stream, the heads' outputs and the MLP neurons that read, set or add to activations inside a `with` block (mean head outputs for mean-ablation, steering, path patching through attention with `Paths`, attention weights under causal or prefix-LM masks); checkpoint loading, same-length prompts, AUROC, Cohen's d, a cluster bootstrap; each game's prompt layout and labels; the capacity maps' Fisher code |
+| `pinwheel/interp/` | What the interpretability scripts share: hooks at the residual stream, the heads' outputs and the MLP neurons that read, set or add to activations inside a `with` block (mean head outputs for mean-ablation, steering, path patching through attention with `Paths`, attention weights under causal or prefix-LM masks); checkpoint loading, same-length prompts, AUROC, Cohen's d, a cluster bootstrap; each game's prompt layout and labels; the capacity maps' Fisher code; scoring a hand-changed model (`skill.py`, stage 14) |
 
 ## Scripts (`scripts/`)
 
@@ -65,6 +65,16 @@
 | `scripts/task_neurons.py` | Task-specific FFN neurons of a multi-task checkpoint: overlap, depth, and deactivation against random controls |
 | `scripts/othello_probe.py` | Per-layer linear probes for Othello board state and legal moves at the answer position, with controls, and probe-direction interventions |
 | `scripts/crosscoder_diff.py` | Crosscoder model diff of two checkpoints on language and game tokens (BatchTopK by default, Latent Scaling of one-model latents, self-diff control) |
+| `scripts/delta_compact.py` / `scripts/delta_spectrum.py` | Stage 14a/14g: how compact a fine-tuned skill delta is (scaling, SVD, sparsity) and how many directions it uses per matrix |
+| `scripts/mirror_data.py` / `scripts/mirror_edit.py` | Stage 14b: Othello with mirrored answer coordinates, and the hand edit of the output layers |
+| `scripts/hrule_data.py` / `scripts/hrule_edit.py` | Stage 14d/14f: Othello under a changed legality rule (row, column, two-line, three-line), and edits scored against it (`--no_edit` scores a checkpoint as it is) |
+| `scripts/count_plant.py` | Stage 14h–14k: a hand-written counting circuit (linear probes of each line + a threshold) run with hooks |
+| `scripts/plant_distill_data.py` / `scripts/distill_diag.py` | Stage 14j/14m: distilling the planted circuit's answers into the weights, and its diagnosis |
+| `scripts/bus_test.py` | Stage 14l: veto (−u) and enable (+u) writes on one empty cell's token, no probe |
+| `scripts/compile_plant.py` + `scripts/plant_games.py` | Stage 14l–15: compile a rule into added SwiGLU neurons (optionally in an inserted block) of a prefix-LM checkpoint; `--auto` finds the block and strengths from the games; Othello and Minesweeper through one game interface |
+| `scripts/offtarget.py` | Stage 14o: per-token KL and changed answers of an edited checkpoint on text and the other games' dev sets |
+| `scripts/rule_play.py` / `scripts/mines_rule.py` | Stage 14s/15: held-out positions and whole games under a changed rule (Othello, Minesweeper) |
+| `scripts/observe_bus.py` | Stage 14u: exact split of the legality bus entering a block into every head's and MLP neuron's share |
 | `scripts/stage2_preflight.py` | Stage 2 batch-size sweep and WSD confirmation runner |
 | `scripts/muon.sh` | Stage 2e 300M-token AdamW reference and Muon LR sweep |
 
