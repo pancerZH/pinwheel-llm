@@ -73,6 +73,8 @@
 | `scripts/plant_distill_data.py` / `scripts/distill_diag.py` | Stage 14j/14m: distilling the planted circuit's answers into the weights, and its diagnosis |
 | `scripts/bus_test.py` | Stage 14l: veto (−u) and enable (+u) writes on one empty cell's token, no probe |
 | `scripts/compile_plant.py` + `scripts/plant_games.py` | Stage 14l–15: compile a rule into added SwiGLU neurons (optionally in an inserted block) of a prefix-LM checkpoint; `--auto` finds the block and strengths from the games; Othello and Minesweeper through one game interface |
+| `scripts/grow_plant.py` | Stage 16a: grows a compiled rule's units (cell veto, per-line steps, row-label veto) only when they raise out-of-fold accuracy or mass on the fit games; `--save_state` / `--resume` continue the fit from sufficient statistics on new games |
+| `scripts/grow_16b.py` | Stage 16b: a binary veto with neutral cells, each unit single- or cross-layer by out-of-fold accuracy, units saved whole with the base's bus direction, and prune-grow-prune when the rule changes (`--rule normal` returns to the standard rule); tested by `tests/test_grow_16b.py` |
 | `scripts/offtarget.py` | Stage 14o: per-token KL and changed answers of an edited checkpoint on text and the other games' dev sets |
 | `scripts/rule_play.py` / `scripts/mines_rule.py` | Stage 14s/15: held-out positions and whole games under a changed rule (Othello, Minesweeper) |
 | `scripts/life_data.py` / `scripts/life_eval.py` | Stage 17a: Game of Life SFT sets (the next generation, exact by simulation), and one-step accuracy with the 18-entry (state, live neighbours) error table, rollouts on the model's own output and gliders |
