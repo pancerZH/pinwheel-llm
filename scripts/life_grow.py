@@ -27,13 +27,14 @@ last fifth by default: every readout and threshold comes from the others; whole 
 counts too); it stops when a round keeps none (early stopping on observations alone). e is a ridge readout (no
 intercept: the projections have none) of "an answer position that predicts a cell", fitted to 1 there and 0 on every
 other token of Life sequences and of text (the cells weigh half, the other Life tokens and text a quarter each), so
-the step is near 0 away from the cells. Every readout is also fitted to --neg_y (-1: a margin under the windows) on
---text_neg text tokens and to 0 on as many other tokens of the Life sequences (weighing --neg_share of the fit), for a
-model that still speaks (fitted to 0, text tokens fell into the windows: bpb +0.04 for B3/S2) and an answer that keeps
-its format. With --neutral (the default) a readout is fitted and scored without the cells the model already answers
-right in its write's direction (alive for a write toward alive): pushing them further breaks nothing, and leaving them
-out lets a band of a count be a step (live cells with 2 neighbours die in Day & Night: a step below 3, the cells with
-0 or 1 already answered dead).
+the step is near 0 away from the cells. Every readout is also fitted on --text_neg text tokens and as many other
+tokens of the Life sequences (fitted to 0), with the loosest of --tries text constraints (its weight in the fit, and
+what the text is fitted to: below 0 leaves a margin under the windows) whose units fire on held-out text under
+--text_budget: a narrow window high above 0 needs none and loses readout precision to one (HighLife 99.0% boards with
+the loosest, 98.0% with the strictest), a wide low one leaks on text without it (B3/S2 bpb +0.04). With --neutral (the
+default) a readout is fitted and scored without the cells the model already answers right in its write's direction
+(alive for a write toward alive): pushing them further breaks nothing, and leaving them out lets a band of a count be
+a step (live cells with 2 neighbours die in Day & Night: a step below 3, the cells with 0 or 1 already answered dead).
 u is the mean residual leaving block B at cells the model answers alive minus dead, on old-world boards. The step is
 compile_plant's rise: (silu(k (z - lo c)) - silu(k (z - hi c))) / (k (hi - lo)), times e, for z = x w, with c = x w_c
 a direction near 1 everywhere and steadiest at the cells (sd about 1% there, where e varies 5%: a narrow window
@@ -235,8 +236,11 @@ def main():
     p.add_argument("--text", type=int, default=1000)  # text windows of 256 tokens: e's zeros, and the readouts'
     p.add_argument("--text_neg", type=int, default=20000)  # text tokens, and as many other Life tokens, that every
     # readout is also fitted to 0 on (a write at the answer's other positions broke its format)
-    p.add_argument("--neg_share", type=float, default=0.1)  # the weight of those tokens in each readout's fit
-    p.add_argument("--neg_y", type=float, default=-1.0)  # what the text is fitted to (below 0: a margin under the windows)
+    # the text constraints tried per readout, loosest first: the weight of those tokens in its fit, what text is fitted
+    # to (below 0: a margin under the windows); the first whose units fire on held-out text under --text_budget (full
+    # writes per token) is kept, else the last
+    p.add_argument("--tries", default="0.05:0,0.1:-1")
+    p.add_argument("--text_budget", type=float, default=5e-5)
     p.add_argument("--neg_y_life", type=float, default=0.0)  # what the other Life tokens are fitted to
     p.add_argument("--neutral", type=int, default=1)  # leave out the cells a write could only push further the right way
     p.add_argument("--out")
@@ -281,7 +285,9 @@ def main():
     gen = torch.Generator().manual_seed(0)
     XTf = XT.reshape(-1, XT.size(-1))
     XO = XF[:nf][~is_t[:nf]]  # the other tokens of the Life sequences fitted on
-    XTn = XTf[torch.randperm(len(XTf), generator=gen)[: a.text_neg]]
+    perm = torch.randperm(len(XTf), generator=gen)
+    XTn = XTf[perm[: a.text_neg]]
+    XTh = XTf[perm[a.text_neg : a.text_neg + 50_000]].numpy().astype(np.float64)  # held-out text: what a unit fires on
     XOn = XO[torch.randperm(len(XO), generator=gen)[: a.text_neg]]
     Xcell = XF[:ne, pos].reshape(-1, XF.size(-1))
     wt_c = torch.cat([torch.full((len(Xcell),), 0.95 / len(Xcell)), torch.full((len(XOn),), 0.025 / len(XOn)),
@@ -292,7 +298,12 @@ def main():
           f"0.1% {cT.quantile(0.001):.3f}", flush=True)
 
     Xn = torch.cat([XTn, XOn]).numpy().astype(np.float64)  # every readout is also fitted to these:
-    y_n = np.concatenate([np.full(len(XTn), a.neg_y), np.full(len(XOn), a.neg_y_life)])  # text, other Life
+    cTh, eTh = XTh @ w_c.numpy().astype(np.float64), np.abs(XTh @ w_e.cpu().numpy())
+    tries = [tuple(map(float, t.split(":"))) for t in a.tries.split(",")]
+
+    def text_fire(w, t1, t2):  # the unit's write on held-out text, in full writes per token
+        r = (XTh @ w) / cTh
+        return float(np.mean(eTh * ((r > t1) & (r <= t2))))
     X = XF[:nf, pos].reshape(-1, XF.size(-1)).numpy().astype(np.float64)  # the targets' features, fixed across rounds
     cX = X @ w_c.numpy().astype(np.float64)  # the comparator at each of them
     groups = np.repeat(np.arange(nf), life.SIZE**2)
@@ -337,8 +348,14 @@ def main():
             keep = slice(None)
             if a.neutral:  # cells the model already answers right in the write's direction: a push there breaks nothing
                 keep = ~((pa & truth) if sign > 0 else (~pa & ~truth))
-            for k, unit_ in enumerate(fit_units(X[keep], y[keep], groups[keep], a.min_gain, (Xn, a.neg_share, y_n),
-                                              cX[keep])):
+            for ti, (share, ny) in enumerate(tries):  # the loosest text constraint whose units stay quiet on text
+                y_n = np.concatenate([np.full(len(XTn), ny), np.full(len(XOn), a.neg_y_life)])  # text, other Life
+                units = fit_units(X[keep], y[keep], groups[keep], a.min_gain, (Xn, share, y_n), cX[keep])
+                for u_ in units:
+                    u_[5]["text_fire"], u_[5]["text_constraint"] = text_fire(u_[0], u_[2][0], u_[3][0]), [share, ny]
+                if all(u_[5]["text_fire"] <= a.text_budget for u_ in units):
+                    break
+            for k, unit_ in enumerate(units):
                 cands.append((f"{name}-{k}", int(y.sum()), sign, unit_))
         grew = 0
         for name, n_y, sign, (w, b, t1, t2, net, info) in sorted(cands, key=lambda c: -c[3][4]):
@@ -357,7 +374,8 @@ def main():
             info["kept"] = nf == a.fit or v <= val - max(1, 0.01 * val)
             what = (f"{info['neurons']} neurons for {info['targets']} of the {n_y} {name.rsplit('-', 1)[0]} surprises "
                     f"({info['shape']} {t1[0]:.3f}..{t2[0]:.3f}, out-of-fold recall {info['oof_recall']:.3f}, false "
-                    f"{info['oof_false']}, net {net}; held-out boards wrong {val} -> {v})")
+                    f"{info['oof_false']}, net {net}; text {info['text_fire']:.1e} at {info['text_constraint']}; held-out boards wrong "
+                    f"{val} -> {v})")
             if info["kept"]:
                 val, grew = v, grew + 1
                 print(f"  grew {what}", flush=True)
