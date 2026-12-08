@@ -124,11 +124,11 @@ def table(B, cell_right):
     return t
 
 
-def ridge_cv(X, y, groups, alphas=(1e-4, 1e-3, 1e-2, 1e-1, 1), Xn=None, neg_share=0.2):
+def ridge_cv(X, y, groups, alphas=(1e-4, 1e-3, 1e-2, 1e-1, 1), Xn=None, neg_share=0.2, intercept=True):
     """Ridge readout of y (0/1) from X (rows RMS-normalized by the caller), the two classes weighted equally (the
     targets are rare: a fraction of a percent of the cells), ridge strength by 5-fold cross-validation over boards on
     the net gain of the best threshold. Xn: rows fitted to 0 in every fold (other tokens the readout must stay low on,
-    such as text), weighing neg_share of the total. Returns (w, b, out-of-fold scores with the chosen strength,
+    such as text), weighing neg_share of the total. intercept=False: no intercept (b = 0). Returns (w, b, out-of-fold scores with the chosen strength,
     strength)."""
     folds = groups % 5
     wt = np.where(y > 0, 0.5 / max(y.sum(), 1), 0.5 / max((1 - y).sum(), 1))
@@ -139,7 +139,7 @@ def ridge_cv(X, y, groups, alphas=(1e-4, 1e-3, 1e-2, 1e-1, 1), Xn=None, neg_shar
             wf = wf / wf.sum() * (1 - neg_share)
             Xf, yf = np.concatenate([Xf, Xn]), np.concatenate([yf, np.zeros(len(Xn))])
             wf = np.concatenate([wf, np.full(len(Xn), neg_share / len(Xn))])
-        return _ridge(Xf, yf, wf, a)
+        return _ridge(Xf, yf, wf, a, intercept)
 
     best = None
     for a in alphas:
@@ -156,8 +156,10 @@ def ridge_cv(X, y, groups, alphas=(1e-4, 1e-3, 1e-2, 1e-1, 1), Xn=None, neg_shar
     return w, b, best[2], best[1]
 
 
-def _ridge(X, y, wt, alpha):
+def _ridge(X, y, wt, alpha, intercept=True):
     wt = wt / wt.sum()
+    if not intercept:
+        return np.linalg.solve(X.T @ (X * wt[:, None]) + alpha * np.eye(X.shape[1]), X.T @ (wt * y)), 0.0
     mu, ym = wt @ X, wt @ y
     Xc = X - mu
     w = np.linalg.solve(Xc.T @ (Xc * wt[:, None]) + alpha * np.eye(X.shape[1]), Xc.T @ (wt * (y - ym)))
