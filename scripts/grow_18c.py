@@ -1,26 +1,29 @@
-"""Stage 18c (v2): Unified surprise-driven signed SwiGLU growth with zero old-rule peeking.
+"""Stage 18c (v3): Unified bidirectional-surprise signed SwiGLU growth with curiosity probing.
 
-Unifies subtraction rules (h, v, two, three), addition rules (adj), and full-swap rules (anti)
-under ONE interaction loop and ONE jointly trained signed SwiGLU unit in the fixed 10-layer model
-(n_layer unchanged), with:
+Unifies subtraction (h, v, two, three), pure addition (adj), mixed subtract+add (two_adj, three_adj),
+and full-swap (anti) rules under ONE interaction loop and ONE jointly trained signed SwiGLU unit
+inside the fixed 10-layer model (n_layer unchanged), with:
   - ZERO peeking at old-rule legality (no G.favoured in labeling or loss; no --keep_normal)
   - ZERO hardcoded sign phases / ordering (no --signs enable_veto vs veto_enable)
   - ZERO post-hoc OOF stability hack (no --stable; pure 5-fold OOF referee pass rate selects block & (c_neg, c_pos))
 
-Key v2 structural principles (Fix A):
-  1. Unsolvable boards (where K backtrack tries found no passing move) only record the model's
-     actual greedy rejected move(s) in `neg_only`, preventing deep backtrack probes on dead-end
-     boards from drowning out tight boundaries (e.g. Othello `three`).
-  2. Single jointly trained signed unit `f(x) = f_+(x) - f_-(x)` with `f_+, f_- in [0, 1]` inside
-     the SAME block and SAME training pass, writing `(+c_pos * f_+(x) - c_neg * f_-(x)) * u`.
-     OOF scans `(c_neg, c_pos)` and automatically prunes any unused half (`c_pos == 0` or
-     `c_neg == 0`) down to 0 neurons — capturing the physical asymmetry between gentle `+u`
-     enabling (~1) and strong `-u` vetoing (~3-6) without splitting into two stages.
-
-Usage:
-  .venv/bin/python scripts/grow_18c.py ckpt/11d-quint-bidir-canon-120k.pt \\
-      --rule adj --fit_start 0 --fit_games 10 --items runs/othello18/pass-fit-s0.json \\
-      --out runs/othello18c/v2-adj-s0.pt
+Bidirectional Surprise + Minimal Intervention (v3):
+  1. Negative Surprise (boards where base greedy move m_0 failed):
+     Backtrack up to K tries until one move passes (0 retries on passing boards). Push accepted
+     move(s) above rejected moves with `m_0` (the actual greedy failure) carrying 50% of the board's
+     pair weight; dead-end boards keep ONLY actual greedy rejected moves with full unit margin 1.0.
+  2. Positive Surprise / Curiosity Probing (--curiosity K_cur, default 4, on passing boards):
+     Using ONLY the base model's own probabilities `p_base` (no old-rule oracle!), sample up to
+     K_cur empty cells where `p_base(c) < 1e-3` (cells the base thinks are impossible) and ask the
+     1-bit referee:
+       - referee == 1 (Positive Surprise!): push `f(c) >= +1.0` so the model learns the rule itself
+         on ordinary boards, not just a pass-board fallback!
+       - referee == 0 (Confirmed Illegal): apply `ReLU(f(c))^2 + 0.1 * f(c)^2` (forbid lifting
+         illegal cells without suppressing unprobed new-legal cells).
+  3. Original-Move Preservation: pin accepted base move `m_0` on passing boards via `f(m_0)^2`
+     (do not swap among original legal moves).
+  4. Jointly trained `f(x) = f_+(x) - f_-(x)` (`f_+, f_- in [0, 1]`) with independent OOF-selected
+     `(c_neg, c_pos)` and automatic zero-half pruning.
 """
 
 import argparse
@@ -55,13 +58,12 @@ from grow_16c2 import (  # noqa: E402
     unit_neurons,
 )
 from grow_plant import game_slice  # noqa: E402
-from plant_games import GAMES  # noqa: E402
+from plant_games import GAMES, cell_scores  # noqa: E402
 
 torch.set_num_threads(4)
 
 C_NEG_GRID = (0.0, 1.0, 2.0, 3.0, 4.0, 6.0)
 C_POS_GRID = (0.0, 0.5, 1.0, 1.5, 2.0)
-# Coarse seed grid covering pure veto, pure enable, and asymmetric swap pairs (14 points)
 C_PAIR_COARSE = (
     (1.0, 0.0), (2.0, 0.0), (3.0, 0.0), (4.0, 0.0), (6.0, 0.0),
     (0.0, 0.5), (0.0, 1.0), (0.0, 1.5), (0.0, 2.0),
@@ -82,19 +84,56 @@ def stratified_game_folds(G, items, n_folds=5):
     return folds, len(gids)
 
 
-def build_experience_tensors(n_all, n_cells, empty_all, base_mv0, base_ok0, pool, greedy_neg=None):
-    """Organize pure 1-bit referee experience into vectorized training/validation structures.
+@torch.no_grad()
+def curiosity_probe_pool(model, xp, sts, empty_all, base_ok0, ans, G, rule, K_cur=4, p_thresh=1e-3, seed=0):
+    """On passing boards (`base_ok0`), probe up to K_cur low-probability empty cells (`p_base < p_thresh`).
 
-    Uses ZERO old-rule legality information:
-      - No-Surprise anchors: positions where base's own greedy move `base_mv0[i]` passed (`base_ok0[i]`)
-        and landed on an empty cell.
-      - Surprise boards with >=1 accepted retry move: all contrastive pairs `(p, n)` where `p` passed
-        and `n` failed (including non-empty cells encoded as -1 where f == 0).
-      - Surprise boards with 0 accepted moves (dead-end within K retries): ONLY record actual greedy
-        rejected moves (`greedy_neg[i]`, or `base_mv0[i]` if not passed), ignoring deep backtrack junk!
+    Uses ONLY the base model's own probability distribution (zero old-rule peeking!).
+    Returns {(board_i, cell_c): accepted_bool}.
+    """
+    if K_cur <= 0:
+        return {}
+    lp, _ = cell_scores(model, xp, *ans)
+    probs = lp.exp().cpu()
+    gen = torch.Generator().manual_seed(seed)
+    probe_b, probe_c = [], []
+    for i in range(len(xp)):
+        if not bool(base_ok0[i]):
+            continue
+        cand = (empty_all[i] & (probs[i] < p_thresh)).nonzero(as_tuple=False)[:, 0]
+        if len(cand) == 0:
+            continue
+        if len(cand) > K_cur:
+            perm = torch.randperm(len(cand), generator=gen)[:K_cur]
+            cand = cand[perm]
+        for c in cand.tolist():
+            probe_b.append(i)
+            probe_c.append(c)
+    if not probe_b:
+        return {}
+    sts_p = [sts[i] for i in probe_b]
+    mv_p = torch.tensor(probe_c, dtype=torch.long)
+    ok_p = referee(G, sts_p, mv_p, rule)
+    return {(b, c): bool(o) for b, c, o in zip(probe_b, probe_c, ok_p.tolist())}
+
+
+def build_experience_tensors(
+    n_all, n_cells, empty_all, base_mv0, base_ok0, pool, greedy_neg=None, curiosity_pool=None,
+):
+    """Organize pure 1-bit referee experience (negative surprise + positive curiosity surprise + anchors).
+
+    Zero old-rule peeking:
+      - `anc_pos/anc_mv`: base accepted moves m_0 (pin to 0 so original moves don't swap).
+      - `pos_surp_b/c`: curiosity probes accepted on passing boards despite p_base < 1e-3 -> push f >= +1.
+      - `ill_b/c`: curiosity probes rejected on passing boards -> forbid lifting (ReLU(f)^2 + 0.1*f^2).
+      - `pair_b/p/n/w`: surprise contrastive pairs, with actual greedy failure `m_0` carrying 50% of
+        each board's pair weight so deep retries cannot dilute hard on-policy negatives.
+      - `negonly_b/n`: dead-end surprise boards keep ONLY actual greedy rejected moves.
     """
     anc_pos, anc_mv = [], []
-    pair_b, pair_p, pair_n = [], [], []
+    pos_surp_b, pos_surp_c = [], []
+    ill_b, ill_c = [], []
+    pair_b, pair_p, pair_n, pair_w = [], [], [], []
     negonly_b, negonly_n = [], []
 
     by_board_pos = [[] for _ in range(n_all)]
@@ -108,16 +147,27 @@ def build_experience_tensors(n_all, n_cells, empty_all, base_mv0, base_ok0, pool
             if c_eff not in by_board_neg[i]:
                 by_board_neg[i].append(c_eff)
 
-    gneg_by_b = [[] for _ in range(n_all)]
+    gneg_by_b = [set() for _ in range(n_all)]
     if greedy_neg is not None:
         for (i, c) in greedy_neg:
-            if 0 <= c < n_cells and bool(empty_all[i, c]) and c not in gneg_by_b[i]:
-                gneg_by_b[i].append(c)
+            c_eff = c if (0 <= c < n_cells and bool(empty_all[i, c])) else -1
+            gneg_by_b[i].add(c_eff)
     else:
         for i in range(n_all):
             m0 = int(base_mv0[i])
-            if (not bool(base_ok0[i])) and 0 <= m0 < n_cells and bool(empty_all[i, m0]):
-                gneg_by_b[i].append(m0)
+            if not bool(base_ok0[i]):
+                c_eff = m0 if (0 <= m0 < n_cells and bool(empty_all[i, m0])) else -1
+                gneg_by_b[i].add(c_eff)
+
+    if curiosity_pool:
+        for (i, c), ok in curiosity_pool.items():
+            if 0 <= c < n_cells and bool(empty_all[i, c]):
+                if ok:
+                    pos_surp_b.append(i)
+                    pos_surp_c.append(c)
+                else:
+                    ill_b.append(i)
+                    ill_c.append(c)
 
     for i in range(n_all):
         m0 = int(base_mv0[i])
@@ -129,28 +179,47 @@ def build_experience_tensors(n_all, n_cells, empty_all, base_mv0, base_ok0, pool
                     pair_b.append(i)
                     pair_p.append(m0)
                     pair_n.append(n_c)
+                    pair_w.append(1.0)
         else:
             ps = sorted(set(by_board_pos[i]))
             ns = by_board_neg[i]
             if ps and ns:
+                gset = gneg_by_b[i]
+                g_ns = [n_c for n_c in ns if n_c in gset]
+                o_ns = [n_c for n_c in ns if n_c not in gset]
+                # Give actual greedy failures 50% of this board's pair weight (100% if no other retries)
                 for p_c in ps:
-                    for n_c in ns:
-                        if p_c != n_c:
-                            pair_b.append(i)
-                            pair_p.append(p_c)
-                            pair_n.append(n_c)
-            elif gneg_by_b[i]:
-                # Dead-end surprise board: keep ONLY actual greedy rejected move(s), not deep retry probes!
-                for n_c in gneg_by_b[i]:
-                    negonly_b.append(i)
-                    negonly_n.append(n_c)
+                    if g_ns and o_ns:
+                        wg = 0.5 / (len(ps) * len(g_ns))
+                        wo = 0.5 / (len(ps) * len(o_ns))
+                        for n_c in g_ns:
+                            if p_c != n_c:
+                                pair_b.append(i); pair_p.append(p_c); pair_n.append(n_c); pair_w.append(wg)
+                        for n_c in o_ns:
+                            if p_c != n_c:
+                                pair_b.append(i); pair_p.append(p_c); pair_n.append(n_c); pair_w.append(wo)
+                    else:
+                        w_eq = 1.0 / (len(ps) * len(ns))
+                        for n_c in ns:
+                            if p_c != n_c:
+                                pair_b.append(i); pair_p.append(p_c); pair_n.append(n_c); pair_w.append(w_eq)
+            else:
+                for n_c in sorted(gneg_by_b[i]):
+                    if n_c >= 0:
+                        negonly_b.append(i)
+                        negonly_n.append(n_c)
 
     return {
         "anc_pos": torch.tensor(anc_pos, dtype=torch.long),
         "anc_mv": torch.tensor(anc_mv, dtype=torch.long),
+        "pos_surp_b": torch.tensor(pos_surp_b, dtype=torch.long),
+        "pos_surp_c": torch.tensor(pos_surp_c, dtype=torch.long),
+        "ill_b": torch.tensor(ill_b, dtype=torch.long),
+        "ill_c": torch.tensor(ill_c, dtype=torch.long),
         "pair_b": torch.tensor(pair_b, dtype=torch.long),
         "pair_p": torch.tensor(pair_p, dtype=torch.long),
         "pair_n": torch.tensor(pair_n, dtype=torch.long),
+        "pair_w": torch.tensor(pair_w, dtype=torch.float32),
         "negonly_b": torch.tensor(negonly_b, dtype=torch.long),
         "negonly_n": torch.tensor(negonly_n, dtype=torch.long),
     }
@@ -167,12 +236,12 @@ def _eval_ramps(Xn_flat, e_flat, W_g, t_lo, log_w, alpha, bias0, k_r):
 
 
 def compute_unified_loss(fp_grid, fn_grid, empty_gpu, exp_gpu, board_mask, beta=6.0, lam_quiet=1.0):
-    """Unified Surprise + No-Surprise Minimal-Intervention + [0,1] Range loss on f = f_+ - f_-."""
+    """Unified Bidirectional-Surprise + Original-Move & Confirmed-Illegal Constraints + [0,1] Bounds."""
     f_grid = fp_grid - fn_grid
     loss_surp = f_grid.new_zeros(())
     n_surp_terms = 0
 
-    # 1a. Pairwise surprise separation: f(p) - f(n) >= 1.0 (with f(non_empty) == 0 identically)
+    # 1a. Negative-surprise contrastive pairs (m_0 carries 50% of board weight)
     pb = exp_gpu["pair_b"]
     if len(pb) > 0:
         pm = board_mask[pb]
@@ -180,28 +249,43 @@ def compute_unified_loss(fp_grid, fn_grid, empty_gpu, exp_gpu, board_mask, beta=
             b_sel = pb[pm]
             p_sel = exp_gpu["pair_p"][pm]
             n_sel = exp_gpu["pair_n"][pm]
+            w_sel = exp_gpu["pair_w"][pm]
             fp = f_grid[b_sel, p_sel]
             fn = torch.where(n_sel >= 0, f_grid[b_sel, n_sel.clamp(min=0)], torch.zeros_like(fp))
-            raw = F.softplus(beta * (1.0 - (fp - fn))) / beta
+            raw = (F.softplus(beta * (1.0 - (fp - fn))) / beta) * w_sel
             uniq_b, inv = torch.unique(b_sel, return_inverse=True)
             sums = torch.zeros(len(uniq_b), device=f_grid.device).scatter_add_(0, inv, raw)
-            cnts = torch.zeros(len(uniq_b), device=f_grid.device).scatter_add_(0, inv, torch.ones_like(raw))
-            loss_surp = loss_surp + (sums / cnts.clamp(min=1)).mean()
+            wsums = torch.zeros(len(uniq_b), device=f_grid.device).scatter_add_(0, inv, w_sel)
+            loss_surp = loss_surp + (sums / wsums.clamp(min=1e-6)).mean()
             n_surp_terms += 1
 
-    # 1b. Dead-end surprise boards (actual greedy rejected moves only): push negative (f <= -0.5)
+    # 1b. Dead-end negative-surprise boards (actual greedy rejected moves only, full unit margin 1.0)
     nb = exp_gpu["negonly_b"]
     if len(nb) > 0:
         nm = board_mask[nb]
         if nm.any():
             fn_only = f_grid[nb[nm], exp_gpu["negonly_n"][nm]]
-            l_no = (F.softplus(beta * (0.5 + fn_only)) / beta).mean()
+            l_no = (F.softplus(beta * (1.0 + fn_only)) / beta).mean()
             loss_surp = loss_surp + (0.5 * l_no if n_surp_terms > 0 else l_no)
             n_surp_terms += 1
 
-    # 2. No-Surprise minimal-intervention law on anchor boards (where base greedy move already passed)
+    # 1c. Positive-surprise curiosity probes on passing boards (low p_base cell ACCEPTED by referee!)
+    psb = exp_gpu["pos_surp_b"]
+    if len(psb) > 0:
+        psm = board_mask[psb]
+        if psm.any():
+            f_ps = f_grid[psb[psm], exp_gpu["pos_surp_c"][psm]]
+            l_ps = (F.softplus(beta * (1.0 - f_ps)) / beta).mean()
+            loss_surp = loss_surp + l_ps
+            n_surp_terms += 1
+
+    # 2. Exact two minimal-intervention constraints on passing boards:
+    #    (i) Pin accepted original move m_0 to 0 (do not swap among original legal moves)
+    #   (ii) Confirmed-illegal probed cells must not be lifted (ReLU(f)^2 + gentle 0.1*f^2)
+    #   Fallback when curiosity=0: gentle all-empty-cell silence as in v2.
     loss_quiet = f_grid.new_zeros(())
     ap = exp_gpu["anc_pos"]
+    has_curiosity_data = (len(exp_gpu["ill_b"]) > 0) or (len(exp_gpu["pos_surp_b"]) > 0)
     if len(ap) > 0:
         am = board_mask[ap]
         if am.any():
@@ -209,14 +293,24 @@ def compute_unified_loss(fp_grid, fn_grid, empty_gpu, exp_gpu, board_mask, beta=
             amv = exp_gpu["anc_mv"][am]
             f_anc = f_grid[ab]
             f_m0 = f_anc[torch.arange(len(ab), device=f_grid.device), amv]
-            em = empty_gpu[ab].float()
-            f_sq = (f_anc * em).square()
             l_m0 = f_m0.square().mean()
-            l_mean = (f_sq.sum(-1) / em.sum(-1).clamp(min=1)).mean()
-            l_max_pos = (F.relu(f_anc) * em).square().max(-1).values.mean()
-            loss_quiet = 0.5 * l_m0 + 0.5 * l_mean + 0.5 * l_max_pos
+            if has_curiosity_data:
+                loss_quiet = loss_quiet + l_m0
+            else:
+                em = empty_gpu[ab].float()
+                f_sq = (f_anc * em).square()
+                l_mean = (f_sq.sum(-1) / em.sum(-1).clamp(min=1)).mean()
+                l_max_pos = (F.relu(f_anc) * em).square().max(-1).values.mean()
+                loss_quiet = loss_quiet + (0.5 * l_m0 + 0.5 * l_mean + 0.5 * l_max_pos)
 
-    # 3. Clean [0, 1] bounds on BOTH halves f_+ and f_- + tiny disentangling L2 so halves don't cancel
+    ib = exp_gpu["ill_b"]
+    if len(ib) > 0:
+        im = board_mask[ib]
+        if im.any():
+            f_ill = f_grid[ib[im], exp_gpu["ill_c"][im]]
+            loss_quiet = loss_quiet + (F.relu(f_ill).square().mean() + 0.1 * f_ill.square().mean())
+
+    # 3. Clean [0, 1] bounds on BOTH halves f_+ and f_- + tiny disentangling L2
     act_emp = empty_gpu & board_mask[:, None]
     if act_emp.any():
         ep = fp_grid[act_emp]
@@ -237,11 +331,8 @@ def fit_signed_from_ctx(
     ctx, empty_all, exp, fold_all, M=8, wds=(0.2, 0.5, 1.0),
     max_steps=300, eval_every=50, beta=6.0, k_r=4.0, lam_quiet=1.0,
 ):
-    """Jointly fit positive half f_+ in [0,1] (M ramps) and negative half f_- in [0,1] (M ramps) in one pass.
-
-    Returns 5 leak-free outer-fold `(g_pos, u_pos, g_neg, u_neg)` tuples plus full-data compiled weights.
-    """
-    if len(exp["pair_b"]) == 0 and len(exp["negonly_b"]) == 0:
+    """Jointly fit positive half f_+ in [0,1] (M ramps) and negative half f_- in [0,1] (M ramps) in one pass."""
+    if len(exp["pair_b"]) == 0 and len(exp["negonly_b"]) == 0 and len(exp["pos_surp_b"]) == 0:
         return None
     X_site = ctx["X_s_site"].cuda().float()
     N, C, D = X_site.shape
@@ -294,7 +385,6 @@ def fit_signed_from_ctx(
             opt.step()
         return p_pos, p_neg
 
-    # Inner 5-fold OOF selection of (wd, step) strictly minimizing OOF validation loss
     best_cfg = None
     for wd in wds:
         step_losses = {s: 0.0 for s in range(eval_every, max_steps + 1, eval_every)}
@@ -365,8 +455,10 @@ def fit_signed_from_ctx(
 def make_signed_unit(name, ctx, cand, c_neg, c_pos):
     """Build single unit writing (+c_pos * f_+ - c_neg * f_-) * u_site, pruning any zero-c half!"""
     gs, us, ds = [], [], []
+    n_pos_n = 0
     if c_pos > 0:
         gp, up = cand["g_pos"], cand["u_pos"]
+        n_pos_n = len(gp)
         gs.append(gp)
         us.append(up)
         ds.append((+c_pos * ctx["u_site"])[:, None].expand(-1, len(gp)).cpu())
@@ -388,6 +480,7 @@ def make_signed_unit(name, ctx, cand, c_neg, c_pos):
         "c": float(max(c_neg, c_pos)),
         "c_neg": float(c_neg),
         "c_pos": float(c_pos),
+        "n_pos_neurons": n_pos_n,
     }
 
 
@@ -396,12 +489,7 @@ def eval_oof_signed_pair(
     base_sd, base_cfg, base_units, ctx, cand, xp_all, sts_all, fold_all, ans, G, rule,
     base_pass, refine_axes=True,
 ):
-    """Evaluate 5 leak-free outer folds over (c_neg, c_pos) using PURE 1-bit referee pass rate.
-
-    Uses a 15-point coarse grid covering pure veto, pure enable, and asymmetric pairs, plus
-    (when `refine_axes=True`) a 1-step coordinate refinement along C_NEG_GRID and C_POS_GRID.
-    Ties break by: (1) fewer active halves (pruning unused half!), (2) smaller c_neg + c_pos.
-    """
+    """Evaluate 5 leak-free outer folds over (c_neg, c_pos) using PURE 1-bit referee pass rate."""
     n_all = len(xp_all)
     n_p = len(cand["g_pos"])
     n_n = len(cand["g_neg"])
@@ -448,7 +536,6 @@ def eval_oof_signed_pair(
         cn, cp = pr
         r = cache_rates[pr]
         n_halves = int(cn > 0) + int(cp > 0)
-        # Pure argmax on OOF pass rate; exact ties prefer fewer active halves then smaller c_neg+c_pos
         return (round(r, 9), -n_halves, -(cn + cp))
 
     eval_pairs(C_PAIR_COARSE)
@@ -481,8 +568,11 @@ def main():
     ap.add_argument("--top_k", type=int, default=2, help="top-k blocks from R0 refined over active rounds")
     ap.add_argument("--max_rounds", type=int, default=3, help="active closed-loop rounds")
     ap.add_argument("--retry", type=int, default=16, help="round-0 backtrack tries on surprise positions only")
+    ap.add_argument("--curiosity", type=int, default=4,
+                    help="low-prob empty cells probed per passing board for positive surprise (0 disables)")
+    ap.add_argument("--p_thresh", type=float, default=1e-3, help="base probability threshold for curiosity probing")
     ap.add_argument("--nonlin_M", type=int, default=8, help="ramps per half (0 disables upgrade from M=1)")
-    ap.add_argument("--lam_quiet", type=float, default=1.0, help="weight of No-Surprise minimal-intervention law")
+    ap.add_argument("--lam_quiet", type=float, default=1.0, help="weight of original-move & illegal-cell constraints")
     ap.add_argument("--negatives", type=int, default=300)
     ap.add_argument("--plus", type=int, default=1000)
     ap.add_argument("--cell_share", type=float, default=0.65)
@@ -519,10 +609,11 @@ def main():
     is_cell_all = torch.zeros(n_all, T, dtype=torch.bool)
     is_cell_all[:, POS] = empty_all
 
-    print(f"[18c-v2] game={args.game} rule={args.rule} pos={n_all} (games={n_games_actual}), "
-          f"blocks={cand_blocks}, retry={args.retry}, M={args.nonlin_M}, lam_quiet={args.lam_quiet:g}", flush=True)
+    print(f"[18c-v3] game={args.game} rule={args.rule} pos={n_all} (games={n_games_actual}), "
+          f"blocks={cand_blocks}, retry={args.retry}, curiosity={args.curiosity}, M={args.nonlin_M}, "
+          f"lam_quiet={args.lam_quiet:g}", flush=True)
 
-    # Step 1: Collect base activations, negative cache, and base decision bus u[b] (fixed base property)
+    # Step 1: Collect base activations, negative cache, base bus u[b], negative-surprise & curiosity pools
     all_layers = list(range(0, n_layer - 1))
     m_base, _, _ = assemble_direct(base_sd, base_cfg, [])
     base_pass, base_mv0, base_ok0 = eval_referee_pass(m_base, xp_all, sts_all, ans, G, args.rule)
@@ -535,13 +626,20 @@ def main():
     u_by_b = compute_base_buses(R_base, cand_blocks, POS, fav_base, empty_all & ~fav_base)
 
     pool0 = retry_pool(m_base, xp_all, sts_all, ans, G, args.rule, args.retry)
+    cur0 = curiosity_probe_pool(
+        m_base, xp_all, sts_all, empty_all, base_ok0, ans, G, args.rule,
+        K_cur=args.curiosity, p_thresh=args.p_thresh, seed=0,
+    )
     gneg0 = {(i, int(base_mv0[i])) for i in range(n_all) if not bool(base_ok0[i]) and int(base_mv0[i]) >= 0}
-    total_queries = len(pool0)
+    total_queries = len(pool0) + len(cur0)
     del m_base
 
     n_nosurp = int(base_ok0.sum())
     n_surp = n_all - n_nosurp
-    print(f"[18c-v2] base_pass={base_pass:.3f} (no_surprise={n_nosurp}, surprise={n_surp}, "
+    n_cur_pos = sum(1 for v in cur0.values() if v)
+    n_cur_neg = len(cur0) - n_cur_pos
+    print(f"[18c-v3] base_pass={base_pass:.3f} (no_surprise={n_nosurp}, surprise={n_surp}, "
+          f"curiosity={len(cur0)} [pos_surp={n_cur_pos}, ill={n_cur_neg}], "
           f"r0_queries={total_queries}, disk_cache={hit}, {time.time()-t0:.1f}s)", flush=True)
 
     e_cache = {}
@@ -552,10 +650,12 @@ def main():
             xp_all, negs, nfit, tok, X_base, R_base, NX_base, NR_base, args, e_cache=e_cache,
         )
 
-    # Step 2: Round-0 screening across all candidate blocks (M=1 baseline, coarse pair grid)
-    exp0 = build_experience_tensors(n_all, G.n_cells, empty_all, base_mv0, base_ok0, pool0, greedy_neg=gneg0)
-    print(f"[18c-v2] R0 experience: anchors={len(exp0['anc_pos'])}, pairs={len(exp0['pair_b'])}, "
-          f"neg_only(greedy)={len(exp0['negonly_b'])}", flush=True)
+    # Step 2: Round-0 screening across all candidate blocks (M=1 baseline)
+    exp0 = build_experience_tensors(
+        n_all, G.n_cells, empty_all, base_mv0, base_ok0, pool0, greedy_neg=gneg0, curiosity_pool=cur0,
+    )
+    print(f"[18c-v3] R0 experience: anchors={len(exp0['anc_pos'])}, pos_surp={len(exp0['pos_surp_b'])}, "
+          f"ill={len(exp0['ill_b'])}, pairs={len(exp0['pair_b'])}, neg_only={len(exp0['negonly_b'])}", flush=True)
 
     r0_scores = []
     for b in cand_blocks:
@@ -572,7 +672,7 @@ def main():
 
     r0_scores.sort(reverse=True)
     top_blocks = [b for _, _, _, b in r0_scores[: max(1, args.top_k)]]
-    print(f"[18c-v2] R0 top-{len(top_blocks)} blocks for active refinement: {top_blocks}", flush=True)
+    print(f"[18c-v3] R0 top-{len(top_blocks)} blocks for active refinement: {top_blocks}", flush=True)
 
     # Step 3: Active closed-loop refinement on top-k blocks (M=1 baseline + optional M=nonlin_M upgrade)
     best_overall = None
@@ -600,7 +700,9 @@ def main():
                 if new_q == 0:
                     break
 
-            exp_r = build_experience_tensors(n_all, G.n_cells, empty_all, base_mv0, base_ok0, pool_b, greedy_neg=gneg_b)
+            exp_r = build_experience_tensors(
+                n_all, G.n_cells, empty_all, base_mv0, base_ok0, pool_b, greedy_neg=gneg_b, curiosity_pool=cur0,
+            )
             cand1 = fit_signed_from_ctx(ctxs[b], empty_all, exp_r, fold_all, M=1, lam_quiet=args.lam_quiet)
             (cn1, cp1), oof1, _ = eval_oof_signed_pair(
                 base_sd, base_cfg, [], ctxs[b], cand1, xp_all, sts_all, fold_all, ans, G, args.rule,
@@ -661,7 +763,7 @@ def main():
         "units": units,
         "u_cell_by_block": u_by_b,
         "history": [{
-            "stage": "18c-v2",
+            "stage": "18c-v3",
             "rule": args.rule,
             "fit_games": [args.fit_start, args.fit_start + args.fit_games],
             "items": args.items,
@@ -673,6 +775,8 @@ def main():
             ],
             "total_neurons": n_tot,
             "queries": total_queries,
+            "curiosity_queries": len(cur0),
+            "curiosity_pos_surp": n_cur_pos,
             "base_pass": base_pass,
             "oof_pass": best_oof,
             "fit_pass": final_pass,
@@ -682,12 +786,13 @@ def main():
             "block_logs": block_logs,
             "lam_quiet": args.lam_quiet,
             "retry": args.retry,
+            "curiosity": args.curiosity,
             "elapsed_s": round(elapsed, 1),
         }],
     }
     Path(args.out).parent.mkdir(parents=True, exist_ok=True)
     torch.save(out_ck, args.out)
-    print(f"[18c-v2] SAVED {args.out}: units={[(u['name'], u['block'], u['mode'], unit_neurons(u), u['c_neg'], u['c_pos']) for u in units]}, "
+    print(f"[18c-v3] SAVED {args.out}: units={[(u['name'], u['block'], u['mode'], unit_neurons(u), u['c_neg'], u['c_pos']) for u in units]}, "
           f"total_neurons={n_tot}, OOF={best_oof:.3f}, fit_pass={final_pass:.3f}, "
           f"fit_anchor_changed={anc_changed:.3f}, queries={total_queries}, elapsed={elapsed:.1f}s", flush=True)
 

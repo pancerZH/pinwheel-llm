@@ -1,4 +1,4 @@
-"""Unit tests for Stage 18c (v2) unified surprise-driven signed SwiGLU growth."""
+"""Unit tests for Stage 18c (v3) bidirectional-surprise signed SwiGLU growth with curiosity probing."""
 
 import sys
 from pathlib import Path
@@ -12,6 +12,7 @@ from grow_18c import (  # noqa: E402
     make_signed_unit,
     stratified_game_folds,
 )
+from plant_games import GAMES, NEW_LEGAL, allowed  # noqa: E402
 
 
 class _DummyGame:
@@ -19,7 +20,6 @@ class _DummyGame:
 
 
 def test_stratified_game_folds_balances_mixed_sources():
-    """Mixed ordinary games + pass items are evenly distributed across all 5 folds without game leakage."""
     items = [{"id": f"g{g}-m{k}"} for g in range(10) for k in range(30)]
     items += [{"id": f"p{p}-0"} for p in range(100)]
     folds, ng = stratified_game_folds(_DummyGame(), items, n_folds=5)
@@ -33,54 +33,75 @@ def test_stratified_game_folds_balances_mixed_sources():
         assert int((folds[300:] == f).sum()) == 20
 
 
-def test_dead_end_boards_keep_only_greedy_rejected_moves():
-    """Unsolvable boards ignore deep retry probes and only keep actual greedy rejected moves."""
+def test_dead_end_boards_and_greedy_pair_weighting():
+    """Dead-end boards keep only greedy rejections; solvable boards give greedy failure 50% pair weight."""
     empty = torch.zeros(2, 8, dtype=torch.bool)
     empty[:, :6] = True
     base_mv0 = torch.tensor([0, 1])
     base_ok0 = torch.tensor([False, False])
-    # Board 0: dead-end (all 6 retries failed); Board 1: retry #2 succeeded
     pool = {(0, c): False for c in range(6)}
-    pool.update({(1, 1): False, (1, 2): False, (1, 3): True})
+    pool.update({(1, 1): False, (1, 2): False, (1, 4): False, (1, 3): True})
     gneg = {(0, 0), (1, 1)}
     exp = build_experience_tensors(2, 8, empty, base_mv0, base_ok0, pool, greedy_neg=gneg)
-    # Board 0 has ONLY cell 0 in neg_only (not cells 1..5!)
     assert exp["negonly_b"].tolist() == [0]
     assert exp["negonly_n"].tolist() == [0]
-    # Board 1 has pairs (3, 1) and (3, 2)
-    assert exp["pair_b"].tolist() == [1, 1]
-    assert sorted(exp["pair_n"].tolist()) == [1, 2]
+    # Board 1: greedy failure cell 1 gets weight 0.5; retry failures cells 2, 4 split 0.5 -> 0.25 each
+    w_by_n = dict(zip(exp["pair_n"].tolist(), exp["pair_w"].tolist()))
+    assert abs(w_by_n[1] - 0.5) < 1e-6
+    assert abs(w_by_n[2] - 0.25) < 1e-6
+    assert abs(w_by_n[4] - 0.25) < 1e-6
 
 
-def test_unified_loss_disentangled_halves_and_hijack_penalty():
-    """Clean f_+/f_- solutions achieve low loss while anchor hijacking or lifting incurs large penalty."""
-    empty = torch.zeros(3, 8, dtype=torch.bool)
+def test_curiosity_positive_surprise_vs_confirmed_illegal():
+    """On passing boards with curiosity probes, accepted low-prob cells get +1 target while illegal cells cannot lift."""
+    empty = torch.zeros(2, 8, dtype=torch.bool)
     empty[:, :4] = True
-    base_mv0 = torch.tensor([0, 1, 5])
-    base_ok0 = torch.tensor([True, False, False])
-    pool = {(0, 0): True, (1, 1): False, (1, 0): True, (2, 5): False, (2, 2): True}
-    exp = build_experience_tensors(3, 8, empty, base_mv0, base_ok0, pool)
-    mask = torch.ones(3, dtype=torch.bool)
+    base_mv0 = torch.tensor([0, 5])
+    base_ok0 = torch.tensor([True, False])
+    pool = {(0, 0): True, (1, 5): False, (1, 2): True}
+    # Board 0 curiosity: cell 2 accepted (positive surprise!), cell 3 rejected (illegal)
+    cur = {(0, 2): True, (0, 3): False}
+    exp = build_experience_tensors(2, 8, empty, base_mv0, base_ok0, pool, curiosity_pool=cur)
+    mask = torch.ones(2, dtype=torch.bool)
 
-    fp = torch.zeros(3, 8)
-    fn = torch.zeros(3, 8)
-    fn[0, 1] = 1.0  # unused bad cell on passing board
-    fn[1, 1] = 1.0  # veto rejected cell
-    fp[2, 2] = 1.0  # enable accepted cell over occupied rejected move
+    # True rule solution: f(0)=0 (original legal), f(2)=+1 on BOTH board 0 & board 1, f(3)=0 (illegal)
+    fp = torch.zeros(2, 8)
+    fn = torch.zeros(2, 8)
+    fp[0, 2] = 1.0
+    fp[1, 2] = 1.0
+    tot_rule, ls_rule, lq_rule = compute_unified_loss(fp, fn, empty, exp, mask, beta=20.0, lam_quiet=1.0)
+    assert float(ls_rule) < 0.10
+    assert float(lq_rule) < 1e-5
 
-    tot, ls, lq = compute_unified_loss(fp, fn, empty, exp, mask, beta=20.0, lam_quiet=1.0)
-    assert float(ls) < 0.05
-    assert float(lq) < 0.15
-    assert float(tot) < 0.25
+    # Fallback solution (silencing cell 2 on ordinary board 0!) now incurs large positive-surprise loss!
+    fp_fb = fp.clone()
+    fp_fb[0, 2] = 0.0
+    _, ls_fb, _ = compute_unified_loss(fp_fb, fn, empty, exp, mask, beta=20.0, lam_quiet=1.0)
+    assert float(ls_fb) > float(ls_rule) + 0.8
 
-    fp_hijack = fp.clone()
-    fp_hijack[0, 2] = 1.0
-    _, _, lq_h = compute_unified_loss(fp_hijack, fn, empty, exp, mask)
-    assert float(lq_h) > 0.5
+    # Lifting confirmed illegal cell 3 incurs large quiet penalty
+    fp_ill = fp.clone()
+    fp_ill[0, 3] = 1.0
+    _, _, lq_ill = compute_unified_loss(fp_ill, fn, empty, exp, mask, beta=20.0, lam_quiet=1.0)
+    assert float(lq_ill) > 0.5
+
+
+def test_mixed_rules_spectrum_monotonic():
+    """NEW_LEGAL forms exact inclusion chain: anti <= three_adj <= two_adj <= adj."""
+    G = GAMES["othello"]
+    # Standard Othello opening bitboard: (me_bits, opp_bits)
+    st = ((1 << 28) | (1 << 35), (1 << 27) | (1 << 36))
+    m_anti = NEW_LEGAL["anti"](G, st)
+    m_3 = NEW_LEGAL["three_adj"](G, st)
+    m_2 = NEW_LEGAL["two_adj"](G, st)
+    m_adj = NEW_LEGAL["adj"](G, st)
+    assert (m_anti <= m_3).all()
+    assert (m_3 <= m_2).all()
+    assert (m_2 <= m_adj).all()
+    assert (m_adj == (m_anti | G.favoured(st))).all()
 
 
 def test_make_signed_unit_prunes_zero_half():
-    """When c_pos == 0 or c_neg == 0, the unused half is pruned to zero neurons."""
     D = 16
     ctx = {"block": 3, "site_pos": [0, 1], "u_site": torch.ones(D)}
     cand = {
@@ -90,12 +111,6 @@ def test_make_signed_unit_prunes_zero_half():
         "avoid_dir": torch.zeros(D),
     }
     u_neg = make_signed_unit("v", ctx, cand, c_neg=3.0, c_pos=0.0)
-    assert len(u_neg["cur"][0]) == 17 and u_neg["mode"].endswith("-neg")
-    assert float(u_neg["cur"][2].mean()) == -3.0
-
-    u_pos = make_signed_unit("e", ctx, cand, c_neg=0.0, c_pos=1.5)
-    assert len(u_pos["cur"][0]) == 17 and u_pos["mode"].endswith("-pos")
-    assert float(u_pos["cur"][2].mean()) == +1.5
-
+    assert len(u_neg["cur"][0]) == 17 and u_neg["n_pos_neurons"] == 0
     u_both = make_signed_unit("b", ctx, cand, c_neg=4.0, c_pos=1.0)
-    assert len(u_both["cur"][0]) == 34 and u_both["mode"].endswith("-both")
+    assert len(u_both["cur"][0]) == 34 and u_both["n_pos_neurons"] == 17

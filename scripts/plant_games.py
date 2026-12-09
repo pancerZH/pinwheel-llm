@@ -138,6 +138,8 @@ def adjacent(me, opp):
 #   anti  only those that flip nothing: every normal move is now forbidden, and new ones take their place
 NEW_LEGAL = {
     "adj": lambda G, st: adjacent(*st),
+    "two_adj": lambda G, st: (adjacent(*st) & ~G.favoured(st)) | allowed(G, st, "two"),
+    "three_adj": lambda G, st: (adjacent(*st) & ~G.favoured(st)) | allowed(G, st, "three"),
     "anti": lambda G, st: adjacent(*st) & ~G.favoured(st),
 }
 
