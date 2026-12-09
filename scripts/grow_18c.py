@@ -85,22 +85,45 @@ def stratified_game_folds(G, items, n_folds=5):
 
 
 @torch.no_grad()
-def curiosity_probe_pool(model, xp, sts, empty_all, base_ok0, ans, G, rule, K_cur=4, p_thresh=1e-3, seed=0):
-    """On passing boards (`base_ok0`), probe up to K_cur low-probability empty cells (`p_base < p_thresh`).
+def bus_illegal(R_b, u_b, site_pos, empty_all, iters=50):
+    """Empty cells the base itself reads as illegal: the bus reading r = resid . u / |u|^2 (leaving block b) below the
+    split of a 1-D two-means over all empty cells. A reading of legality, not of preference: a legal cell the base
+    would never play (an X square) reads legal here and is not probed."""
+    u = u_b.float()
+    r = (R_b[:, site_pos].float() @ u) / u.dot(u)
+    v = r[empty_all]
+    lo, hi = v.min(), v.max()
+    thr = (lo + hi) / 2
+    for _ in range(iters):
+        a, b = v[v < thr], v[v >= thr]
+        if len(a) == 0 or len(b) == 0:
+            break
+        new = (a.mean() + b.mean()) / 2
+        if torch.isclose(new, thr):
+            break
+        thr = new
+    return empty_all & (r < thr), float(thr), r
 
-    Uses ONLY the base model's own probability distribution (zero old-rule peeking!).
+
+def curiosity_probe_pool(model, xp, sts, empty_all, base_ok0, ans, G, rule, K_cur=4, p_thresh=1e-3, seed=0,
+                         cand_mask=None):
+    """On passing boards (`base_ok0`), probe up to K_cur empty cells the base deems impossible: by default those of
+    low probability (`p_base < p_thresh`), or `cand_mask` when given (--probe_by bus: those it reads as illegal).
+
+    Uses ONLY the base model's own outputs or activations (zero old-rule peeking in the labels).
     Returns {(board_i, cell_c): accepted_bool}.
     """
     if K_cur <= 0:
         return {}
-    lp, _ = cell_scores(model, xp, *ans)
-    probs = lp.exp().cpu()
+    if cand_mask is None:
+        lp, _ = cell_scores(model, xp, *ans)
+        cand_mask = empty_all & (lp.exp().cpu() < p_thresh)
     gen = torch.Generator().manual_seed(seed)
     probe_b, probe_c = [], []
     for i in range(len(xp)):
         if not bool(base_ok0[i]):
             continue
-        cand = (empty_all[i] & (probs[i] < p_thresh)).nonzero(as_tuple=False)[:, 0]
+        cand = cand_mask[i].nonzero(as_tuple=False)[:, 0]
         if len(cand) == 0:
             continue
         if len(cand) > K_cur:
@@ -571,6 +594,9 @@ def main():
     ap.add_argument("--curiosity", type=int, default=4,
                     help="low-prob empty cells probed per passing board for positive surprise (0 disables)")
     ap.add_argument("--p_thresh", type=float, default=1e-3, help="base probability threshold for curiosity probing")
+    ap.add_argument("--probe_by", choices=("pbase", "bus"), default="pbase",
+                    help="curiosity candidates: low base probability (v3) or read as illegal on the base's own bus")
+    ap.add_argument("--bus_block", type=int, default=3, help="block whose output bus reading --probe_by bus uses")
     ap.add_argument("--nonlin_M", type=int, default=8, help="ramps per half (0 disables upgrade from M=1)")
     ap.add_argument("--lam_quiet", type=float, default=1.0, help="weight of original-move & illegal-cell constraints")
     ap.add_argument("--negatives", type=int, default=300)
@@ -626,10 +652,22 @@ def main():
     u_by_b = compute_base_buses(R_base, cand_blocks, POS, fav_base, empty_all & ~fav_base)
 
     pool0 = retry_pool(m_base, xp_all, sts_all, ans, G, args.rule, args.retry)
+    probe_mask = None
+    if args.probe_by == "bus":
+        bb = args.bus_block
+        u_bb = u_by_b[bb] if bb in u_by_b else compute_base_buses(R_base, [bb], POS, fav_base, empty_all & ~fav_base)[bb]
+        probe_mask, thr, _ = bus_illegal(R_base[bb], u_bb, POS, empty_all)
+        print(f"[18c-v3] bus probe candidates (block {bb}, split {thr:.3f}): {int(probe_mask.sum())} of "
+              f"{int(empty_all.sum())} empty cells", flush=True)
     cur0 = curiosity_probe_pool(
         m_base, xp_all, sts_all, empty_all, base_ok0, ans, G, args.rule,
-        K_cur=args.curiosity, p_thresh=args.p_thresh, seed=0,
+        K_cur=args.curiosity, p_thresh=args.p_thresh, seed=0, cand_mask=probe_mask,
     )
+    if cur0:  # diagnostic only (the labels never see it): accepted probes on cells the normal rule already allows
+        acc = [(i, c) for (i, c), ok in cur0.items() if ok]
+        n_old = sum(int(fav_base[i, c]) for i, c in acc)
+        print(f"[18c-v3] curiosity by {args.probe_by}: {len(cur0)} probes, {len(acc)} accepted "
+              f"({n_old} on normally legal cells, {len(acc) - n_old} on new ones)", flush=True)
     gneg0 = {(i, int(base_mv0[i])) for i in range(n_all) if not bool(base_ok0[i]) and int(base_mv0[i]) >= 0}
     total_queries = len(pool0) + len(cur0)
     del m_base
@@ -787,6 +825,8 @@ def main():
             "lam_quiet": args.lam_quiet,
             "retry": args.retry,
             "curiosity": args.curiosity,
+            "probe_by": args.probe_by,
+            "bus_block": args.bus_block,
             "elapsed_s": round(elapsed, 1),
         }],
     }

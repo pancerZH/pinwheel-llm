@@ -8,6 +8,7 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 from grow_18c import (  # noqa: E402
     build_experience_tensors,
+    bus_illegal,
     compute_unified_loss,
     make_signed_unit,
     stratified_game_folds,
@@ -114,3 +115,21 @@ def test_make_signed_unit_prunes_zero_half():
     assert len(u_neg["cur"][0]) == 17 and u_neg["n_pos_neurons"] == 0
     u_both = make_signed_unit("b", ctx, cand, c_neg=4.0, c_pos=1.0)
     assert len(u_both["cur"][0]) == 34 and u_both["n_pos_neurons"] == 17
+
+
+def test_bus_illegal_splits_on_the_reading_not_the_preference():
+    torch.manual_seed(0)
+    d, n, cells = 16, 50, 8
+    u = torch.zeros(d)
+    u[0] = 2.0
+    site_pos = list(range(cells))
+    legal = torch.zeros(n, cells, dtype=torch.bool)
+    legal[:, :3] = True
+    R = torch.randn(n, cells, d) * 0.05
+    R[..., 0] += torch.where(legal, 2.0, 0.0)  # reading r = R . u / |u|^2: 1 on legal cells, 0 on illegal ones
+    empty = torch.ones(n, cells, dtype=torch.bool)
+    empty[:, 7] = False
+    mask, thr, r = bus_illegal(R, u, site_pos, empty)
+    assert 0.3 < thr < 0.7
+    assert torch.equal(mask, empty & ~legal)
+    assert torch.allclose(r[legal].mean(), torch.tensor(1.0), atol=0.05)
