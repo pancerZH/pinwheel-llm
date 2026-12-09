@@ -7,9 +7,11 @@ own greedy move, accumulated over rounds (round 0: the base). Only the readout d
   B-soft  8 per-direction linear probes first (fitted on the old rule's per-direction labels: through which
           directions the cell is legal under the normal rule, free and dense on ordinary positions), read linearly
   B       the 8 probes thresholded at 0 first, then read linearly
-Every readout is ridge on {0, 1} (1: rejected) with its cut at the best balanced accuracy on its own labels. The write
-is a hook adding -c u at block 4's input to the cells read as vetoed (u: the base's decision bus on the fit
-positions), not compiled neurons. Evaluated on veto_ceiling.py's positions.
+  B-count (a diagnostic: it uses the rule) the thresholded probes counted against the rule's own threshold
+Every readout is ridge on {0, 1} (1: rejected) or class-balanced logistic regression, with its cut at the best balanced
+accuracy on its own labels. --sites moves the read (blocks[r].mlp's input) and the write (block w's input) apart. The
+write is a hook adding -c u at block w's input to the cells read as vetoed (u: the base's decision bus there on the
+fit positions), not compiled neurons. Evaluated on veto_ceiling.py's positions.
 
     uv run python scripts/three_structure.py ckpt/11d-quint-bidir-canon-120k.pt --fit 0:30 --out x.json
 """
@@ -32,16 +34,16 @@ from grow_plant import game_slice
 from plant_games import GAMES, allowed
 
 
-def site(model, x, pos, block=3):
-    """The input of blocks[block].mlp at the cell tokens, and the residual entering block block + 1."""
+def site(model, x, pos, rb, wb):
+    """The input of blocks[rb].mlp at the cell tokens, and the residual entering block wb there."""
     got = []
-    hd = model.blocks[block].mlp.register_forward_pre_hook(lambda m, a: got.append(a[0][:, pos].float()))
+    hd = model.blocks[rb].mlp.register_forward_pre_hook(lambda m, a: got.append(a[0][:, pos].float()))
     try:
-        with capture(model, "resid", [block + 1]) as rs, torch.autocast("cuda", dtype=torch.bfloat16):
+        with capture(model, "resid", [wb]) as rs, torch.autocast("cuda", dtype=torch.bfloat16):
             model(x, last=True)
     finally:
         hd.remove()
-    return got[0], rs[block + 1][0][:, pos].float()
+    return got[0], rs[wb][0][:, pos].float()
 
 
 def ridge(X, Y, lam=1e-2):
@@ -52,9 +54,23 @@ def ridge(X, Y, lam=1e-2):
     return lambda Z: torch.cat([Z, torch.ones(*Z.shape[:-1], 1, device=Z.device)], -1) @ W
 
 
-def classifier(X, y):
-    """Ridge on {0, 1}, cut where the balanced accuracy on (X, y) is best."""
-    f = ridge(X, y[:, None].float())
+def logistic(X, y, lam=1e-2, iters=30):
+    """Class-balanced L2 logistic regression by Newton steps (the L2 on the scale of ridge's, Hessian weight <= 1/4)."""
+    X1 = torch.cat([X, torch.ones(len(X), 1, device=X.device)], 1)
+    yf = y.float()
+    wc = torch.where(y, 0.5 / yf.mean(), 0.5 / (1 - yf.mean()))
+    R = lam * 0.25 * (X1.T @ X1).diagonal().mean() * torch.eye(X1.size(1), device=X.device)
+    beta = torch.zeros(X1.size(1), device=X.device)
+    for _ in range(iters):
+        p = torch.sigmoid(X1 @ beta)
+        H = X1.T @ (X1 * (wc * p * (1 - p))[:, None]) + R
+        beta -= torch.linalg.solve(H, X1.T @ (wc * (p - yf)) + R @ beta)
+    return lambda Z: (torch.cat([Z, torch.ones(*Z.shape[:-1], 1, device=Z.device)], -1) @ beta)[..., None]
+
+
+def classifier(X, y, kind="ridge"):
+    """Ridge on {0, 1} or logistic regression, cut where the balanced accuracy on (X, y) is best."""
+    f = ridge(X, y[:, None].float()) if kind == "ridge" else logistic(X, y)
     s = f(X)[:, 0]
     s_sorted, order = s.sort()
     ys = y[order].float()
@@ -73,6 +89,8 @@ def main():
     ap.add_argument("--set", default="othello-threerule-eval1000")
     ap.add_argument("--rounds", type=int, default=3)
     ap.add_argument("--c", type=float, default=3.0)
+    ap.add_argument("--sites", default="3:4", help="read block:write block, comma separated")
+    ap.add_argument("--kinds", default="A-ridge,B-soft-ridge,B-ridge", help="structure-classifier, or B-count")
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
     torch.set_grad_enabled(False)
@@ -88,13 +106,7 @@ def main():
     cells = torch.stack([G.cells(st) for st in sts]).cuda()
     fav = torch.stack([G.favoured(st) for st in sts]).cuda()
     parts = torch.stack([G.parts(st).bool() for st in sts]).cuda() & cells[..., None]
-    F, R4 = site(base, x, G.pos)
-    u = R4[fav].mean(0) - R4[cells & ~fav].mean(0)
-    probe = ridge(F[cells], parts[cells].float() * 2 - 1)
-    pacc = ((probe(F[cells]) > 0) == parts[cells]).float().mean(0)
-    print(f"[structure] fit games {s}-{e}: {len(x)} positions; per-direction probe accuracy on them "
-          + " ".join(f"{a:.4f}" for a in pacc.tolist()), flush=True)
-    feats = {"A": lambda Z: Z, "B-soft": lambda Z: probe(Z), "B": lambda Z: (probe(Z) > 0).float()}
+    lines = G.rules[rule][1]  # used by the B-count diagnostic only
 
     # evaluation positions (veto_ceiling.py's)
     ev = load_set(args.set)
@@ -104,34 +116,49 @@ def main():
     kept = ((ok & efav).any(1) & (efav & ~ok).any(1)).nonzero()[:, 0].tolist()
     data = rule_set(G, tok, ev, rule, n_max=len(ev))
     nl = torch.stack([G.parts(ev_sts[i]).sum(1) for i in kept]) * data.cells
-    Fe, _ = site(base, data.x.cuda(), G.pos)
+    print(f"[structure] fit games {s}-{e}: {len(x)} positions; eval {len(data.x)} positions", flush=True)
 
-    res = {"fit": args.fit, "c": args.c, "probe_acc": pacc.tolist(), "eval_n": len(data.x), "runs": {}}
-    for name, feat in feats.items():
-        Xall = feat(F)  # (N, 64, k)
-        lab_x, lab_y = [], []
-        veto = torch.zeros_like(cells)
-        hist = []
-        for r in range(args.rounds):
-            model = Write(base, 4, args.c, veto, u, G.pos) if r else base
-            mv = greedy_move(model, x, *ans, batch_size=len(x)).cuda()
-            good = mv >= 0
-            verdict = referee(G, sts, mv.cpu(), rule).cuda()
-            idx = good.nonzero()[:, 0]
-            lab_x.append(Xall[idx, mv[idx]])
-            lab_y.append(~verdict[idx])
-            hist.append(verdict.float().mean().item())
-            clf = classifier(torch.cat(lab_x), torch.cat(lab_y))
-            veto = clf(Xall) & cells
-        pred = clf(feat(Fe)).cpu() & data.cells
-        rates = {c: mass(Write(base, 4, c, pred, u, G.pos), data)[1] for c in (2.0, args.c, 5.0)}
-        miss2 = (~pred & (nl == 2)).sum().item() / (nl == 2).sum().item()
-        false3 = (pred & (nl == 3)).sum().item() / (nl == 3).sum().item()
-        res["runs"][name] = {"fit_pass_by_round": hist, "n_labels": int(sum(len(y) for y in lab_y)),
-                             "eval": rates, "miss_2lines": miss2, "false_veto_3lines": false3}
-        print(f"  {name:6s}: fit pass by round " + " ".join(f"{h:.3f}" for h in hist)
-              + f"; eval greedy c=2/{args.c:g}/5 " + " / ".join(f"{v:.3f}" for v in rates.values())
-              + f"; misses on 2-line cells {miss2:.3f}, false vetoes on 3-line cells {false3:.3f}", flush=True)
+    res = {"fit": args.fit, "c": args.c, "eval_n": len(data.x), "sites": {}}
+    for sw in args.sites.split(","):
+        rb, wb = map(int, sw.split(":"))
+        F, Rw = site(base, x, G.pos, rb, wb)
+        Fe, _ = site(base, data.x.cuda(), G.pos, rb, wb)
+        u = Rw[fav].mean(0) - Rw[cells & ~fav].mean(0)
+        probe = ridge(F[cells], parts[cells].float() * 2 - 1)
+        pacc = ((probe(F[cells]) > 0) == parts[cells]).float().mean(0)
+        feats = {"A": lambda Z: Z, "B-soft": lambda Z, p=probe: p(Z), "B": lambda Z, p=probe: (p(Z) > 0).float()}
+        out = res["sites"][sw] = {"probe_acc": pacc.tolist(), "runs": {}}
+        print(f" read {rb} write {wb}: per-direction probe accuracy " + " ".join(f"{a:.4f}" for a in pacc.tolist()),
+              flush=True)
+        for kind in args.kinds.split(","):
+            hist = []
+            if kind == "B-count":  # the rule's own count on the thresholded probes (a diagnostic)
+                pred = ((probe(Fe) > 0).sum(-1) <= lines).cpu() & data.cells
+            else:
+                struct, how = kind.rsplit("-", 1)
+                Xall = feats[struct](F)
+                lab_x, lab_y = [], []
+                veto = torch.zeros_like(cells)
+                for r in range(args.rounds):
+                    model = Write(base, wb, args.c, veto, u, G.pos) if r else base
+                    mv = greedy_move(model, x, *ans, batch_size=len(x)).cuda()
+                    verdict = referee(G, sts, mv.cpu(), rule).cuda()
+                    idx = (mv >= 0).nonzero()[:, 0]
+                    lab_x.append(Xall[idx, mv[idx]])
+                    lab_y.append(~verdict[idx])
+                    hist.append(verdict.float().mean().item())
+                    clf = classifier(torch.cat(lab_x), torch.cat(lab_y), how)
+                    veto = clf(Xall) & cells
+                pred = clf(feats[struct](Fe)).cpu() & data.cells
+            rate = mass(Write(base, wb, args.c, pred, u, G.pos), data)[1]
+            miss2 = (~pred & (nl == 2)).sum().item() / (nl == 2).sum().item()
+            false3 = (pred & (nl == 3)).sum().item() / (nl == 3).sum().item()
+            out["runs"][kind] = {"fit_pass_by_round": hist, "eval": rate, "miss_2lines": miss2,
+                                 "false_veto_3lines": false3}
+            print(f"  {kind:13s}: eval {rate:.3f}; misses on 2-line cells {miss2:.3f}, false vetoes on 3-line cells "
+                  f"{false3:.3f}; fit pass by round " + " ".join(f"{h:.3f}" for h in hist), flush=True)
+        del F, Fe, Rw
+        torch.cuda.empty_cache()
     Path(args.out).parent.mkdir(parents=True, exist_ok=True)
     Path(args.out).write_text(json.dumps(res, indent=1))
     print(f"wrote {args.out}")
