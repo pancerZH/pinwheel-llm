@@ -41,7 +41,7 @@ from pinwheel.tokenizer import load_tokenizer
 
 sys.path.insert(0, str(Path(__file__).parent))
 from compile_plant import mean_res, negative_prompts, rise_neurons  # noqa: E402
-from grow_16b import measure_external_fire  # noqa: E402
+from grow_16b import fit_const_c, measure_external_fire  # noqa: E402
 from grow_16c import eval_referee_pass, greedy_move, referee  # noqa: E402
 from grow_16c2 import (  # noqa: E402
     collect_layers,
@@ -132,7 +132,7 @@ def main():
     ap.add_argument("--mlp_lr", type=float, default=1e-3)
     ap.add_argument("--mlp_wd", type=float, default=1e-2)
     ap.add_argument("--seed", type=int, default=0)
-    ap.add_argument("--alpha_s", type=float, default=15.0, help="sharpen quiet-channel amplitude (in sd units)")
+    ap.add_argument("--alpha_s", type=float, default=20.0, help="sharpen quiet-channel amplitude (in sd units)")
     ap.add_argument("--alpha_q", type=float, default=6.0, help="logit quiet-channel amplitude (in game-cell sd units)")
     ap.add_argument("--alpha_p", type=float, default=10.0, help="count-score quiet-channel amplitude (in game-cell sd units)")
     ap.add_argument("--eps_dir", type=float, default=0.25, help="half-width of per-direction step around logit=0")
@@ -196,7 +196,7 @@ def main():
     # =========================================================================
     # STAGE 0 (blocks[2].mlp, 2n): Sharpen cell mask m(x) -> quiet channel s_dir
     # =========================================================================
-    w_b2 = fit_one_const(X_base[2], NX_base[2], nfit)
+    w_b2 = fit_const_c(X_base[2], is_cell_fit, NX_base[2], nfit)
     w_e2, NX2v, _, _, _, _ = fit_e_with_stats(
         X_base[2], is_cell_fit, NX_base[2], negs, nfit, True, tok, 0.65, 10.0, 0.35
     )
@@ -222,22 +222,21 @@ def main():
     print(f"[compile-bn] Stage 0 readback at b=3: corr(w_m3, F0)={corr_m3:.4f}", flush=True)
 
     # =========================================================================
-    # STAGE 1 (blocks[3].mlp, 65n): Nonlinear per-direction MLP -> 8 quiet channels q_0..q_7
+    # STAGE 1 (blocks[3].mlp, 64n): Native bias-free nonlinear per-direction MLP -> 8 quiet channels q_0..q_7
     # =========================================================================
-    # Train Claude's exact mlp_probe on X3[:, POS][cells_fit] (blocks[3].mlp input, ordinary-rule per-direction labels!)
+    # Train bias=False SiLU MLP directly on X3[:, POS][cells_fit] / sc (zero bias approximation error in SwiGLU!)
     X3_cells = X3[:, POS][cells_fit].cuda().float()
     Y_parts = parts_fit[cells_fit].cuda()
-    mu_p = X3_cells.mean(0)
-    sd_p = X3_cells.std(0) + 1e-6
+    sc_p = float(X3_cells.std().clamp(min=1e-4))
 
     torch.manual_seed(args.seed)
     net = torch.nn.Sequential(
-        torch.nn.Linear(X3_cells.size(1), args.hidden),
+        torch.nn.Linear(X3_cells.size(1), args.hidden, bias=False),
         torch.nn.SiLU(),
-        torch.nn.Linear(args.hidden, 8),
+        torch.nn.Linear(args.hidden, 8, bias=False),
     ).cuda()
     opt = torch.optim.AdamW(net.parameters(), lr=args.mlp_lr, weight_decay=args.mlp_wd)
-    Xn = (X3_cells - mu_p) / sd_p
+    Xn = X3_cells / sc_p
     Yf = Y_parts.float()
     for _ in range(args.mlp_steps):
         opt.zero_grad()
@@ -247,51 +246,32 @@ def main():
 
     with torch.no_grad():
         W1 = net[0].weight.detach()  # (H, D)
-        b1 = net[0].bias.detach()    # (H,)
         W2 = net[2].weight.detach()  # (8, H)
-        b2 = net[2].bias.detach()    # (8,)
         logits_fit_cells = net(Xn)   # (N_cells, 8)
         # Verify probe accuracy on fit
         p_acc = ((logits_fit_cells > 0) == Y_parts).float().mean(0).tolist()
         p_rec = (((logits_fit_cells > 0) & Y_parts).float().sum(0) / Y_parts.float().sum(0)).tolist()
-        print("[compile-bn] Stage 1 mlp_probe fit acc: " + " ".join(f"{a:.4f}" for a in p_acc)
+        print("[compile-bn] Stage 1 bias=False mlp_probe fit acc: " + " ".join(f"{a:.4f}" for a in p_acc)
               + " | rec: " + " ".join(f"{r:.3f}" for r in p_rec), flush=True)
 
         # Pick 8 mutually orthogonal quiet channels q_0..q_7 + 1 channel p_dir on Othello empty cells alone
-        # (exact compile_plant principle: per-direction/count channels stay quiet on the game only, while
-        # their writes are gated by cross-task quiet mask w_m so they write ~0 on all other tasks!)
         q_and_p, sd_qp = quiet_k_on_tensor(R3[is_cell_fit], k=9, avoid=[s_dir, u_cell])
         q_dirs, sd_q = q_and_p[:8], sd_qp[:8]
         p_dir, sd_p_ch = q_and_p[8], sd_qp[8]
 
-        # Scale each channel d so typical signal stands alpha_q * sd_q[d] above game-cell noise while total
-        # delta norm stays tiny (~1-3 vs resid norm ~20), preserving base Othello moves and RMSNorm scale!
         logit_sd = logits_fit_cells.std(0).clamp(min=1.0)
         amp_q = torch.tensor([args.alpha_q * max(sd_q[d], 1e-3) / logit_sd[d].item() for d in range(8)], device="cuda")
         est_norm = float(torch.sqrt(((amp_q * logit_sd) ** 2).sum()))
         print(f"[compile-bn] Stage 1 quiet channels (game-cell): sd_q=[{min(sd_q):.4f}..{max(sd_q):.4f}], "
               f"sd_p={sd_p_ch:.4f}, amp_q=[{amp_q.min():.4f}..{amp_q.max():.4f}], est_delta_norm={est_norm:.3f}", flush=True)
 
-        # Compile 64 hidden SwiGLU neurons + 1 bias neuron into blocks[3].mlp (all up-gated by w_m3!)
-        # gate_h = W1[h]/sd_p + (b1[h] - (W1[h]/sd_p)@mu_p) * w_c3
-        W1_eff = W1 / sd_p[None, :]  # (H, D)
-        eff_b1 = b1 - (W1_eff @ mu_p)  # (H,)
-        gate_h = W1_eff + eff_b1[:, None] * w_c3[None, :]  # (H, D)
+        # Exact native SwiGLU compilation (64n, ZERO bias approximation error!):
+        # gate_h = W1[h] / sc_p, up_h = w_m3 (zero on all other tasks!), down_h = sum_d (amp_q[d]*W2[d,h])*q_d
+        gate_h = W1 / sc_p                                 # (H, D)
         up_h = w_m3[None, :].expand(args.hidden, -1)       # (H, D)
         Q_mat = torch.stack(q_dirs, 1)                     # (D, 8)
-        # down_h = sum_d (amp_q[d] * W2[d, h]) * q_d -> (D, H)
         down_h = Q_mat @ (amp_q[:, None] * W2)             # (D, H)
-
-        # Bias neuron (1n): silu(10 * w_c3) * (1/10 * w_m3) ~= e * m -> writes sum_d (amp_q[d] * b2[d]) * q_d
-        gate_b = 10.0 * w_c3[None, :]
-        up_b = (0.1 * w_m3)[None, :]
-        down_b = (Q_mat @ (amp_q * b2))[:, None]           # (D, 1)
-
-        stage1_unit = (
-            torch.cat([gate_h, gate_b], 0).cpu(),
-            torch.cat([up_h, up_b], 0).cpu(),
-            torch.cat([down_h, down_b], 1).cpu(),
-        )
+        stage1_unit = (gate_h.cpu(), up_h.cpu(), down_h.cpu())
 
     # Check Stage 1 external fire & exact logit readback in Empty Block A (idx 4)
     m_s1, _, _ = assemble_multi_block_sd(ins2_sd, ins2_cfg, {2: [sharp_cpu], 3: [stage1_unit]})
@@ -348,8 +328,8 @@ def main():
     # =========================================================================
     # STAGE 2 (Empty Block A, idx 4, 16n): 8 per-direction steps + 1-bit learned count (or BN-count)
     # =========================================================================
-    # Exact compiled per-direction step activations in Empty Block A:
-    # For each d: 2 SwiGLU neurons computing m(x) * rise(w_c4, w_dir[d], -eps_dir, +eps_dir, k_dir)
+    # Keep per-direction steps unshifted around logit=0 (zero threshold jitter from w_m4); Empty Block A
+    # only writes into p_dir (which is uncomputed in Empty Block B) and is up-gated by w_m4.
     dir_gates, dir_ups = [], []
     for d in range(8):
         gd, ud = rise_neurons(w_c4, w_dir[d], -args.eps_dir, args.eps_dir, args.k_dir, w_m4)
@@ -400,7 +380,8 @@ def main():
         NX5 = {k: collect_layers(m_s2, v, [5], want_resid=False)[0][5] for k, v in negs.items()}
         del m_s2
 
-        w_c5 = fit_one_const(X5, NX5, nfit)
+        w_c5 = fit_const_c(X5, is_cell_fit, NX5, nfit)
+        w_e5, _, _, _, _, _ = fit_e_with_stats(X5, is_cell_fit, NX5, negs, nfit, True, tok, 0.65, 10.0, 0.35)
         w_m5 = read_back(X5, F0, s_dir, w_c5, ins2_sd["blocks.5.mlp_norm.weight"])
         w_sc5 = read_back_masked(X5, score_full, p_dir, w_c5, ins2_sd["blocks.5.mlp_norm.weight"], is_cell_fit)
 
@@ -427,10 +408,15 @@ def main():
         sc_mae = (sc_pred - sc_tgt).abs().mean().item()
         res_q_rem = float((R5[is_cell_fit].float() - R3[is_cell_fit].float()).norm(dim=-1).mean())
 
-        # Stage 3 (Empty Block B, idx 5, 2n): hard veto threshold on score > cut_val, writing -c * u_cell
+        # Stage 3 (Empty Block B, idx 5, 2n): positive-shifted hard veto threshold on score > cut_val!
+        # Let T_pos = 2.0 * score_sd > 0, and shift w_z = w_sc5 + (T_pos - cut_val) * w_e5:
+        # - On empty cells (w_e5=1, w_c5=1): w_z > T_pos <=> score > cut_val (zero jitter!)
+        # - On ALL non-cells & other tasks (w_e5=0, w_sc5=0, w_c5=1): w_z - T_pos*w_c5 = -T_pos -> SiLU == 0!
         eps_eff = args.eps_veto * score_sd
         k_eff = args.k_veto / max(score_sd, 1e-3)
-        g5, u5 = rise_neurons(w_c5, w_sc5, cut_val - eps_eff, cut_val + eps_eff, k_eff, w_m5)
+        T_pos = 2.0 * score_sd
+        w_z5 = w_sc5 + (T_pos - cut_val) * w_e5
+        g5, u5 = rise_neurons(w_c5, w_z5, T_pos - eps_eff, T_pos + eps_eff, k_eff, w_m5)
         d5 = (-args.c * u_cell)[:, None].expand(-1, 2)
         stage3_unit = (g5.cpu(), u5.cpu(), d5.cpu())
 
@@ -506,7 +492,7 @@ def main():
     out_ck = {**base_ck, "model": sd_final, "model_config": cfg_final}
     out_ck["compile_three_bn"] = {
         "base_ckpt": args.base, "fit": args.fit, "rule": args.rule, "kind": args.kind,
-        "c": args.c, "neurons": {"b2": 2, "b3": args.hidden + 1, "b4": 32, "b5": 5, "total": args.hidden + 40},
+        "c": args.c, "neurons": {"b2": 2, "b3": args.hidden, "b4": 32, "b5": 5, "total": args.hidden + 39},
         "s1_base_preserve": s1_preserve, "min_dir_corr": min(dir_corrs),
         "fit_pass_by_round": fit_hist, "fit_pass_final": fit_pass_final,
         "eval1000": ev_pass, "diag_s3": diag_s3, "elapsed_s": round(time.time() - t0, 1),
@@ -514,7 +500,7 @@ def main():
     Path(args.out).parent.mkdir(parents=True, exist_ok=True)
     torch.save(out_ck, args.out)
     print(f"[compile-bn] SAVED {args.out}: kind={args.kind} fit={args.fit} "
-          f"total_neurons={args.hidden + 40} (n_layer={cfg_final['n_layer']}), "
+          f"total_neurons={args.hidden + 39} (n_layer={cfg_final['n_layer']}), "
           f"eval1000={ev_pass:.3f}, fit_pass_final={fit_pass_final:.3f}, elapsed={time.time()-t0:.1f}s", flush=True)
 
 
