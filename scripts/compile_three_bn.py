@@ -132,9 +132,9 @@ def main():
     ap.add_argument("--mlp_lr", type=float, default=1e-3)
     ap.add_argument("--mlp_wd", type=float, default=1e-2)
     ap.add_argument("--seed", type=int, default=0)
-    ap.add_argument("--alpha_s", type=float, default=20.0, help="sharpen quiet-channel amplitude (in sd units)")
-    ap.add_argument("--alpha_q", type=float, default=12.0, help="logit quiet-channel amplitude (in game-cell sd units)")
-    ap.add_argument("--alpha_p", type=float, default=15.0, help="count-score quiet-channel amplitude (in game-cell sd units)")
+    ap.add_argument("--alpha_s", type=float, default=15.0, help="sharpen quiet-channel amplitude (in sd units)")
+    ap.add_argument("--alpha_q", type=float, default=6.0, help="logit quiet-channel amplitude (in game-cell sd units)")
+    ap.add_argument("--alpha_p", type=float, default=10.0, help="count-score quiet-channel amplitude (in game-cell sd units)")
     ap.add_argument("--eps_dir", type=float, default=0.25, help="half-width of per-direction step around logit=0")
     ap.add_argument("--k_dir", type=float, default=20.0, help="steepness of per-direction step")
     ap.add_argument("--eps_veto", type=float, default=0.10, help="half-width of final veto step around cut")
@@ -298,8 +298,9 @@ def main():
     _, mv_s1_ev, _ = eval_referee_pass(m_s1, xp_ev, sts_ev, ans, G, "normal")
     s1_preserve = (mv_s1_ev == mv_base_ev).float().mean().item()
 
-    X4_s, _ = collect_layers(m_s1, xp_fit, [4], want_resid=False)
+    X4_s, R4_s = collect_layers(m_s1, xp_fit, [4], want_resid=True)
     X4 = X4_s[4]  # input to Empty Block A (idx 4)
+    R4 = R4_s[4]  # residual entering/leaving empty block 4 before Stage 2
     NX4 = {k: collect_layers(m_s1, v, [4], want_resid=False)[0][4] for k, v in negs.items()}
     del m_s1
 
@@ -312,19 +313,37 @@ def main():
     logits_grid[cells_fit] = logits_fit_cells.cpu()
     logits_full[:, POS] = logits_grid
 
+    # Also capture exact residual delta written by Stage 1 along each q_d so Empty Block A can UNCOMPUTE it to 0!
+    delta_R3 = (R4.float() - R3.float())  # exact residual added by Stage 1 (blocks[3] 65n)
     w_dir = []
+    w_erase_q = []
     dir_corrs = []
     dir_step_accs = []
     for d in range(8):
-        # Read back logit_d strictly on Othello empty cells (where q_d carries logit_d!)
         wd = read_back_masked(X4, logits_full[..., d], q_dirs[d], w_c4, ins2_sd["blocks.4.mlp_norm.weight"], is_cell_fit)
         w_dir.append(wd)
+        proj_d = (delta_R3.cuda() @ q_dirs[d]).cpu()
+        we = read_back_masked(X4, proj_d, q_dirs[d], w_c4, ins2_sd["blocks.4.mlp_norm.weight"], is_cell_fit)
+        w_erase_q.append(we)
         pred_d = (X4[is_cell_fit].cuda().float() @ wd)
         tgt_d = logits_fit_cells[:, d]
         dir_corrs.append(torch.corrcoef(torch.stack([pred_d, tgt_d]))[0, 1].item())
         dir_step_accs.append(((pred_d > 0) == (tgt_d > 0)).float().mean().item())
     print(f"[compile-bn] Stage 1 -> Empty Block A (idx 4): base_move_same={s1_preserve:.3f}, "
           f"min_corr={min(dir_corrs):.5f}, min_sign_match={min(dir_step_accs):.4f}", flush=True)
+
+    # Exact SiLU uncompute identity: SiLU(z) - SiLU(-z) == z for ALL z in R!
+    # 16 neurons in Empty Block A erase q_0..q_7 back to 0.000 before Empty Block B & orig Block 4!
+    erase_q_g, erase_q_u, erase_q_d = [], [], []
+    for d in range(8):
+        erase_q_g.append(torch.stack([w_erase_q[d], -w_erase_q[d]], 0))
+        erase_q_u.append(torch.stack([w_m4, -w_m4], 0))
+        erase_q_d.append((-q_dirs[d])[:, None].expand(-1, 2))
+    erase_q_unit = (
+        torch.cat(erase_q_g, 0).cpu(),
+        torch.cat(erase_q_u, 0).cpu(),
+        torch.cat(erase_q_d, 1).cpu(),
+    )
 
     # =========================================================================
     # STAGE 2 (Empty Block A, idx 4, 16n): 8 per-direction steps + 1-bit learned count (or BN-count)
@@ -371,13 +390,13 @@ def main():
             torch.cat(d_list, 1).cpu(),
         )
 
-        # Collect X5 at Empty Block B (idx 5) with Stages 0+1+2 installed
+        # Collect X5 and R5 at Empty Block B (idx 5) with Stages 0+1+2 (including q_0..q_7 uncompute!) installed
         m_s2, _, _ = assemble_multi_block_sd(
-            ins2_sd, ins2_cfg, {2: [sharp_cpu], 3: [stage1_unit], 4: [stage2_unit]}
+            ins2_sd, ins2_cfg, {2: [sharp_cpu], 3: [stage1_unit], 4: [stage2_unit, erase_q_unit]}
         )
-        X5_s, _ = collect_layers(m_s2, xp_fit, [5], want_resid=False)
+        X5_s, R5_s = collect_layers(m_s2, xp_fit, [5], want_resid=True)
         X5 = X5_s[5]
-        # Reuse NX4 for w_c5 since stage2 outputs ~0 on negs? No, collect exact NX5 (fast, 5 blocks!)
+        R5 = R5_s[5]
         NX5 = {k: collect_layers(m_s2, v, [5], want_resid=False)[0][5] for k, v in negs.items()}
         del m_s2
 
@@ -385,14 +404,30 @@ def main():
         w_m5 = read_back(X5, F0, s_dir, w_c5, ins2_sd["blocks.5.mlp_norm.weight"])
         w_sc5 = read_back_masked(X5, score_full, p_dir, w_c5, ins2_sd["blocks.5.mlp_norm.weight"], is_cell_fit)
 
-        # Check readback correlation of score in Empty Block B!
+        # Uncompute p_dir (2n via SiLU(z)-SiLU(-z)==z) and s_dir (1n) in Empty Block B so orig Block 4 sees ONLY -c*u!
+        delta_p_proj = ((R5.float() - R4.float()).cuda() @ p_dir).cpu()
+        w_erase_p = read_back_masked(X5, delta_p_proj, p_dir, w_c5, ins2_sd["blocks.5.mlp_norm.weight"], is_cell_fit)
+        erase_p_unit = (
+            torch.stack([w_erase_p, -w_erase_p], 0).cpu(),
+            torch.stack([w_m5, -w_m5], 0).cpu(),
+            (-p_dir)[:, None].expand(-1, 2).cpu(),
+        )
+        # Also erase s_dir (alpha_s * sd_s * m * s_dir)
+        s_amp = args.alpha_s * max(sd_s, 1e-3)
+        erase_s_unit = (
+            (10.0 * w_c5[None, :]).cpu(),
+            (0.1 * w_m5[None, :]).cpu(),
+            (-s_amp * s_dir)[:, None].cpu(),
+        )
+
+        # Check readback correlation of score in Empty Block B & residual norm restoration after q uncompute!
         sc_pred = X5[is_cell_fit].cuda().float() @ w_sc5
         sc_tgt = score_full[is_cell_fit]
         sc_corr = torch.corrcoef(torch.stack([sc_pred, sc_tgt]))[0, 1].item()
         sc_mae = (sc_pred - sc_tgt).abs().mean().item()
+        res_q_rem = float((R5[is_cell_fit].float() - R3[is_cell_fit].float()).norm(dim=-1).mean())
 
         # Stage 3 (Empty Block B, idx 5, 2n): hard veto threshold on score > cut_val, writing -c * u_cell
-        # Scale eps_veto relative to score_sd so the step is sharp regardless of beta norm!
         eps_eff = args.eps_veto * score_sd
         k_eff = args.k_veto / max(score_sd, 1e-3)
         g5, u5 = rise_neurons(w_c5, w_sc5, cut_val - eps_eff, cut_val + eps_eff, k_eff, w_m5)
@@ -402,12 +437,26 @@ def main():
         held_nx5 = {k: v[nfit[k] :].reshape(-1, X5.size(-1)) for k, v in NX5.items()}
         mf5, mt5, _, mh5 = measure_external_fire(held_nx5, g5, u5)
 
-        by_b = {2: [sharp_cpu], 3: [stage1_unit], 4: [stage2_unit], 5: [stage3_unit]}
+        by_b = {
+            2: [sharp_cpu],
+            3: [stage1_unit],
+            4: [stage2_unit, erase_q_unit],
+            5: [stage3_unit, erase_p_unit, erase_s_unit],
+        }
         m_full, sd_full, cfg_full = assemble_multi_block_sd(ins2_sd, ins2_cfg, by_b)
         if tag_msg:
+            # Also check c=0 base move preservation after ALL scratchpad channels are uncomputed!
+            by_b0 = {2: [sharp_cpu], 3: [stage1_unit], 4: [stage2_unit, erase_q_unit], 5: [erase_p_unit, erase_s_unit]}
+            m_c0, _, _ = assemble_multi_block_sd(ins2_sd, ins2_cfg, by_b0)
+            _, mv_c0, _ = eval_referee_pass(m_c0, xp_ev, sts_ev, ans, G, "normal")
+            c0_same = (mv_c0 == mv_base_ev).float().mean().item()
+            del m_c0
             print(f"[compile-bn] {tag_msg}: score_corr={sc_corr:.5f}, mae={sc_mae:.4f}, "
+                  f"c0_base_same={c0_same:.3f}, |R5-R3|={res_q_rem:.2f}, "
                   f"E[a^2](b5)={mf5:.2e}({mt5}), hard={mh5:.2e}", flush=True)
-        return m_full, sd_full, cfg_full, {"score_corr": sc_corr, "score_mae": sc_mae, "e_a2_b5": mf5, "max_task_b5": mt5}
+        return m_full, sd_full, cfg_full, {
+            "score_corr": sc_corr, "score_mae": sc_mae, "e_a2_b5": mf5, "max_task_b5": mt5
+        }
 
     # =========================================================================
     # FIT COUNT WEIGHTS: BN-count (rule diagnostic) OR BN-logistic (3-round 1-bit referee!)
@@ -457,7 +506,7 @@ def main():
     out_ck = {**base_ck, "model": sd_final, "model_config": cfg_final}
     out_ck["compile_three_bn"] = {
         "base_ckpt": args.base, "fit": args.fit, "rule": args.rule, "kind": args.kind,
-        "c": args.c, "neurons": {"b2": 2, "b3": args.hidden + 1, "b4": 16, "b5": 2, "total": args.hidden + 21},
+        "c": args.c, "neurons": {"b2": 2, "b3": args.hidden + 1, "b4": 32, "b5": 5, "total": args.hidden + 40},
         "s1_base_preserve": s1_preserve, "min_dir_corr": min(dir_corrs),
         "fit_pass_by_round": fit_hist, "fit_pass_final": fit_pass_final,
         "eval1000": ev_pass, "diag_s3": diag_s3, "elapsed_s": round(time.time() - t0, 1),
@@ -465,7 +514,7 @@ def main():
     Path(args.out).parent.mkdir(parents=True, exist_ok=True)
     torch.save(out_ck, args.out)
     print(f"[compile-bn] SAVED {args.out}: kind={args.kind} fit={args.fit} "
-          f"total_neurons={args.hidden + 21} (n_layer={cfg_final['n_layer']}), "
+          f"total_neurons={args.hidden + 40} (n_layer={cfg_final['n_layer']}), "
           f"eval1000={ev_pass:.3f}, fit_pass_final={fit_pass_final:.3f}, elapsed={time.time()-t0:.1f}s", flush=True)
 
 
