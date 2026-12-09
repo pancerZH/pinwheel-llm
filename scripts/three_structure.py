@@ -68,16 +68,19 @@ def logistic(X, y, lam=1e-2, iters=30):
     return lambda Z: (torch.cat([Z, torch.ones(*Z.shape[:-1], 1, device=Z.device)], -1) @ beta)[..., None]
 
 
+def balanced_cut(s, y):
+    """The cut on scores s (above it: positive) with the best balanced accuracy for labels y."""
+    s_sorted, order = s.sort()
+    ys = y[order].float()
+    tp = ys.sum() - ys.cumsum(0)  # cut after the i-th smallest score
+    tn = (1 - ys).cumsum(0)
+    return s_sorted[(tp / ys.sum() + tn / (1 - ys).sum()).argmax()]
+
+
 def classifier(X, y, kind="ridge"):
     """Ridge on {0, 1} or logistic regression, cut where the balanced accuracy on (X, y) is best."""
     f = ridge(X, y[:, None].float()) if kind == "ridge" else logistic(X, y)
-    s = f(X)[:, 0]
-    s_sorted, order = s.sort()
-    ys = y[order].float()
-    # cut after the i-th smallest score: vetoed are those above it
-    tp = ys.sum() - ys.cumsum(0)
-    tn = (1 - ys).cumsum(0)
-    t = s_sorted[(tp / ys.sum() + tn / (1 - ys).sum()).argmax()]
+    t = balanced_cut(f(X)[:, 0], y)
     return lambda Z: f(Z)[..., 0] > t
 
 
@@ -91,6 +94,8 @@ def main():
     ap.add_argument("--c", type=float, default=3.0)
     ap.add_argument("--sites", default="3:4", help="read block:write block, comma separated")
     ap.add_argument("--kinds", default="A-ridge,B-soft-ridge,B-ridge", help="structure-classifier, or B-count")
+    ap.add_argument("--probe_cut", choices=("zero", "balanced"), default="zero",
+                    help="each direction's step at 0, or at its best balanced accuracy on the fit positions")
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
     torch.set_grad_enabled(False)
@@ -118,22 +123,27 @@ def main():
     nl = torch.stack([G.parts(ev_sts[i]).sum(1) for i in kept]) * data.cells
     print(f"[structure] fit games {s}-{e}: {len(x)} positions; eval {len(data.x)} positions", flush=True)
 
-    res = {"fit": args.fit, "c": args.c, "eval_n": len(data.x), "sites": {}}
+    res = {"fit": args.fit, "c": args.c, "probe_cut": args.probe_cut, "eval_n": len(data.x), "sites": {}}
     for sw in args.sites.split(","):
         rb, wb = map(int, sw.split(":"))
         F, Rw = site(base, x, G.pos, rb, wb)
         Fe, _ = site(base, data.x.cuda(), G.pos, rb, wb)
         u = Rw[fav].mean(0) - Rw[cells & ~fav].mean(0)
         probe = ridge(F[cells], parts[cells].float() * 2 - 1)
-        pacc = ((probe(F[cells]) > 0) == parts[cells]).float().mean(0)
-        feats = {"A": lambda Z: Z, "B-soft": lambda Z, p=probe: p(Z), "B": lambda Z, p=probe: (p(Z) > 0).float()}
-        out = res["sites"][sw] = {"probe_acc": pacc.tolist(), "runs": {}}
-        print(f" read {rb} write {wb}: per-direction probe accuracy " + " ".join(f"{a:.4f}" for a in pacc.tolist()),
-              flush=True)
+        P = probe(F[cells])
+        cut = (torch.stack([balanced_cut(P[:, j], parts[cells][:, j]) for j in range(P.size(1))])
+               if args.probe_cut == "balanced" else torch.zeros(P.size(1), device=P.device))
+        pacc = ((P > cut) == parts[cells]).float().mean(0)
+        rec = ((P > cut) & parts[cells]).float().sum(0) / parts[cells].float().sum(0)
+        feats = {"A": lambda Z: Z, "B-soft": lambda Z, p=probe: p(Z),
+                 "B": lambda Z, p=probe, t=cut: (p(Z) > t).float()}
+        out = res["sites"][sw] = {"probe_acc": pacc.tolist(), "probe_recall": rec.tolist(), "runs": {}}
+        print(f" read {rb} write {wb}: per-direction probe accuracy " + " ".join(f"{a:.4f}" for a in pacc.tolist())
+              + "; recall on the lines " + " ".join(f"{a:.3f}" for a in rec.tolist()), flush=True)
         for kind in args.kinds.split(","):
             hist = []
             if kind == "B-count":  # the rule's own count on the thresholded probes (a diagnostic)
-                pred = ((probe(Fe) > 0).sum(-1) <= lines).cpu() & data.cells
+                pred = ((probe(Fe) > cut).sum(-1) <= lines).cpu() & data.cells
             else:
                 struct, how = kind.rsplit("-", 1)
                 Xall = feats[struct](F)
