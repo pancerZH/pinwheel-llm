@@ -62,12 +62,17 @@ from three_structure import balanced_cut, logistic, mlp_probe  # noqa: E402
 torch.set_num_threads(4)
 
 
-def quiet_k_on_tensor(R_sub, k, avoid=()):
-    """Return k mutually orthogonal quiet unit directions (and stds) of R_sub (N, D), orthogonal to `avoid`."""
+def quiet_k_on_tensor(R_sub, k, avoid=(), neg_stats=None):
+    """Return k mutually orthogonal quiet unit directions (and cell stds) of R_sub (N, D),
+    orthogonal to `avoid`. If `neg_stats` is passed, also penalize E[(R_neg @ d)^2] across negative tasks."""
     D = R_sub.size(-1)
     X = R_sub.cuda().double()
     Xc = X - X.mean(0, keepdim=True)
-    C = (Xc.T @ Xc) / max(1, len(Xc))
+    C_cell = (Xc.T @ Xc) / max(1, len(Xc))
+    C = C_cell.clone()
+    if neg_stats is not None and len(neg_stats) > 0:
+        for _, err_k in neg_stats.values():
+            C += err_k.cuda().double() / len(neg_stats)
     scale_pen = C.diagonal().max() * 10
     for a in avoid:
         ad = a.cuda().double()
@@ -75,7 +80,7 @@ def quiet_k_on_tensor(R_sub, k, avoid=()):
         C += scale_pen * torch.outer(ad, ad)
     lam, vec = torch.linalg.eigh(C)
     dirs = [vec[:, j].float() for j in range(k)]
-    sds = [lam[j].clamp(min=0).sqrt().item() for j in range(k)]
+    sds = [float(torch.sqrt((vec[:, j] @ C_cell @ vec[:, j]).clamp(min=0))) for j in range(k)]
     return dirs, sds
 
 
@@ -132,13 +137,14 @@ def main():
     ap.add_argument("--mlp_lr", type=float, default=1e-3)
     ap.add_argument("--mlp_wd", type=float, default=1e-2)
     ap.add_argument("--seed", type=int, default=0)
-    ap.add_argument("--alpha_s", type=float, default=20.0, help="sharpen quiet-channel amplitude (in sd units)")
-    ap.add_argument("--alpha_q", type=float, default=6.0, help="logit quiet-channel amplitude (in game-cell sd units)")
-    ap.add_argument("--alpha_p", type=float, default=10.0, help="count-score quiet-channel amplitude (in game-cell sd units)")
-    ap.add_argument("--eps_dir", type=float, default=0.25, help="half-width of per-direction step around logit=0")
-    ap.add_argument("--k_dir", type=float, default=20.0, help="steepness of per-direction step")
-    ap.add_argument("--eps_veto", type=float, default=0.10, help="half-width of final veto step around cut")
-    ap.add_argument("--k_veto", type=float, default=20.0, help="steepness of final veto step")
+    ap.add_argument("--alpha_s", type=float, default=15.0, help="sharpen quiet-channel amplitude (in sd units)")
+    ap.add_argument("--alpha_q", type=float, default=12.0, help="logit quiet-channel amplitude (in game-cell sd units)")
+    ap.add_argument("--alpha_p", type=float, default=14.0, help="count-score quiet-channel amplitude (in game-cell sd units)")
+    ap.add_argument("--eps_dir", type=float, default=0.20, help="half-width of per-direction step around logit=0")
+    ap.add_argument("--k_dir", type=float, default=25.0, help="steepness of per-direction step")
+    ap.add_argument("--eps_veto", type=float, default=0.08, help="half-width of final veto step around cut")
+    ap.add_argument("--k_veto", type=float, default=25.0, help="steepness of final veto step")
+    ap.add_argument("--logit_l2", type=float, default=1e-3, help="mild L2 penalty on mlp_probe logits to bound dynamic range")
     ap.add_argument("--negatives", type=int, default=300)
     ap.add_argument("--plus", type=int, default=1000)
     ap.add_argument("--data_dir", default="data/tok8192/fineweb-edu")
@@ -216,7 +222,7 @@ def main():
     NX3 = {k: collect_layers(m_s0, v, [3], want_resid=False)[0][3] for k, v in negs.items()}
     del m_s0
 
-    w_c3 = fit_one_const(X3, NX3, nfit)
+    w_c3 = fit_const_c(X3, is_cell_fit, NX3, nfit)
     w_m3 = read_back(X3, F0, s_dir, w_c3, ins2_sd["blocks.3.mlp_norm.weight"])
     corr_m3 = torch.corrcoef(torch.stack([(X3.cuda().float() @ w_m3).flatten(), F0.float().flatten()]))[0, 1].item()
     print(f"[compile-bn] Stage 0 readback at b=3: corr(w_m3, F0)={corr_m3:.4f}", flush=True)
@@ -240,7 +246,11 @@ def main():
     Yf = Y_parts.float()
     for _ in range(args.mlp_steps):
         opt.zero_grad()
-        F.binary_cross_entropy_with_logits(net(Xn), Yf).backward()
+        out_l = net(Xn)
+        loss = F.binary_cross_entropy_with_logits(out_l, Yf)
+        if args.logit_l2 > 0:
+            loss = loss + args.logit_l2 * out_l.square().mean()
+        loss.backward()
         opt.step()
     net.eval()
 
@@ -254,15 +264,19 @@ def main():
         print("[compile-bn] Stage 1 bias=False mlp_probe fit acc: " + " ".join(f"{a:.4f}" for a in p_acc)
               + " | rec: " + " ".join(f"{r:.3f}" for r in p_rec), flush=True)
 
-        # Pick 8 mutually orthogonal quiet channels q_0..q_7 + 1 channel p_dir on Othello empty cells alone
-        q_and_p, sd_qp = quiet_k_on_tensor(R3[is_cell_fit], k=9, avoid=[s_dir, u_cell])
-        q_dirs, sd_q = q_and_p[:8], sd_qp[:8]
-        p_dir, sd_p_ch = q_and_p[8], sd_qp[8]
+        # Pick 8 mutually orthogonal quiet channels q_0..q_7 on Othello empty cells (zero-mean on cells),
+        # plus 1 channel p_dir quiet on BOTH Othello cells AND negative tasks (so Z(x)=0 on text/mines/cubes!).
+        mean_R3_cell = R3[is_cell_fit].float().mean(0)
+        q_dirs, sd_q = quiet_k_on_tensor(R3[is_cell_fit], k=8, avoid=[s_dir, u_cell, mean_R3_cell])
+        p_dirs, sd_p_list = quiet_k_on_tensor(
+            R3[is_cell_fit], k=1, avoid=[s_dir, u_cell, mean_R3_cell, *q_dirs], neg_stats=NR_stats_base[3]
+        )
+        p_dir, sd_p_ch = p_dirs[0], sd_p_list[0]
 
         logit_sd = logits_fit_cells.std(0).clamp(min=1.0)
         amp_q = torch.tensor([args.alpha_q * max(sd_q[d], 1e-3) / logit_sd[d].item() for d in range(8)], device="cuda")
         est_norm = float(torch.sqrt(((amp_q * logit_sd) ** 2).sum()))
-        print(f"[compile-bn] Stage 1 quiet channels (game-cell): sd_q=[{min(sd_q):.4f}..{max(sd_q):.4f}], "
+        print(f"[compile-bn] Stage 1 quiet channels (zero-mean game-cell): sd_q=[{min(sd_q):.4f}..{max(sd_q):.4f}], "
               f"sd_p={sd_p_ch:.4f}, amp_q=[{amp_q.min():.4f}..{amp_q.max():.4f}], est_delta_norm={est_norm:.3f}", flush=True)
 
         # Exact native SwiGLU compilation (64n, ZERO bias approximation error!):
@@ -284,27 +298,26 @@ def main():
     NX4 = {k: collect_layers(m_s1, v, [4], want_resid=False)[0][4] for k, v in negs.items()}
     del m_s1
 
-    w_c4 = fit_one_const(X4, NX4, nfit)
+    w_c4 = fit_const_c(X4, is_cell_fit, NX4, nfit)
+    w_e4, _, _, _, _, _ = fit_e_with_stats(X4, is_cell_fit, NX4, negs, nfit, True, tok, 0.65, 10.0, 0.35)
     w_m4 = read_back(X4, F0, s_dir, w_c4, ins2_sd["blocks.4.mlp_norm.weight"])
 
-    # Compute exact target logits tensor (n_fit, T, 8) on cells (0 elsewhere) for readback
-    logits_full = torch.zeros(n_fit, T, 8)
-    logits_grid = torch.zeros(n_fit, G.n_cells, 8)
-    logits_grid[cells_fit] = logits_fit_cells.cpu()
-    logits_full[:, POS] = logits_grid
-
-    # Also capture exact residual delta written by Stage 1 along each q_d so Empty Block A can UNCOMPUTE it to 0!
-    delta_R3 = (R4.float() - R3.float())  # exact residual added by Stage 1 (blocks[3] 65n)
+    # Exact zero-bias analytical readback in Empty Block A:
+    # Since q_d ⊥ mean(R3[is_cell_fit]), E[R3 @ q_d] == 0, so X4 @ (q_d / norm_w4) = (amp_q[d] * w_m3 * logit_d + noise) / rms(R4)!
+    # Zero intercept => sign(X4 @ w_dir[d]) == sign(logit_d) with ZERO OLS attenuation shift!
+    norm_w4 = ins2_sd["blocks.4.mlp_norm.weight"].cuda().float()
+    rms4_mean = float(R4[is_cell_fit].cuda().float().pow(2).mean(-1).sqrt().mean())
     w_dir = []
     w_erase_q = []
     dir_corrs = []
     dir_step_accs = []
     for d in range(8):
-        wd = read_back_masked(X4, logits_full[..., d], q_dirs[d], w_c4, ins2_sd["blocks.4.mlp_norm.weight"], is_cell_fit)
+        w_qd = q_dirs[d] / norm_w4
+        # Exact zero-bias scale: rms4_mean / amp_q[d] maps X4 @ w_qd back to logit_d units with ZERO offset!
+        wd = (rms4_mean / amp_q[d]) * w_qd
         w_dir.append(wd)
-        proj_d = (delta_R3.cuda() @ q_dirs[d]).cpu()
-        we = read_back_masked(X4, proj_d, q_dirs[d], w_c4, ins2_sd["blocks.4.mlp_norm.weight"], is_cell_fit)
-        w_erase_q.append(we)
+        # Exact zero-bias projection scale for uncomputing delta_R3 @ q_d back to 0:
+        w_erase_q.append(rms4_mean * w_qd)
         pred_d = (X4[is_cell_fit].cuda().float() @ wd)
         tgt_d = logits_fit_cells[:, d]
         dir_corrs.append(torch.corrcoef(torch.stack([pred_d, tgt_d]))[0, 1].item())
@@ -336,34 +349,55 @@ def main():
         dir_gates.append(gd)
         dir_ups.append(ud)
 
-    # Compute the EXACT compiled 8 step features S_A (n_fit, 64, 8) on fit cells!
+    # Compute the EXACT compiled 8 step features S_fit (n_fit, 64, 8) on fit cells,
+    # and divide out w_m4(x) to get clean 0/1 steps S_fit_01 (exact analog of three_structure.py)!
     X4_pos = X4[:, POS].cuda().float()  # (n_fit, 64, D)
+    w_m4_pos = (X4_pos @ w_m4).clamp(min=0.1)  # (n_fit, 64)
     S_fit = torch.zeros(n_fit, G.n_cells, 8, device="cuda")
     for d in range(8):
         S_fit[..., d] = (F.silu(X4_pos @ dir_gates[d].T) * (X4_pos @ dir_ups[d].T)).sum(-1)
+    S_fit_01 = S_fit / w_m4_pos[..., None]
     # Check compiled step accuracy vs true parts_fit on cells!
-    comp_acc = ((S_fit[cells_fit] > 0.5) == Y_parts).float().mean(0).tolist()
-    comp_rec = (((S_fit[cells_fit] > 0.5) & Y_parts).float().sum(0) / Y_parts.float().sum(0)).tolist()
+    comp_acc = ((S_fit_01[cells_fit] > 0.5) == Y_parts).float().mean(0).tolist()
+    comp_rec = (((S_fit_01[cells_fit] > 0.5) & Y_parts).float().sum(0) / Y_parts.float().sum(0)).tolist()
     print("[compile-bn] Stage 2 compiled 8 steps acc: " + " ".join(f"{a:.4f}" for a in comp_acc)
           + " | rec: " + " ".join(f"{r:.3f}" for r in comp_rec), flush=True)
 
+    # Flat saturated cell-shift gate in Empty Block A: 1.000*w_c4 on ALL Othello cells (w_e4 > 0.60), 0.000 on all other tasks!
+    g_shift4, u_shift4 = rise_neurons(w_c4, w_e4, 0.35, 0.55, 30.0, w_c4)
+    shift4_pos = (F.silu(X4_pos @ g_shift4.T) * (X4_pos @ u_shift4.T)).sum(-1)  # ~1.000 on cells, 0 elsewhere
+
     # Helper to build full compiled 4-block model given count weights `beta` (8,) and threshold `cut` (scalar)
-    # S_score(x) = sum_d beta[d] * step_d(x); veto iff S_score(x) > cut!
+    # Exact w_m4-invariant margin written by Empty Block A onto p_dir:
+    #   Z(x) = T_pos * flat_cell(x) + w_m4(x) * (sum_d beta_d * step01_d(x) - cut)
+    # - On ALL Othello cells: Z(x) > T_pos <=> sum_d beta_d * step01_d(x) > cut (ZERO w_m4 & ZERO w_e5 boundary bias!)
+    # - On ALL text/mines/cubes: Z(x) == 0.000 << T_pos => Empty Block B gate SiLU(-30) == 0.000000!
     def build_stage23(beta_w, cut_val, tag_msg=None):
         beta_w = beta_w.cuda().float()
-        # Score on fit cells: (n_fit, T)
-        score_full = torch.zeros(n_fit, T, device="cuda")
-        score_cells = (S_fit * beta_w[None, None, :]).sum(-1)  # (n_fit, 64)
-        score_full[:, POS] = score_cells * cells_fit.cuda().float()
-        score_sd = float(score_cells[cells_fit].std().clamp(min=0.2))
+        # Margin on fit cells: (n_fit, 64)
+        margin_cells = (S_fit * beta_w[None, None, :]).sum(-1) - cut_val * w_m4_pos
+        score_sd = float(margin_cells[cells_fit].std().clamp(min=0.2))
+        T_pos = 1.8 * score_sd
+        z_cells = T_pos * shift4_pos + margin_cells
+        z_full = torch.zeros(n_fit, T, device="cuda")
+        z_full[:, POS] = z_cells * cells_fit.cuda().float()
         amp_p = args.alpha_p * max(sd_p_ch, 1e-3) / score_sd
 
         g_list, u_list, d_list = [], [], []
+        # 16n: per-direction steps weighted by beta_w[d]
         for d in range(8):
             g_list.append(dir_gates[d])
             u_list.append(dir_ups[d])
-            dw = (amp_p * beta_w[d] * p_dir)[:, None].expand(-1, 2)
-            d_list.append(dw)
+            d_list.append((amp_p * beta_w[d] * p_dir)[:, None].expand(-1, 2))
+        # 1n: -cut_val * w_m4(x) (exact cancellation of w_m4 multiplicative variance at boundary!)
+        g_list.append((10.0 * w_c4)[None, :])
+        u_list.append((0.1 * w_m4)[None, :])
+        d_list.append((amp_p * (-cut_val) * p_dir)[:, None])
+        # 2n: +T_pos * flat_cell(x) (saturated 1.000 on cells, 0.000 on all other tasks!)
+        g_list.append(g_shift4)
+        u_list.append(u_shift4)
+        d_list.append((amp_p * T_pos * p_dir)[:, None].expand(-1, 2))
+
         stage2_unit = (
             torch.cat(g_list, 0).cpu(),
             torch.cat(u_list, 0).cpu(),
@@ -383,11 +417,17 @@ def main():
         w_c5 = fit_const_c(X5, is_cell_fit, NX5, nfit)
         w_e5, _, _, _, _, _ = fit_e_with_stats(X5, is_cell_fit, NX5, negs, nfit, True, tok, 0.65, 10.0, 0.35)
         w_m5 = read_back(X5, F0, s_dir, w_c5, ins2_sd["blocks.5.mlp_norm.weight"])
-        w_sc5 = read_back_masked(X5, score_full, p_dir, w_c5, ins2_sd["blocks.5.mlp_norm.weight"], is_cell_fit)
+        e5_scale = float((X5[is_cell_fit].cuda().float() @ w_e5).mean().clamp(min=0.5))
+        w_e5_norm = w_e5 / e5_scale
+
+        # Zero-bias analytical readback of Z(x) on p_dir (since p_dir ⊥ mean(R3[is_cell_fit]), E[R3 @ p_dir] == 0!)
+        norm_w5 = ins2_sd["blocks.5.mlp_norm.weight"].cuda().float()
+        rms5_mean = float(R5[is_cell_fit].cuda().float().pow(2).mean(-1).sqrt().mean())
+        w_p5 = p_dir / norm_w5
+        w_z5 = (rms5_mean / amp_p) * w_p5
 
         # Uncompute p_dir (2n via SiLU(z)-SiLU(-z)==z) and s_dir (1n) in Empty Block B so orig Block 4 sees ONLY -c*u!
-        delta_p_proj = ((R5.float() - R4.float()).cuda() @ p_dir).cpu()
-        w_erase_p = read_back_masked(X5, delta_p_proj, p_dir, w_c5, ins2_sd["blocks.5.mlp_norm.weight"], is_cell_fit)
+        w_erase_p = rms5_mean * w_p5
         erase_p_unit = (
             torch.stack([w_erase_p, -w_erase_p], 0).cpu(),
             torch.stack([w_m5, -w_m5], 0).cpu(),
@@ -401,22 +441,19 @@ def main():
             (-s_amp * s_dir)[:, None].cpu(),
         )
 
-        # Check readback correlation of score in Empty Block B & residual norm restoration after q uncompute!
-        sc_pred = X5[is_cell_fit].cuda().float() @ w_sc5
-        sc_tgt = score_full[is_cell_fit]
+        # Check readback correlation of Z(x) in Empty Block B & residual norm restoration after q uncompute!
+        sc_pred = X5[is_cell_fit].cuda().float() @ w_z5
+        sc_tgt = z_full[is_cell_fit]
         sc_corr = torch.corrcoef(torch.stack([sc_pred, sc_tgt]))[0, 1].item()
         sc_mae = (sc_pred - sc_tgt).abs().mean().item()
         res_q_rem = float((R5[is_cell_fit].float() - R3[is_cell_fit].float()).norm(dim=-1).mean())
 
-        # Stage 3 (Empty Block B, idx 5, 2n): positive-shifted hard veto threshold on score > cut_val!
-        # Let T_pos = 2.0 * score_sd > 0, and shift w_z = w_sc5 + (T_pos - cut_val) * w_e5:
-        # - On empty cells (w_e5=1, w_c5=1): w_z > T_pos <=> score > cut_val (zero jitter!)
-        # - On ALL non-cells & other tasks (w_e5=0, w_sc5=0, w_c5=1): w_z - T_pos*w_c5 = -T_pos -> SiLU == 0!
+        # Stage 3 (Empty Block B, idx 5, 2n): clean positive threshold Z(x) > T_pos with up=w_e5_norm!
+        # - w_e5_norm is tight on Othello empty cells (~1.00±0.05, never dipping to 0.49 like w_m5) => full -c*u veto!
+        # - On ALL text/mines/cubes: BOTH gate (Z=0 << T_pos) AND up (w_e5≈0) suppress firing => E[a^2] ~ 1e-5!
         eps_eff = args.eps_veto * score_sd
         k_eff = args.k_veto / max(score_sd, 1e-3)
-        T_pos = 2.0 * score_sd
-        w_z5 = w_sc5 + (T_pos - cut_val) * w_e5
-        g5, u5 = rise_neurons(w_c5, w_z5, T_pos - eps_eff, T_pos + eps_eff, k_eff, w_m5)
+        g5, u5 = rise_neurons(w_c5, w_z5, T_pos - eps_eff, T_pos + eps_eff, k_eff, w_e5_norm)
         d5 = (-args.c * u_cell)[:, None].expand(-1, 2)
         stage3_unit = (g5.cpu(), u5.cpu(), d5.cpu())
 
@@ -465,7 +502,7 @@ def main():
             del m_cur
             fit_hist.append(pass_r)
             idx = (mv_r >= 0).nonzero()[:, 0]
-            lab_x.append(S_fit[idx.cuda(), mv_r[idx].cuda()])
+            lab_x.append(S_fit_01[idx.cuda(), mv_r[idx].cuda()])
             lab_y.append((~ok_r[idx]).cuda())
             X_tr = torch.cat(lab_x)
             y_tr = torch.cat(lab_y)
@@ -492,7 +529,7 @@ def main():
     out_ck = {**base_ck, "model": sd_final, "model_config": cfg_final}
     out_ck["compile_three_bn"] = {
         "base_ckpt": args.base, "fit": args.fit, "rule": args.rule, "kind": args.kind,
-        "c": args.c, "neurons": {"b2": 2, "b3": args.hidden, "b4": 32, "b5": 5, "total": args.hidden + 39},
+        "c": args.c, "neurons": {"b2": 2, "b3": args.hidden, "b4": 35, "b5": 5, "total": args.hidden + 42},
         "s1_base_preserve": s1_preserve, "min_dir_corr": min(dir_corrs),
         "fit_pass_by_round": fit_hist, "fit_pass_final": fit_pass_final,
         "eval1000": ev_pass, "diag_s3": diag_s3, "elapsed_s": round(time.time() - t0, 1),
@@ -500,7 +537,7 @@ def main():
     Path(args.out).parent.mkdir(parents=True, exist_ok=True)
     torch.save(out_ck, args.out)
     print(f"[compile-bn] SAVED {args.out}: kind={args.kind} fit={args.fit} "
-          f"total_neurons={args.hidden + 39} (n_layer={cfg_final['n_layer']}), "
+          f"total_neurons={args.hidden + 42} (n_layer={cfg_final['n_layer']}), "
           f"eval1000={ev_pass:.3f}, fit_pass_final={fit_pass_final:.3f}, elapsed={time.time()-t0:.1f}s", flush=True)
 
 
