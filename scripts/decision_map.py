@@ -1,8 +1,9 @@
 """Stage 16c, mechanism one: where a veto written into the old skill's decision bus reaches the answer.
 
 On ordinary positions of the old rule (no new rule anywhere), write -eps * u_L at the token of the cell the base
-model would play, at the input of block L, and measure the change of log P of that cell's first answer token (t1)
-and of its second (t2, given t1). u_L is the bus the growth scripts write along: the mean residual at block L over
+model would play, at the input of block L, and measure the change of the log-odds of that cell's first answer token
+(t1) and of its second (t2, given t1); log-odds, not log P, since the base is all but sure of its own move and log P
+hardly moves there (its slope in the logit is 1 - P). u_L is the bus the growth scripts write along: the mean residual at block L over
 the cells the decision favours (base-legal) minus the other candidates. The write reaches the answer only through
 attention reading that token, so its effect splits over the layers that read it:
 
@@ -93,7 +94,7 @@ def main():
         model(x2, last=True)
 
     def logps(L, eps, blocked):
-        """log P(t1), log P(t2 | t1) per position, with -eps * u_L written at block L and reads blocked."""
+        """The log-odds of t1 and of t2 (given t1) per position, with -eps * u_L written at block L and reads blocked."""
         with ExitStack() as st:
             if eps:
                 def write(h):
@@ -107,8 +108,8 @@ def main():
                     z[ar, tokpos] = clean[m, z.size(1)].to(z.dtype)
                     return (z, *a[1:])
                 st.enter_context(_pre_hook(model.blocks[m].attn, restore))
-            l1 = model(x, last=True)[:, -1].float().log_softmax(-1)[ar, t1]
-            l2 = model(x2, last=True)[:, -1].float().log_softmax(-1)[ar, t2]
+            l1 = log_odds(model(x, last=True)[:, -1].float(), t1)
+            l2 = log_odds(model(x2, last=True)[:, -1].float(), t2)
         return l1, l2
 
     base1, base2 = logps(1, 0.0, [])
@@ -131,15 +132,23 @@ def main():
 
     for k, name in ((0, "t1"), (1, "t2")):
         print(f"\n[{name}] R(M) = e[M][M]: " + "  ".join(f"{M}:{res['e'][M][M][k]:.3f}" for M in Ls))
+        rmax = max(abs(res['e'][M][M][k]) for M in Ls)
         print(f"[{name}] S(L->M) = e[L][M] / e[M][M]  (rows L, columns M)")
         print("      " + "".join(f"{M:>7}" for M in Ls))
         for L in Ls:
-            row = "".join(f"{res['e'][L][M][k] / res['e'][M][M][k]:7.2f}" if M >= L and abs(res['e'][M][M][k]) > 1e-6
-                          else "      ." for M in Ls)
+            row = "".join(f"{res['e'][L][M][k] / res['e'][M][M][k]:7.2f}" if M >= L and abs(res['e'][M][M][k]) > 0.05 * rmax
+                          else "      ." for M in Ls)  # . where layer M reads (next to) nothing
             print(f"  L={L} {row}")
     Path(args.out).parent.mkdir(parents=True, exist_ok=True)
     Path(args.out).write_text(json.dumps(res, indent=1))
     print(f"wrote {args.out}")
+
+
+def log_odds(logits, t):
+    """log P(t) / (1 - P(t)) per row: linear in t's logit even where P(t) is near 1 (log P is flat there)."""
+    rest = logits.clone()
+    rest[torch.arange(len(t)), t] = float("-inf")
+    return logits[torch.arange(len(t)), t] - rest.logsumexp(-1)
 
 
 @contextmanager
