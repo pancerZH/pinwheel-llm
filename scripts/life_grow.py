@@ -313,7 +313,7 @@ def context(G, F, site, a, n_other):
     nt = XT.shape[0] * XT.shape[1]  # cells half the weight, the rest of the Life tokens a quarter, text a quarter
     wt = torch.cat([torch.where(yl > 0, 0.5 / yl.sum(), 0.25 / (1 - yl).sum()), torch.full((nt,), 0.25 / nt)])
     w_e = solve(Xe, ye, wt, 1e-3)
-    e_at = lambda X: (X.cuda().double() @ w_e).float().cpu()  # noqa: E731
+    e_at = lambda X: torch.cat([(x.cuda().double() @ w_e).float().cpu() for x in X.split(100_000)])  # noqa: E731
     eF, eT = e_at(XF.reshape(-1, XF.size(-1))).reshape(XF.shape[:2]), e_at(XT.reshape(-1, XT.size(-1)))
     print(f"e: at the cells mean {eF[is_t].mean():.3f} (1% {eF[is_t].quantile(0.01):.3f}), other Life tokens "
           f"99.9% {eF[~is_t].abs().quantile(0.999):.3f}, text 99.9% {eT.abs().quantile(0.999):.3f}", flush=True)

@@ -34,6 +34,7 @@ Engineering speedups (all exact, zero approximation):
 
 import argparse
 import copy
+import json
 import os
 import random
 import sys
@@ -66,7 +67,7 @@ from grow_16b import (  # noqa: E402
     window_neurons,
 )
 from grow_16c import game_id_of, greedy_move  # noqa: E402
-from plant_games import GAMES, allowed  # noqa: E402
+from plant_games import GAMES, NEW_LEGAL, allowed, cell_scores  # noqa: E402
 from grow_plant import (  # noqa: E402
     LAMS,
     fit_e_with_stats,
@@ -109,10 +110,33 @@ def referee(G, states, moves, rule, mines_sets=None):
         if mines_sets is not None:
             if mv in mines_sets[i]:
                 continue
+        elif rule in NEW_LEGAL:  # stage 18b: a rule that makes legal what the normal rule forbids
+            ok[i] = bool(NEW_LEGAL[rule](G, st)[mv])
+            continue
         elif not G.favoured(st)[mv]:
             continue
         ok[i] = True if rule == "normal" else bool(allowed(G, st, rule)[mv])
     return ok
+
+
+@torch.no_grad()
+def retry_pool(model, xp, sts, ans, G, rule, K, mines_sets=None):
+    """Stage 18b: each position's moves tried in the model's order of preference until the referee accepts one, at
+    most K (a player that takes back a rejected move and tries its next choice): {(position, cell): accepted}."""
+    lp, _ = cell_scores(model, xp, *ans)
+    order = lp.argsort(-1, descending=True)[:, :K]
+    out, pending = {}, torch.ones(len(xp), dtype=torch.bool)
+    for k in range(K):
+        idx = pending.nonzero()[:, 0]
+        if not len(idx):
+            break
+        mv = order[idx, k]
+        ok = referee(G, [sts[i] for i in idx.tolist()], mv, rule,
+                     mines_sets=[mines_sets[i] for i in idx.tolist()] if mines_sets is not None else None)
+        for i, m, o in zip(idx.tolist(), mv.tolist(), ok.tolist()):
+            out[(i, m)] = o
+        pending[idx[ok]] = False
+    return out
 
 
 def eval_referee_pass(model, xp, states, ans, G, rule, mines_sets=None):
@@ -831,8 +855,9 @@ def make_unit(name, kind, ctx, cand, c_val):
 
 @torch.no_grad()
 def eval_oof_inplace(base_sd, base_cfg, base_units, ctx, cand, xp_all, sts_all, fold_all, ans, G, rule,
-                     base_pass, c_grid=C_GRID, mines_sets=None):
+                     base_pass, c_grid=None, mines_sets=None):
     """Evaluate all 5 leak-free outer folds across all c in `c_grid` via in-place GPU weight updates."""
+    c_grid = c_grid or C_GRID
     n_all = len(xp_all)
     n_cur = len(cand["gate"])
     dummy_cur = (
@@ -908,18 +933,32 @@ def grow_site_multiblock(
     xp_all, sts_all, fold_all, ans, G, rule, negs, nfit, tok,
     X_cur_all, R_cur_all, NX_cur_all, NR_stats_cur,
     base_pass, base_mv, base_ok, tries, args, tag,
-    t1_to_site_idx=None, top_k=2, mines_sets=None,
+    t1_to_site_idx=None, top_k=2, mines_sets=None, label=None, unit_kind=None, extra0=None,
 ):
-    """Zero-proxy multi-block sprouting & active-pool closed-loop refinement by 5-fold OOF referee pass rate."""
+    """Zero-proxy multi-block sprouting & active-pool closed-loop refinement by 5-fold OOF referee pass rate.
+
+    Stage 18b: label(i, site, accepted) -> True (a target of the unit), False (not) or None (left out) is how a
+    verdict labels its (position, site): by default a rejected move is a veto target; an enabling unit is grown with
+    its own labels and u_by_block negated (its write is +c u). extra0: more verdicts for round 0, {(i, site): accepted}
+    (the retry pool)."""
     n_all = len(xp_all)
     n_sites = len(site_pos)
+    label = label or (lambda i, sj, ok: not ok)
+
+    def add(seen, i, sj, ok):
+        y = label(i, sj, ok)
+        if y is not None:
+            seen[(i, sj)] = y
 
     # Round 0 feedback pool from current model's greedy moves (100% leak-free)
     seen0 = {}
     s_idx0 = moves_to_site_indices(G, ans, base_mv, kind, t1_to_site_idx)
     for i, (sj, ok) in enumerate(zip(s_idx0.tolist(), base_ok.tolist())):
         if sj >= 0:
-            seen0[(i, sj)] = not ok  # True => veto (+1), False => keep (0)
+            add(seen0, i, sj, ok)  # default: True => veto (+1), False => keep (0)
+    for (i, sj), ok in (extra0 or {}).items():
+        if (i, sj) not in seen0:
+            add(seen0, i, sj, ok)
     n_veto0 = sum(seen0.values())
     n_keep0 = len(seen0) - n_veto0
     if n_veto0 < 3 or n_keep0 < 3:
@@ -927,7 +966,7 @@ def grow_site_multiblock(
         return None, base_pass, len(seen0), {}, None, None
 
     active0, y0, folds0 = pool_to_site_tensors(seen0, n_all, n_sites, fold_all)
-    queries = len(seen0)
+    queries = len(seen0) - sum(1 for v in (extra0 or {}).values() if v is None)  # verdicts, not cells they imply
 
     # Round 0: sprout across ALL candidate blocks, evaluate 5-fold OOF referee pass rate
     ctxs = {}
@@ -989,7 +1028,7 @@ def grow_site_multiblock(
             new_q = 0
             for i, (sj, ok) in enumerate(zip(s_idx.tolist(), cur_ok.tolist())):
                 if sj >= 0 and (i, sj) not in seen_b:
-                    seen_b[(i, sj)] = not ok
+                    add(seen_b, i, sj, ok)
                     new_q += 1
             queries += new_q
             if new_q == 0:
@@ -1029,7 +1068,7 @@ def grow_site_multiblock(
                 new_q = 0
                 for i, (sj, ok) in enumerate(zip(s_idx.tolist(), cur_ok_nl.tolist())):
                     if sj >= 0 and (i, sj) not in seen_nl:
-                        seen_nl[(i, sj)] = not ok
+                        add(seen_nl, i, sj, ok)
                         new_q += 1
                 queries += new_q
                 if new_q == 0:
@@ -1053,7 +1092,8 @@ def grow_site_multiblock(
             else:
                 break
 
-    unit_win = make_unit(f"{rule}-{kind}-b{b_win}", kind, ctxs[b_win], cand_win, c_win)
+    unit_kind = unit_kind or kind
+    unit_win = make_unit(f"{rule}-{unit_kind}-b{b_win}", unit_kind, ctxs[b_win], cand_win, c_win)
     print(f"  [{tag}] -> WINNER block={b_win} ({cand_win['mode']}, {unit_neurons(unit_win)}n, c={c_win:g}, "
           f"5-fold OOF {base_pass:.3f} -> {oof_win:.3f})", flush=True)
     return unit_win, oof_win, queries, {
@@ -1249,8 +1289,21 @@ def main():
     ap.add_argument("--sharpen_k", type=float, default=30.0)
     ap.add_argument("--alpha", type=float, default=20.0)
     ap.add_argument("--data_dir", default="data/tok8192/fineweb-edu")
+    # stage 18b
+    ap.add_argument("--items", default="", help="JSON item lists (comma-separated) fitted on with the --fit_games games")
+    ap.add_argument("--c_grid", default="", help="write strengths tried (default 16c's)")
+    ap.add_argument("--signs", choices=("veto", "enable", "both"), default="veto",
+                    help="units that veto rejected moves (16c), enable accepted ones (+c u), or both: veto first")
+    ap.add_argument("--keep_normal", type=int, default=1,
+                    help="1: where the model's normal move was accepted, every other empty cell is a non-target of "
+                         "the enabling unit (nothing new is needed there)")
+    ap.add_argument("--retry", type=int, default=0,
+                    help="K > 0: round 0 also tries each position's next choices until one is accepted, at most K")
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
+    if args.c_grid:
+        global C_GRID
+        C_GRID = tuple(float(c) for c in args.c_grid.split(","))
 
     torch.set_float32_matmul_precision("high")
     in_ck = torch.load(args.ckpt, map_location="cpu", weights_only=False)
@@ -1281,7 +1334,9 @@ def main():
     cand_blocks = parse_blocks(args.blocks, n_layer)
     tok = load_tokenizer(Path(base_ck["train_config"]["data_dir"]).parent / "tokenizer.json")
     ans = G.answer(tok)
-    fit, _ = game_slice(G, args.fit_start, args.fit_start + args.fit_games, args.n_val)
+    fit = game_slice(G, args.fit_start, args.fit_start + args.fit_games, args.n_val)[0] if args.fit_games else []
+    for path in filter(None, args.items.split(",")):
+        fit = fit + json.loads(Path(path).read_text())
     fold_all, n_games_actual = whole_game_folds(G, fit, n_folds=5)
     sts_all = [G.state(it) for it in fit]
     mines_sets = mines_sets_for_items(fit) if (args.game == "mines" and args.mines_referee == "boom") else None
@@ -1364,12 +1419,25 @@ def main():
 
     # ---- Step 3: Multi-block cell growth by 5-fold OOF referee pass rate ----
     total_queries = 0
-    cell_unit, cell_oof, q_cell, cell_log, cell_ctx, cell_cand = grow_site_multiblock(
-        base_sd, base_cfg, units, cand_blocks, "cell", POS, is_cell_all, u_cell_by_b,
-        xp_all, sts_all, fold_all, ans, G, args.rule, negs, nfit, tok,
-        X_cur_all, R_cur_all, NX_cur_all, NR_stats_cur,
-        cur_pass, cur_mv, cur_ok, tries, args, "cell", top_k=args.top_k, mines_sets=mines_sets,
-    )
+
+    def retry(units_now):
+        if not args.retry:
+            return None
+        m_r, _, _ = assemble_direct(base_sd, base_cfg, units_now)
+        pool = retry_pool(m_r, xp_all, sts_all, ans, G, args.rule, args.retry, mines_sets=mines_sets)
+        del m_r
+        print(f"[16c2] retry pool (K={args.retry}): {len(pool)} tries, {sum(pool.values())} accepted", flush=True)
+        return pool
+
+    cell_unit, cell_oof, q_cell, cell_log, cell_ctx, cell_cand = None, cur_pass, 0, None, None, None
+    if args.signs in ("veto", "both"):
+        cell_unit, cell_oof, q_cell, cell_log, cell_ctx, cell_cand = grow_site_multiblock(
+            base_sd, base_cfg, units, cand_blocks, "cell", POS, is_cell_all, u_cell_by_b,
+            xp_all, sts_all, fold_all, ans, G, args.rule, negs, nfit, tok,
+            X_cur_all, R_cur_all, NX_cur_all, NR_stats_cur,
+            cur_pass, cur_mv, cur_ok, tries, args, "cell", top_k=args.top_k, mines_sets=mines_sets,
+            extra0=retry(units),
+        )
     total_queries += q_cell
     kept_oof = cur_pass
     if cell_unit is not None:
@@ -1419,6 +1487,49 @@ def main():
                 units = [f_unit]
                 kept_oof = f_oof
                 print("[16c2] -> MIGRATE / REPLACE prior units with clean fresh unit", flush=True)
+
+    # ---- Step 4b (18b): an enabling unit: +c u where the referee accepts what the normal rule forbids ----
+    enable_log = None
+    if args.signs in ("enable", "both"):
+        m_e, _, _ = assemble_direct(base_sd, base_cfg, units)
+        e_pass, e_mv, e_ok = eval_referee_pass(m_e, xp_all, sts_all, ans, G, args.rule, mines_sets=mines_sets)
+        if units:
+            X_e, R_e = collect_layers(m_e, xp_all, all_layers, want_resid=True)
+            NX_e, NR_e = collect_neg_cache(m_e, negs, nfit, all_layers)
+        else:
+            X_e, R_e, NX_e, NR_e = X_base_all, R_base_all, NX_base_all, NR_stats_base
+        del m_e
+
+        def enable_label(i, sj, ok):
+            """An accepted move the normal rule forbids is a target; one it allows was already the model's way
+            (left out); a rejected move is not a target, nor (ok None) a cell of a position whose normal move was
+            accepted."""
+            if ok is None:
+                return False
+            return (None if fav_all[i, sj] else True) if ok else False
+
+        extra_e = retry(units) or {}
+        if args.keep_normal:
+            for i, (mv_i, ok_i) in enumerate(zip(e_mv.tolist(), e_ok.tolist())):
+                if ok_i and mv_i >= 0 and fav_all[i, mv_i]:
+                    for s_ in empty_all[i].nonzero()[:, 0].tolist():
+                        if s_ != mv_i:
+                            extra_e.setdefault((i, s_), None)
+
+        en_unit, en_oof, q_en, enable_log, _, _ = grow_site_multiblock(
+            base_sd, base_cfg, units, cand_blocks, "cell", POS, is_cell_all,
+            {b: -u for b, u in u_cell_by_b.items()},
+            xp_all, sts_all, fold_all, ans, G, args.rule, negs, nfit, tok,
+            X_e, R_e, NX_e, NR_e, e_pass, e_mv, e_ok, tries, args, "enable", top_k=args.top_k,
+            mines_sets=mines_sets, label=enable_label, unit_kind="enable", extra0=extra_e,
+        )
+        total_queries += q_en
+        if en_unit is not None and en_oof > e_pass + 1e-9:
+            units.append(en_unit)
+            print(f"[16c2] enable ACCEPT: {en_unit['name']} (b={en_unit['block']}, {en_unit['mode']}, "
+                  f"{unit_neurons(en_unit)}n, c={en_unit['c']:g}, 5-fold OOF {e_pass:.3f} -> {en_oof:.3f})", flush=True)
+        else:
+            print(f"[16c2] enable REJECT (no strict 5-fold OOF gain over {e_pass:.3f})", flush=True)
 
     # ---- Step 5 (16c-2b): Automatic non-cell bottleneck token discovery & multi-block OOF growth ----
     noncell_log = None
@@ -1494,6 +1605,10 @@ def main():
             "cell_log": cell_log,
             "fresh_log": fresh_log,
             "noncell_log": noncell_log,
+            "enable_log": enable_log,
+            "signs": args.signs,
+            "retry": args.retry,
+            "keep_normal": args.keep_normal,
             "elapsed_s": round(elapsed, 1),
         }],
     }

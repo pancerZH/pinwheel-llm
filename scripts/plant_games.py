@@ -122,6 +122,26 @@ def allowed(G, st, rule):
     return count(G, st, rule) > G.rules[rule][1]
 
 
+def adjacent(me, opp):
+    """(64,): the empty squares next to an opponent disc (any of the eight neighbours)."""
+    out = torch.zeros(64, dtype=torch.bool)
+    for s in range(64):
+        if not (me | opp) >> s & 1:
+            r, c = divmod(s, 8)
+            out[s] = any(0 <= r + dr < 8 and 0 <= c + dc < 8 and opp >> ((r + dr) * 8 + c + dc) & 1 for dr, dc in DIRS)
+    return out
+
+
+# Stage 18b: Othello rules that make legal what the normal rule forbids, as the squares they allow.
+#   adj   every empty square next to an opponent disc, flipping or not: the normal rule's moves are among them, so
+#         it adds moves (and a player with no normal move no longer passes)
+#   anti  only those that flip nothing: every normal move is now forbidden, and new ones take their place
+NEW_LEGAL = {
+    "adj": lambda G, st: adjacent(*st),
+    "anti": lambda G, st: adjacent(*st) & ~G.favoured(st),
+}
+
+
 @torch.no_grad()
 def cell_scores(model, x, first, second, cell_of, batch_size=250):
     """log P of every cell (N, n_cells), the first token then the second, and the greedy answer's cell (-1: not a
