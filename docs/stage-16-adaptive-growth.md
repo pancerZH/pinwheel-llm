@@ -13,21 +13,24 @@ Every prediction was registered in the plan before its run. The short version:
   - A binary veto readout that leaves out the cells the base already rejects.
   - One 4-neuron unit in two forms, chosen by out-of-fold accuracy: single-layer as in stage 17, or cross-layer as in 16a.
   - Units saved whole, the base's bus direction kept fixed, and prune-grow-prune when the rule changes.
-- **Against 16a, over three sets of fit games.** Means over games 0–10, 10–20 and 20–30, each scored on 1000 held-out positions:
+- **Against 16a, over three sets of fit games.** Means over independent game slices (10 games for 16a/16b; 30 games for 16c Othello, 60 games for `three` in 16c-3; 50 games for Minesweeper `nb3`), each scored on 1000 held-out positions:
 
-  | Rule | 16a | 16b | Neurons (16b) |
-  |---|---|---|---|
-  | row `h` | 0.988 | 0.990 | 4 |
-  | column `v` | 0.975 | 0.974 | 4 |
-  | two lines | 0.927 | **0.956** | 20 |
-  | three lines | 0.781 | 0.781 | 20–24 |
+  | Rule | 16a (formula) | 16b (formula) | 16c-2 (1-bit, linear) | 16c-3 (1-bit, nonlinear) | Neurons (16c-3) |
+  |---|---|---|---|---|---|
+  | row `h` | 0.988 | 0.990 | **0.994** | **0.992** (s0) | 4 |
+  | column `v` | 0.975 | 0.974 | **0.987** | **0.990** (s0) | 4 |
+  | two lines | 0.927 | **0.956** | 0.931 | **0.945** | 19 |
+  | three lines | 0.781 | 0.781 | 0.805 | **0.861** (60g) / 0.810 (30g) | 19 |
+  | Mines `nb3` (`legal` / `legal_safe`) | 0.830 / 0.796 | 0.831 / 0.783 | **0.859** / 0.834 | 0.852 / **0.838** | 8–23 |
 
-  The two-line rule gains 2.9 points on every set; the others are level.
-- **The rule can keep changing.** Back to the standard rule, the model is bit for bit `11d`. In a conflict (row → column), pruning keeps the column rule at 0.955–0.980, where pure append collapses to 0.497. An old unit that seemed useful before the new rule grew is removed after it grows.
+- **Zero-formula 1-bit black-box growth (16c, `scripts/grow_16c2.py`).**
+  - Removes the rule formula, per-line concepts, proxy block locator, and hand-listed candidate groups. Every rule is learned strictly from 1-bit referee verdicts on the model's own greedy moves over 3 active rounds, inside the fixed 10-layer trunk (`n_layer = 10` unchanged).
+  - **Where to write** is found without proxy heuristics: candidate blocks are tried and selected by leak-free 5-fold out-of-fold referee pass rate (Othello selects block 3 on 12/12 runs), and non-cell bottlenecks are discovered directly on the base model via causal mean-ablation of the first answer token (Minesweeper automatically discovers all 9/9 row labels `a..i` at layer 8; Othello triggers zero false positives).
+  - **Conditional nonlinear upgrade (16c-3, `--nonlin_M 8`).** After the 4-neuron linear baseline, the winning block tries 8 bounded SwiGLU ramps (19 neurons total, gated by the same quiet cell mask) and upgrades only if 5-fold OOF referee pass rate strictly improves. Simple rules (`h`, `v`) reject the upgrade and stay at 4 neurons; `two` reaches 0.945 and `three` (60 games) breaks the linear ceiling at 0.861, with lower text KL than the 4-neuron linear units.
+- **The rule can keep changing.** Back to the standard rule, the model is bit for bit `11d`. In a conflict (row → column) or wrong-start migration (seeded on a suboptimal block), prune-grow-prune removes the obsolete or wrong-block unit down to 0 neurons and matches from-scratch performance.
 - **Limits.**
-  - Minesweeper from 10 games drops to 0.748 (16a 0.787).
-  - 16b's writes reach text and the other games more than 16a's: text KL up to 4.3e-4 for 16a against 2.2e-3 for 16b, and the three-line rule loses up to 6 of 4000 cube answers.
-  - The per-line concepts, the candidate row labels and the rule itself are still given by hand.
+  - At 30 games, sparse 1-bit feedback provides only a few hundred positive examples on `three`, so 16c-3's zero-label 19-neuron readout averages 0.810 (upgrading 1/3 slices) and needs 60 games to reach 0.861 reliably.
+  - A diagnostic hook with old-rule per-direction nonlinear probes + 1-bit count reaches 0.867–0.911 at 30 games (`scripts/three_structure.py`), and compiling it into real weights via two inserted empty blocks (`scripts/compile_three_bn.py`, 106 neurons, `n_layer = 12`) preserves 0.899–0.905 (`BN-count`) / 0.852 (`BN-logistic`) on slice 0–30, but requires hand-specified per-direction supervision and scratchpad uncompute engineering.
 
 ## The Rules and How They Are Scored
 
@@ -155,47 +158,130 @@ These chains ran before the current selection rule: with single-layer units only
   - Before two lines grow, switching the row unit off lowers the two-line mass (0.504 → 0.297), so pruning only before growing keeps it. With single-layer units, two lines then stop at 0.738 with 24 neurons, against 0.880 grown from the base.
   - The second prune tests it again once two lines have grown. With the unified rule, switching it off now raises the mass from 0.809 to 0.965. The unit is removed and c re-scanned, ending at 0.960 with 20 neurons, the same as growing two lines from the base. Stage 17's prune-then-grow never met this case, because its old units were either needed or not.
 
+## 16c — Growing from a 1-Bit Black-Box Referee
+
+Stage 16c removes the remaining hand-supplied priors from 16a/16b: no rule formula, no per-line legality concepts, no hand-listed candidate row-label groups, and no proxy block locator. The only supervision about the new rule is a 1-bit referee verdict (`pass` / `reject`) on the model's own greedy move across three active rollout rounds.
+
+### 16c-1 — Sparse 1-bit feedback and why proxy block location fails (`scripts/grow_16c.py`)
+
+With only a 1-bit referee, 4-neuron cross-layer units already match or beat 16a/16b on Othello (`h` 0.994, `v` 0.981, `two` 0.934, `three` 0.755) and return bit for bit to `11d` on `normal`, while Minesweeper stalls at 0.749 without its row-label veto.
+
+However, locating the write block via a single-cell write proxy (`-c·u` at fixed `c = 3`, picking the block that drops the rejected move's probability the most) failed cleanly under audit:
+- In Othello, blocks 3, 4 and 5 all saturate at `1 - P = 0.98–0.998` at `c = 3`, so block 3 vs block 4 margins were `≤ 0.002` (noise), mis-locating 3/18 runs onto block 3 at a cost of 4–7 points (`v`: 0.940 vs 0.982; `three`: 0.702 vs 0.769).
+- Lowering `c` separated Othello but mis-located Minesweeper onto block 6 (0.712–0.743 vs block 5's 0.745–0.759). Mechanism diagnostics (`scripts/decision_map.py`, `scripts/block_power.py`) explained why: Othello's block 3 partially overwrites its own input, while Minesweeper outputs row before column so block 6 mostly moves the second token (`t2`) after `t1` has already been read.
+- Rather than post-hoc tuning a multi-`c` proxy score to fit both games, 16c-2 dropped the proxy locator altogether.
+
+### 16c-2 — Direct in-place multi-block sprouting and causal non-cell discovery (`scripts/grow_16c2.py`)
+
+Three design changes remove both the proxy locator and hand-listed candidate groups while keeping `n_layer = 10` fixed (direct MLP widening inside existing blocks, no inserted empty blocks):
+
+1. **Multi-block 5-fold OOF trial-and-error.** Candidate blocks (`blocks[2..5]`) each sprout a 4-neuron cross-layer cell unit (`2n` quiet-channel mask in `b-1`, `2n` readout in `b`) using the 3-round 1-bit referee pool. The block is selected by leak-free 5-fold game-level out-of-fold referee pass rate directly on the target metric (no proxy constants).
+2. **Base-model causal `t1` mean-ablation for non-cell bottlenecks.** Using only ordinary base-model prompts (zero new-rule labels), each non-cell prompt position is mean-ablated at layers 5–8 to measure how much it drops the log-probability of the first answer token (`t1`). A position group is accepted as a non-cell veto candidate only if it forms a strict 1-to-1 bijection with the answer classes (`t1` classes) and beats the cell-only model out of fold.
+   - On **Minesweeper**, layer 8 exposes a sharp 1-to-1 bottleneck across all 9/9 row labels (`a..i -> prompt positions 21..117`, mean drop 1.13–1.51 nats) on 3/3 slices.
+   - On **Othello**, max causal drop is 0.05–0.09 nats with class collisions, triggering 0/12 false positives (and even under `--force_noncell_try`, 5-fold OOF rejects the non-cell unit).
+3. **Cross-layer prune-grow-prune & wrong-start migration.** Units live across arbitrary blocks (e.g. cell unit in `b4` + auto-discovered row unit in `b5`/`b6`), and when post-pruning drops a stale or wrong-block unit, an unblinded fresh challenger competes apples-to-apples by 5-fold OOF referee pass rate.
+
+**Results over three independent slices** (Othello 30 games × 3: `0:30 / 30:60 / 60:90`; Minesweeper 50 games × 3: `0:50 / 50:100 / 100:150`; 1000 held-out positions):
+
+| Rule (`11d`) | 16c-2 three slices | Mean ± sd | Auto-selected circuit (`n_layer = 10`) | 16b (formula) |
+|---|---|---|---|---|
+| Othello `h` | 0.992 / 0.995 / 0.995 | **0.994 ± 0.002** | 3/3 `b3` (4n, 0 non-cell) | 0.990 ± 0.003 (4n) |
+| Othello `v` | 0.990 / 0.985 / 0.986 | **0.987 ± 0.003** | 3/3 `b3` (4n, 0 non-cell) | 0.974 ± 0.007 (4n) |
+| Othello `two` | 0.933 / 0.932 / 0.928 | **0.931 ± 0.003** | 3/3 `b3` (4n, 0 non-cell) | **0.956** ± 0.005 (20n) |
+| Othello `three` | 0.801 / 0.816 / 0.799 | **0.805 ± 0.009** | 3/3 `b3` (4n, 0 non-cell) | 0.781 ± 0.055 (20–24n) |
+| Mines `nb3` (`safe` referee) | `legal` 0.847 / 0.847 / 0.882<br>`legal_safe` 0.830 / 0.821 / 0.852<br>`safe` 0.954 / 0.935 / 0.946 | **`0.859 ± 0.020`**<br>**`0.834 ± 0.016`**<br>**`0.945 ± 0.009`** | 3/3 auto 9/9 rows (`L=8`), 8n (`b4+b5`, `b4+b6`, `b3+b5`) | `0.831 / 0.783 / 0.928` (24n) |
+| Mines `nb3` (`boom` referee control) | `legal` 0.873 / 0.878 / 0.856<br>`legal_safe` 0.840 / 0.775 / 0.829<br>`safe` 0.941 / 0.884 / 0.926 | **`0.869 ± 0.012`**<br>**`0.815 ± 0.035`**<br>**`0.917 ± 0.029`** | 3/3 auto 9/9 rows, 8n (pure real-game feedback: legal and did not hit a mine) | — |
+
+- **Minesweeper referee note.** A legal-only referee reward-hacked legality at the expense of safety (`legal 0.87`, `safe 0.863`, `legal_safe 0.754`). Including real-game mine explosions (`--mines_referee boom`, no solver) restores `legal_safe = 0.815` (`safe = 0.917`), and the uniform `G.favoured` referee (`safe`) reaches `0.859 / 0.834 / 0.945` with one third the neurons of 16a/16b.
+- **Wrong-start migration (3/3).** Starting from a bad seed block and continuing with new games prunes the wrong block down to 0 neurons and matches from-scratch growth: `v` (`b2` 5g `0.927` → `b3` 4n `0.991`), `three` (`b2` 5g `0.450` → `b3` 4n `0.801`), and Mines `nb3` (`b5` 10g `0.680 / 0.657` → `b2+b6` 8n `0.843 / legal_safe 0.822 / safe 0.955`).
+- **Continual switching.** `base → h → v → normal` reaches `v = 0.990` and returns bit for bit to `11d` (`max |diff| = 0`); `base → h → two` drops `h` and recovers `0.933` (4n).
+
+### 16c-3 — Conditional single-block nonlinear SwiGLU ramps (`scripts/grow_16c2.py --nonlin_M 8`)
+
+To break the linear readout ceiling on `two` and `three` without adding depth or per-direction labels, 16c-3 tries replacing the 2-neuron linear readout inside `blocks[b*].mlp` with `M = 8` bounded SwiGLU ramps (`2M + 1 = 17` neurons in `b*` + the same `2` quiet-mask neurons in `b*-1` = **19 neurons**, fixed 10 layers). The ramps are trained strictly on the 1-bit referee pool with soft BCE, a `[0, 1]` hinge, strong weight decay, `alpha` L2, and OOF early stopping, and replace the 4-neuron linear unit **only** if 5-fold OOF referee pass rate strictly increases.
+
+**Results over three independent slices** (`11d`, 1000 held-out positions):
+
+| Rule (`11d`) | 16c-3 three slices | Mean ± sd | Auto-selected circuit (`n_layer = 10`) | 16c-2 linear |
+|---|---|---|---|---|
+| Othello `h` (30g s0) | 0.992 | **0.992** | **stayed 4n** (rejected 19n: OOF 0.915 < 0.917) | 0.992 (4n) |
+| Othello `v` (30g s0) | 0.990 | **0.990** | **stayed 4n** (rejected 19n: OOF 0.949 < 0.952) | 0.990 (4n) |
+| Othello `two` (30g × 3) | 0.945 / 0.943 / 0.947 | **0.945 ± 0.002** | **3/3 upgraded to 19n** (`b3`, `c = 2/3/3`) | 0.931 ± 0.003 (4n) |
+| Othello `three` (30g × 3) | 0.816 / 0.799 / 0.815 | **0.810 ± 0.010** | **1/3 upgraded to 19n** (s0 `0.801 → 0.816`; s30/s60 stayed 4n) | 0.805 ± 0.009 (4n) |
+| Othello `three` (60g × 3) | 0.849 / 0.873 / 0.860 | **0.861 ± 0.012** | **3/3 upgraded to 19n** (`b3`, `c = 2/3/2`) | ~0.83 (4n, 60g) |
+| Mines `nb3` (50g × 3) | `legal` 0.847 / 0.847 / 0.862<br>`legal_safe` 0.842 / 0.829 / 0.844<br>`safe` 0.957 / 0.938 / 0.947 | **`0.852 ± 0.009`**<br>**`0.838 ± 0.008`**<br>**`0.947 ± 0.010`** | **2/3 upgraded to 23n** (19n cell + 4n row); s50 stayed 8n | `0.859 / 0.834 / 0.945` (8n) |
+
+- **Cleaner off-target damage than 4n linear (`offtarget.py`, slice 0).** Because the sharper nonlinear boundary lowers the chosen strength `c` from `6` to `2` while keeping every ramp up-gated by `w_m`, 19n units leak *less* than 4n linear ones:
+  - `two` 30g (19n): text KL **`4.26e-4`** (vs 4n `4.95e-4`, bpb `+0.0001`), Minesweeper 0 lost, 2048 net 0, cube 0 lost.
+  - `three` 60g (19n): text KL **`9.93e-4`** (vs 4n `1.32e-3`, bpb `+0.0003`), Minesweeper 0 lost, 2048 net `+2`, cube 0 lost.
+  - Mines `nb3` (23n): text KL `1.59e-3` (bpb `+0.0005`), cube 0 lost, Othello KL `8.46e-4` (net `+5`).
+- **Full-board binary diagnostic.** With dense binary board labels (still zero 8-direction labels), the same fixed-10-layer 19n circuit reaches `three = 0.862` at 30 games and `0.885` at 60 games, confirming that the 30-game 1-bit bottleneck (`0.810`) is sparse sample count rather than single-block capacity.
+
+### Diagnosing `three`'s ceiling and multi-block depth compilation (`scripts/veto_ceiling.py`, `scripts/three_errors.py`, `scripts/three_structure.py`, `scripts/compile_three_bn.py`)
+
+Four companion diagnostics pinned down the remaining gap on `three`:
+- **True-veto ceiling (`scripts/veto_ceiling.py`).** Writing the rule's exact ground-truth veto `-c·u` at block 4 input reaches **`0.956`** (`c ≥ 2`). Fixing only the veto strength along `u` on a grown model recovers `0.947–0.958`—the entire gap is the 2-line vs 3-line readout, not the write bus or location.
+- **Why linear per-direction probes miss (`scripts/three_errors.py`, `scripts/three_structure.py`).** Linear per-direction probes miss real lines at a rate that grows 7–11× with line count even in-sample (from 0.6% on 1-line cells to 5–6% on 3-line cells). Replacing linear probes with one shared 64-SiLU hidden layer trained on ordinary-rule per-direction labels cuts 3-line miss rate to 1.6–2.5% and, paired with 3-round 1-bit logistic counting, lifts hook-version `three` (30 games, `0:30 / 30:60 / 60:90`) to **`0.867 / 0.911 / 0.902`** (`BN-count` diagnostic: `0.904 / 0.911 / 0.902`). Placing the probe in block 2 (no inserted depth) drops to `0.765–0.840` because the up-right line is not yet computed there.
+- **Real-weight 2-empty-block compilation check (`scripts/compile_three_bn.py`).** To test whether that multi-stage circuit compiles into real weights without hooks, two empty blocks were inserted after block 3 (`n_layer = 12`, 106 added neurons: `b2` 2n cell mask → `b3` 64n bias-free SwiGLU writing 8 logits into zero-mean orthogonal cell-quiet channels `q_0..q_7` → empty `b4` 19n per-direction steps + `w_m4`-invariant margin `Z(x)` onto `p_dir` + 16n exact SwiGLU uncompute `SiLU(z) - SiLU(-z) == z` erasing `q_0..q_7` → empty `b5` 2n positive-threshold veto `-3·u` + 3n erasing `p_dir` and `s_dir`). On slice `0:30` (`othello-threerule-eval1000`):
+  - With flat `up = w_c5` (`T_pos = 1.5`): **`BN-count` = `0.905`** (matching hook `0.905` with zero loss) and **`BN-logistic` = `0.852`** (hook `0.867–0.878`), with text fire `E[a^2](b5) = 1.89e-2`.
+  - With normalized cell gate `up = w_e5_norm` (`T_pos = 1.8`): **`BN-count` = `0.899`** (`-0.5 pp` vs hook) while cutting `b5` text fire 225× to `E[a^2] = 8.36e-5` (the same regime where `offtarget.py` gives text KL `1.07e-3`, Minesweeper 0 lost, cube 0 lost).
+  - Multi-block depth compilation works in real weights, but requires old-rule per-direction supervision, 2 inserted blocks, and 106 neurons of scratchpad/uncompute engineering; 16c-3 remains the general zero-prior growth method.
+
 ## Conclusions
 
-1. **How big a compiled rule should be can be read from ordinary games.** Out-of-fold gains decide between 4, 20 and 24 neurons and match what was hand-picked in stages 14–15. A negative control (Othello's row labels) is rejected every time.
-2. **The fit can be continued, because it is closed-form.** Sufficient statistics take a rule from 10 to 50 games without the old games, within 0.007 of a refit.
-3. **What carried over from stage 17 depends on the neighbours.**
-   - The binary veto with neutral cells is a better readout for Othello's two-line rule, by 2.9 points on every set of fit games.
-   - The single-layer window, which was enough on the Life model with only text beside it, loses to the cross-layer gate on every cell unit here. With four similar board games sharing the weights and 10 games to fit on, the quiet direction in block B−1 is what keeps the readout free to classify.
-4. **Switching rules is reversible when units are kept whole and the bus is fixed.** Prune-grow-prune returns to the base bit for bit, prevents conflicts, and removes an old unit that only looked useful before the new rule grew.
-5. **Repeat on another fit set before claiming a gain.** One set of 10 games made 16b look ahead on two rules; three sets show one. The tolerances in the first selection rule cost the row rule 1.2 points. Comparing the two forms directly removed both tolerances.
+1. **How big a compiled rule should be can be read from ordinary games (16a).** Out-of-fold gains decide between 4, 20 and 24 neurons and match what was hand-picked in stages 14–15. A negative control (Othello's row labels) is rejected every time, and sufficient statistics continue a fit from 10 to 50 games within 0.007 of a refit.
+2. **What carried over from stage 17 depends on the neighbours (16b).** The binary veto with neutral cells lifts Othello's two-line rule by 2.9 points on every fit set, while single-layer windows lose to cross-layer quiet-channel gates on every cell unit when four board games share the weights.
+3. **Zero-formula 1-bit black-box growth works without proxy heuristics or manual groups (16c-2).** Direct multi-block 5-fold OOF trial-and-error locates Othello `b3` on 12/12 runs, causal `t1` mean-ablation on the base model discovers all 9/9 Minesweeper row labels with zero Othello false positives (8n beats 24n full-formula: `0.859 / legal_safe 0.834`), and prune-grow-prune migrates 3/3 wrong starts cleanly and returns to `11d` bit for bit.
+4. **Single-block nonlinear SwiGLU ramps break the linear ceiling with zero direction labels and lower damage (16c-3).** Conditional 19-neuron upgrades keep simple rules (`h`, `v`) at 4 neurons, push `two` (30g) to `0.945` and `three` (60g) to `0.861`, and cut text KL below the 4-neuron linear units because `c` drops from 6 to 2.
+5. **Multi-block depth compiles into real weights, at higher engineering cost.** `compile_three_bn.py` preserves `0.899–0.905` (`BN-count`) and `0.852` (`BN-logistic`) on `0:30` with 106 neurons across 2 inserted empty blocks using zero-mean orthogonal readback, `w_m`-invariant margin cancellation, and exact SwiGLU uncompute.
+6. **Repeat on independent fit sets and avoid post-hoc proxy criteria.** Across 16b and 16c, testing three disjoint game slices caught single-slice flukes and ruled out hand-tuned multi-`c` block locators in favour of direct out-of-fold evaluation of the target metric.
 
 ## Limitations
 
-- Minesweeper from 10 games: the binary readout gives 0.748 against 16a's 0.787, and safety is 2–3 points lower than 16a's at 10 and 50 games. Minesweeper was fitted on one set of games only.
-- 16b leaks more than 16a per unit of strength: text KL up to 2.2e-3 (bpb +0.0008) on the three-line rule, and up to 6 of 4000 cube answers. Stage 14's decision treats this as a diagnostic. Nothing here caps it.
-- The three-line rule varies a lot between fit sets (0.748–0.845).
-- c is chosen on the fit positions themselves, not out of fold.
-- Still given by hand: the per-line legality concepts, the candidate row-label groups, and the rule. Growing from a referee's sparse feedback with none of these (stage 16c) is not done.
+- **Sparse 1-bit sample efficiency on `three`.** At 30 games, zero-label 16c-3 averages `0.810` and needs 60 games to reach `0.861` reliably; bridging 30 games to `0.87–0.90` currently requires old-rule per-direction supervision plus 2 inserted blocks (`compile_three_bn.py`, validated on slice `0:30` only).
+- **Minesweeper `boom` referee variance.** Without the `safe` solver, ~85% lucky-guess survival on 10-mine boards adds noise (`boom` slice 50–100 slipped to `b2`, `safe 0.884`, `legal_safe 0.775`; mean `0.815 ± 0.035` vs `safe` referee `0.834 ± 0.016`).
+- **Off-target damage remains a diagnostic.** 16c-3 lowers text KL to `4.3e-4` (`two`) and `9.9e-4` (`three` 60g) with 0 cube/Minesweeper losses, while 16b's `three` reaches `2.2e-3` (up to 6/4000 cube answers lost). Nothing caps KL during growth.
+- **Rules that require new game mechanics.** Stage 16 adapts rules that recombine representations already computed by the base model (legality, line counts, row labels); inventing wholly absent board features still requires training.
 
 ## Reusable Tools
 
-- `scripts/grow_plant.py` (16a): grows `cell`, `lines` and `group` units by out-of-fold gain. `--save_state` / `--resume` continue a fit from sufficient statistics on new games (`--game_range`).
-- `scripts/grow_16b.py` (16b): the binary veto with neutral cells, single- or cross-layer units by out-of-fold accuracy (`--force_mode` to force one), units saved whole with the base's u, and prune-grow-prune (`--prune 0` appends). Its input is the base or a model it grew before; `--rule normal` returns to the standard rule. `--fit_start` fits on another set of games. Tested by `tests/test_grow_16b.py`: with no units the model is the base bit for bit, and units that write nothing change no output.
+- `scripts/grow_plant.py` (16a): grows `cell`, `lines` and `group` units by out-of-fold gain; `--save_state` / `--resume` continue a fit from sufficient statistics.
+- `scripts/grow_16b.py` (16b): binary veto with neutral cells, single- or cross-layer units by out-of-fold accuracy, atomic unit checkpoints, and prune-grow-prune (`tests/test_grow_16b.py`).
+- `scripts/grow_16c.py` (16c-1): first 1-bit sparse referee growth prototype (`tests/test_grow_16c.py`).
+- `scripts/grow_16c2.py` (16c-2 & 16c-3): fixed-depth multi-block 5-fold OOF trial-and-error, causal `t1` base-model non-cell discovery, `--mines_referee {safe,boom}`, wrong-start migration / continual prune-grow-prune, and conditional nonlinear SwiGLU escalation (`--nonlin_M 8`, `tests/test_grow_16c2.py`).
+- `scripts/decision_map.py`, `scripts/block_power.py`, `scripts/veto_ceiling.py`, `scripts/three_errors.py`, `scripts/three_structure.py`: 16c mechanism and readout-structure diagnostics (layer read/survival maps, sample power, true-veto ceiling, multi-line error breakdown, hook-based readout comparison).
+- `scripts/compile_three_bn.py`: compiles the 2-empty-block nonlinear per-direction + 1-bit count circuit (`BN-logistic` / `BN-count`) into real `n_layer = 12` GPT weights with exact SwiGLU scratchpad uncompute.
 
 ## Reproduce
 
 ```bash
 B=ckpt/11d-quint-bidir-canon-120k.pt
-# 16a: grow by need from 10 games, then score
+# 16a: grow by need from 10 games, continue to 20 without the first 10
 uv run python scripts/grow_plant.py $B --game othello --rule two --game_range 0 10 --save_state runs/grow/two-s10.pt --out ckpt/16a-two.pt
-uv run python scripts/hrule_edit.py ckpt/16a-two.pt --rule two --no_edit --out runs/grow/eval-two.json
-# 16a: continue with games 10-20 without the first 10
 uv run python scripts/grow_plant.py $B --game othello --rule two --resume runs/grow/two-s10.pt --game_range 10 20 --out ckpt/16a-two-inc20.pt
-# 16b: grow on games 10-20, score, and check the other skills
+
+# 16b: grow on games 10-20, score, and switch rules
 uv run python scripts/grow_16b.py $B --game othello --rule two --fit_start 10 --fit_games 10 --out ckpt/16b-two.pt
-uv run python scripts/hrule_edit.py ckpt/16b-two.pt --rule two --no_edit --out runs/grow16b/eval-two.json
-uv run python scripts/offtarget.py $B ckpt/16b-two.pt --out runs/grow16b/off-two.json
-uv run python scripts/grow_16b.py $B --game mines --rule nb3 --fit_games 50 --out ckpt/16b-mines.pt
-uv run python scripts/mines_rule.py ckpt/16b-mines.pt --out runs/grow16b/eval-mines.json
-# 16b: switch rules (prune-grow-prune), and back to the standard rule
 uv run python scripts/grow_16b.py ckpt/16b-two.pt --game othello --rule v --out ckpt/16b-v.pt
 uv run python scripts/grow_16b.py ckpt/16b-v.pt --game othello --rule normal --out ckpt/16b-normal.pt
+
+# 16c-2: zero-formula 1-bit black-box growth (multi-block OOF + causal non-cell discovery)
+uv run python scripts/grow_16c2.py $B --game othello --rule three --fit_start 0 --fit_games 30 --out ckpt/16c2-three.pt
+uv run python scripts/grow_16c2.py $B --game mines --rule nb3 --fit_start 0 --fit_games 50 --out ckpt/16c2-mines.pt
+uv run python scripts/grow_16c2.py $B --game mines --rule nb3 --mines_referee boom --fit_start 0 --fit_games 50 --out ckpt/16c2-mines-boom.pt
+
+# 16c-3: conditional 19n nonlinear SwiGLU escalation (fixed 10 layers, zero direction labels)
+uv run python scripts/grow_16c2.py $B --game othello --rule two --fit_start 0 --fit_games 30 --nonlin_M 8 --out ckpt/16c3-two.pt
+uv run python scripts/grow_16c2.py $B --game othello --rule three --fit_start 0 --fit_games 60 --nonlin_M 8 --out ckpt/16c3-three60.pt
+
+# Score and check off-target damage
+uv run python scripts/hrule_edit.py ckpt/16c3-three60.pt --rule three --no_edit --out runs/grow16c3/eval-three60.json
+uv run python scripts/mines_rule.py ckpt/16c2-mines.pt --out runs/grow16c2/eval-mines.json
+uv run python scripts/offtarget.py $B ckpt/16c3-three60.pt --out runs/grow16c3/off-three60.json
+
+# 16c multi-block depth compilation diagnostic for three (n_layer = 12, 106n)
+uv run python scripts/compile_three_bn.py $B --fit 0:30 --kind BN-count --out runs/three_bn/bn-cnt-s0.pt
+uv run python scripts/compile_three_bn.py $B --fit 0:30 --kind BN-logistic --out runs/three_bn/bn-log-s0.pt
 ```
 
-On one GPU (RTX 5080 or similar), a growth from 10 games and its evaluation take about 3 minutes, and `offtarget.py` about a minute.
+On one GPU (RTX 5070 Ti / 5080), a 16a/16b run takes ~3 minutes, a 16c-2/16c-3 multi-block growth run ~2–4 minutes (with cached negative activations), `compile_three_bn.py` ~40 seconds, and `offtarget.py` ~1 minute.
