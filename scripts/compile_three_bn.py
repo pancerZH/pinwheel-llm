@@ -62,24 +62,12 @@ from three_structure import balanced_cut, logistic, mlp_probe  # noqa: E402
 torch.set_num_threads(4)
 
 
-def quiet_k_from_stats(R0, Rb, mub, nr_stats_b, k, avoid=()):
-    """Return k mutually orthogonal quiet unit directions and their stds, orthogonal to `avoid`."""
-    D = R0.size(-1)
-    C = torch.zeros(D, D, dtype=torch.float64, device="cuda")
-    mu0 = mean_res(R0)
-    n0 = len(R0) * R0.size(1)
-    for i in range(0, len(R0), 250):
-        Rc = R0[i : i + 250].reshape(-1, D).cuda().double() - mu0
-        C += (Rc.T @ Rc) / n0
-    nb = len(Rb) * Rb.size(1)
-    for i in range(0, len(Rb), 250):
-        Rc = Rb[i : i + 250].reshape(-1, D).cuda().double() - mub
-        C += (Rc.T @ Rc) / nb
-    outer_mm = torch.outer(mub, mub)
-    for mean_k, err_k in nr_stats_b.values():
-        mk = mean_k.cuda()
-        C += err_k.cuda() - torch.outer(mk, mub) - torch.outer(mub, mk) + outer_mm
-    n_sets = 2 + len(nr_stats_b)
+def quiet_k_on_tensor(R_sub, k, avoid=()):
+    """Return k mutually orthogonal quiet unit directions (and stds) of R_sub (N, D), orthogonal to `avoid`."""
+    D = R_sub.size(-1)
+    X = R_sub.cuda().double()
+    Xc = X - X.mean(0, keepdim=True)
+    C = (Xc.T @ Xc) / max(1, len(Xc))
     scale_pen = C.diagonal().max() * 10
     for a in avoid:
         ad = a.cuda().double()
@@ -87,7 +75,7 @@ def quiet_k_from_stats(R0, Rb, mub, nr_stats_b, k, avoid=()):
         C += scale_pen * torch.outer(ad, ad)
     lam, vec = torch.linalg.eigh(C)
     dirs = [vec[:, j].float() for j in range(k)]
-    sds = [lam[j].clamp(min=0).sqrt().item() / (n_sets ** 0.5) for j in range(k)]
+    sds = [lam[j].clamp(min=0).sqrt().item() for j in range(k)]
     return dirs, sds
 
 
@@ -145,8 +133,8 @@ def main():
     ap.add_argument("--mlp_wd", type=float, default=1e-2)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--alpha_s", type=float, default=20.0, help="sharpen quiet-channel amplitude (in sd units)")
-    ap.add_argument("--alpha_q", type=float, default=15.0, help="logit quiet-channel amplitude (in sd units per unit logit)")
-    ap.add_argument("--alpha_p", type=float, default=20.0, help="count-score quiet-channel amplitude (in sd units)")
+    ap.add_argument("--alpha_q", type=float, default=12.0, help="logit quiet-channel amplitude (in game-cell sd units)")
+    ap.add_argument("--alpha_p", type=float, default=15.0, help="count-score quiet-channel amplitude (in game-cell sd units)")
     ap.add_argument("--eps_dir", type=float, default=0.25, help="half-width of per-direction step around logit=0")
     ap.add_argument("--k_dir", type=float, default=20.0, help="steepness of per-direction step")
     ap.add_argument("--eps_veto", type=float, default=0.10, help="half-width of final veto step around cut")
@@ -269,19 +257,20 @@ def main():
         print("[compile-bn] Stage 1 mlp_probe fit acc: " + " ".join(f"{a:.4f}" for a in p_acc)
               + " | rec: " + " ".join(f"{r:.3f}" for r in p_rec), flush=True)
 
-        # Pick 8 mutually orthogonal quiet channels q_0..q_7 + 1 channel p_dir (9 total, orthogonal to s_dir!)
-        q_and_p, sd_qp = quiet_k_from_stats(R_base[2], R3, mean_res(R3), NR_stats_base[3], k=9, avoid=[s_dir])
+        # Pick 8 mutually orthogonal quiet channels q_0..q_7 + 1 channel p_dir on Othello empty cells alone
+        # (exact compile_plant principle: per-direction/count channels stay quiet on the game only, while
+        # their writes are gated by cross-task quiet mask w_m so they write ~0 on all other tasks!)
+        q_and_p, sd_qp = quiet_k_on_tensor(R3[is_cell_fit], k=9, avoid=[s_dir, u_cell])
         q_dirs, sd_q = q_and_p[:8], sd_qp[:8]
         p_dir, sd_p_ch = q_and_p[8], sd_qp[8]
 
-        # Scale each channel d so 1 unit of logit_d has amplitude alpha_q * sd_q[d], capped so total rms stays small
+        # Scale each channel d so typical signal stands alpha_q * sd_q[d] above game-cell noise while total
+        # delta norm stays tiny (~1-3 vs resid norm ~20), preserving base Othello moves and RMSNorm scale!
         logit_sd = logits_fit_cells.std(0).clamp(min=1.0)
-        # Keep typical signal ~ 15 * sd_q[d] (clearly above background noise, yet tiny vs resid norm ~20)
         amp_q = torch.tensor([args.alpha_q * max(sd_q[d], 1e-3) / logit_sd[d].item() for d in range(8)], device="cuda")
-        # Check expected residual perturbation norm on cells
         est_norm = float(torch.sqrt(((amp_q * logit_sd) ** 2).sum()))
-        print(f"[compile-bn] Stage 1 quiet channels: sd_q=[{min(sd_q):.4f}..{max(sd_q):.4f}], "
-              f"amp_q=[{amp_q.min():.4f}..{amp_q.max():.4f}], est_delta_norm={est_norm:.3f} (vs resid norm ~20)", flush=True)
+        print(f"[compile-bn] Stage 1 quiet channels (game-cell): sd_q=[{min(sd_q):.4f}..{max(sd_q):.4f}], "
+              f"sd_p={sd_p_ch:.4f}, amp_q=[{amp_q.min():.4f}..{amp_q.max():.4f}], est_delta_norm={est_norm:.3f}", flush=True)
 
         # Compile 64 hidden SwiGLU neurons + 1 bias neuron into blocks[3].mlp (all up-gated by w_m3!)
         # gate_h = W1[h]/sd_p + (b1[h] - (W1[h]/sd_p)@mu_p) * w_c3
