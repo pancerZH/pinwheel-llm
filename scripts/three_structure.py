@@ -11,7 +11,8 @@ own greedy move, accumulated over rounds (round 0: the base). Only the readout d
 Every readout is ridge on {0, 1} (1: rejected) or class-balanced logistic regression, with its cut at the best balanced
 accuracy on its own labels. --sites moves the read (blocks[r].mlp's input) and the write (block w's input) apart. The
 write is a hook adding -c u at block w's input to the cells read as vetoed (u: the base's decision bus there on the
-fit positions), not compiled neurons. Evaluated on veto_ceiling.py's positions.
+fit positions), not compiled neurons; --writes soft weighs it by sigmoid(slope (z - cut)) instead. Evaluated on
+veto_ceiling.py's positions; --diag reports the per-direction probes' errors by the cell's true line count.
 
     uv run python scripts/three_structure.py ckpt/11d-quint-bidir-canon-120k.pt --fit 0:30 --out x.json
 """
@@ -77,11 +78,27 @@ def balanced_cut(s, y):
     return s_sorted[(tp / ys.sum() + tn / (1 - ys).sum()).argmax()]
 
 
-def classifier(X, y, kind="ridge"):
-    """Ridge on {0, 1} or logistic regression, cut where the balanced accuracy on (X, y) is best."""
+def classifier(X, y, kind="ridge", slope=None):
+    """Ridge on {0, 1} or logistic regression, cut where the balanced accuracy on (X, y) is best: the veto's weight is
+    1 above the cut (hard), or sigmoid(slope (z - cut)) (soft)."""
     f = ridge(X, y[:, None].float()) if kind == "ridge" else logistic(X, y)
     t = balanced_cut(f(X)[:, 0], y)
-    return lambda Z: f(Z)[..., 0] > t
+    if slope is None:
+        return lambda Z: (f(Z)[..., 0] > t).float()
+    return lambda Z: torch.sigmoid(slope * (f(Z)[..., 0] - t))
+
+
+def errors_by_lines(P, cut, parts, nl):
+    """Per cell group of the true line count (1, 2, 3, >= 4): the rate of lines read on the empty directions, of lines
+    missed, and of cells with all eight directions right."""
+    pred = P > cut
+    out = {}
+    for g, m in (("1", nl == 1), ("2", nl == 2), ("3", nl == 3), (">=4", nl >= 4)):
+        pr, pa = pred[m], parts[m]
+        out[g] = {"n": int(m.sum()), "false_line": (pr & ~pa).float().sum().item() / max((~pa).sum().item(), 1),
+                  "missed_line": (~pr & pa).float().sum().item() / max(pa.sum().item(), 1),
+                  "all8": (pr == pa).all(-1).float().mean().item()}
+    return out
 
 
 def main():
@@ -96,6 +113,9 @@ def main():
     ap.add_argument("--kinds", default="A-ridge,B-soft-ridge,B-ridge", help="structure-classifier, or B-count")
     ap.add_argument("--probe_cut", choices=("zero", "balanced"), default="zero",
                     help="each direction's step at 0, or at its best balanced accuracy on the fit positions")
+    ap.add_argument("--writes", default="hard", help="hard and/or soft, comma separated")
+    ap.add_argument("--slope", type=float, default=2.0, help="the soft write's sigmoid slope on the readout's logit")
+    ap.add_argument("--diag", action="store_true", help="per-direction probe errors by the cell's line count")
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
     torch.set_grad_enabled(False)
@@ -121,9 +141,10 @@ def main():
     kept = ((ok & efav).any(1) & (efav & ~ok).any(1)).nonzero()[:, 0].tolist()
     data = rule_set(G, tok, ev, rule, n_max=len(ev))
     nl = torch.stack([G.parts(ev_sts[i]).sum(1) for i in kept]) * data.cells
+    eparts = torch.stack([G.parts(ev_sts[i]).bool() for i in kept]) & data.cells[..., None]
     print(f"[structure] fit games {s}-{e}: {len(x)} positions; eval {len(data.x)} positions", flush=True)
 
-    res = {"fit": args.fit, "c": args.c, "probe_cut": args.probe_cut, "eval_n": len(data.x), "sites": {}}
+    res = {"fit": args.fit, "c": args.c, "probe_cut": args.probe_cut, "slope": args.slope, "eval_n": len(data.x), "sites": {}}
     for sw in args.sites.split(","):
         rb, wb = map(int, sw.split(":"))
         F, Rw = site(base, x, G.pos, rb, wb)
@@ -140,15 +161,32 @@ def main():
         out = res["sites"][sw] = {"probe_acc": pacc.tolist(), "probe_recall": rec.tolist(), "runs": {}}
         print(f" read {rb} write {wb}: per-direction probe accuracy " + " ".join(f"{a:.4f}" for a in pacc.tolist())
               + "; recall on the lines " + " ".join(f"{a:.3f}" for a in rec.tolist()), flush=True)
-        for kind in args.kinds.split(","):
+        if args.diag:
+            fnl = parts[cells].sum(-1)
+            ec = data.cells.cuda()
+            Pe = probe(Fe[ec])
+            for cname, c0 in (("zero", torch.zeros_like(cut)),
+                              ("balanced", torch.stack([balanced_cut(P[:, j], parts[cells][:, j])
+                                                        for j in range(P.size(1))]))):
+                d = out.setdefault("diag", {})[cname] = {
+                    "fit": errors_by_lines(P, c0, parts[cells], fnl),
+                    "eval": errors_by_lines(Pe, c0, eparts.cuda()[ec], nl.cuda()[ec])}
+                for where in ("fit", "eval"):
+                    print(f"  diag {cname:8s} {where:4s}: " + "; ".join(
+                        f"{g} lines (n {v['n']}) false {v['false_line']:.4f} missed {v['missed_line']:.4f} "
+                        f"all8 {v['all8']:.3f}" for g, v in d[where].items()), flush=True)
+        for kind, wr in ((k, w) for k in args.kinds.split(",") for w in args.writes.split(",")):
+            slope = args.slope if wr == "soft" else None
             hist = []
             if kind == "B-count":  # the rule's own count on the thresholded probes (a diagnostic)
-                pred = ((probe(Fe) > cut).sum(-1) <= lines).cpu() & data.cells
+                if wr == "soft":
+                    continue
+                pred = (((probe(Fe) > cut).sum(-1) <= lines).cpu() & data.cells).float()
             else:
                 struct, how = kind.rsplit("-", 1)
                 Xall = feats[struct](F)
                 lab_x, lab_y = [], []
-                veto = torch.zeros_like(cells)
+                veto = torch.zeros_like(cells, dtype=torch.float)
                 for r in range(args.rounds):
                     model = Write(base, wb, args.c, veto, u, G.pos) if r else base
                     mv = greedy_move(model, x, *ans, batch_size=len(x)).cuda()
@@ -157,15 +195,17 @@ def main():
                     lab_x.append(Xall[idx, mv[idx]])
                     lab_y.append(~verdict[idx])
                     hist.append(verdict.float().mean().item())
-                    clf = classifier(torch.cat(lab_x), torch.cat(lab_y), how)
-                    veto = clf(Xall) & cells
-                pred = clf(feats[struct](Fe)).cpu() & data.cells
+                    clf = classifier(torch.cat(lab_x), torch.cat(lab_y), how, slope)
+                    veto = clf(Xall) * cells
+                pred = clf(feats[struct](Fe)).cpu() * data.cells
             rate = mass(Write(base, wb, args.c, pred, u, G.pos), data)[1]
-            miss2 = (~pred & (nl == 2)).sum().item() / (nl == 2).sum().item()
-            false3 = (pred & (nl == 3)).sum().item() / (nl == 3).sum().item()
-            out["runs"][kind] = {"fit_pass_by_round": hist, "eval": rate, "miss_2lines": miss2,
+            # the veto's mean weight missing on 2-line cells and given to 3-line cells
+            miss2 = (1 - pred)[nl == 2].mean().item()
+            false3 = pred[nl == 3].mean().item()
+            name = kind if wr == "hard" else f"{kind}+soft"
+            out["runs"][name] = {"fit_pass_by_round": hist, "eval": rate, "miss_2lines": miss2,
                                  "false_veto_3lines": false3}
-            print(f"  {kind:13s}: eval {rate:.3f}; misses on 2-line cells {miss2:.3f}, false vetoes on 3-line cells "
+            print(f"  {name:18s}: eval {rate:.3f}; misses on 2-line cells {miss2:.3f}, false vetoes on 3-line cells "
                   f"{false3:.3f}; fit pass by round " + " ".join(f"{h:.3f}" for h in hist), flush=True)
         del F, Fe, Rw
         torch.cuda.empty_cache()
