@@ -44,6 +44,7 @@ os.environ.setdefault("OPENBLAS_NUM_THREADS", "4")
 
 import numpy as np
 import torch
+import torch.nn as nn
 import torch.nn.functional as F
 
 from pinwheel import mines as pw_mines
@@ -681,6 +682,138 @@ def fit_unified_from_ctx(ctx, active_mask, y_bin, folds_act, tries, args):
     return cross if better else single
 
 
+def compile_nonlin_ramps(W_g, t_lo, log_w, alpha, bias0, w_es, w_m, scale, k_r=4.0):
+    """Compile M bounded SwiGLU ramps + bias0*e gated by quiet mask w_m into (2M+1, D) gate/up tensors."""
+    with torch.no_grad():
+        width = F.softplus(log_w) + 0.15
+        Wg_eff = W_g / scale
+        gates = [10.0 * w_es[None, :]]
+        ups = [(bias0 / 10.0) * w_m[None, :]]
+        for j in range(len(W_g)):
+            gj = Wg_eff[j]
+            wj = width[j].item()
+            tl = t_lo[j].item()
+            aj = alpha[j].item()
+            gates.append((k_r * (gj - tl * w_es))[None, :])
+            gates.append((k_r * (gj - (tl + wj) * w_es))[None, :])
+            up_j = (aj / (k_r * wj)) * w_m
+            ups.append(up_j[None, :])
+            ups.append((-up_j)[None, :])
+        return torch.cat(gates, 0).cpu(), torch.cat(ups, 0).cpu()
+
+
+def fit_nonlin_from_ctx(ctx, active_mask, y_bin, folds_act, M=8, wds=(0.3, 0.5, 1.0),
+                        max_steps=500, eval_every=50, beta=6.0, k_r=4.0):
+    """Fit M bounded SwiGLU ramps (2M+1 neurons in blocks[b].mlp, reusing 2n sharpen in b-1) from 1-bit labels.
+
+    Selects (wd, early-stop step) strictly by 5-fold OOF AUROC and returns 5 leak-free outer-fold (gate, up)
+    pairs plus full-data compiled weights. Zero per-direction labels, fixed 10-layer architecture.
+    """
+    Xa = ctx["X_s_site"][active_mask].cuda().float()
+    D = Xa.size(-1)
+    scale = D ** 0.5
+    Xn = Xa / scale
+    e_val = (Xa @ ctx["w_es"]).detach()
+    y_f = y_bin.cuda().float()
+    if int(y_bin.sum()) < 5 or int((~y_bin).sum()) < 5:
+        return None
+
+    def train_one(tr_mask, wd, steps, seed):
+        torch.manual_seed(seed)
+        W_g = nn.Parameter(torch.randn(M, D, device="cuda") * (1.0 / D ** 0.5))
+        t_lo = nn.Parameter(torch.randn(M, device="cuda") * 0.2)
+        log_w = nn.Parameter(torch.full((M,), -0.2, device="cuda"))
+        alpha = nn.Parameter(torch.zeros(M, device="cuda"))
+        bias0 = nn.Parameter(torch.tensor(0.5, device="cuda"))
+        opt = torch.optim.AdamW([
+            {"params": [W_g], "weight_decay": wd},
+            {"params": [alpha], "weight_decay": 5e-2},
+            {"params": [t_lo, log_w, bias0], "weight_decay": 1e-3},
+        ], lr=1.5e-2)
+        xt, yt, et = Xn[tr_mask], y_f[tr_mask], e_val[tr_mask]
+        pw = (yt == 0).sum().float() / yt.sum().clamp(min=1).float()
+        wtr = torch.where(yt > 0.5, pw, torch.ones_like(yt))
+        wtr = wtr / wtr.mean()
+        for _ in range(steps):
+            z = xt @ W_g.T
+            width = F.softplus(log_w) + 0.15
+            rmp = (F.silu(k_r * (z - t_lo * et[:, None]))
+                   - F.silu(k_r * (z - (t_lo + width) * et[:, None]))) / (k_r * width[None, :])
+            fo = bias0 * et + (rmp * alpha[None, :]).sum(-1)
+            loss = (F.binary_cross_entropy_with_logits(beta * (fo - 0.5), yt, reduction="none") * wtr).mean() \
+                 + 0.5 * (F.relu(-fo).square() + F.relu(fo - 1.0).square()).mean()
+            opt.zero_grad()
+            loss.backward()
+            opt.step()
+        return W_g, t_lo, log_w, alpha, bias0
+
+    best_cfg = None
+    for wd in wds:
+        oofs = {s: torch.zeros(len(Xa)) for s in range(eval_every, max_steps + 1, eval_every)}
+        for f in range(5):
+            tr, te = folds_act != f, folds_act == f
+            if int(y_bin[tr].sum()) < 2 or int((~y_bin[tr]).sum()) < 2 or not te.any():
+                continue
+            torch.manual_seed(f)
+            W_g = nn.Parameter(torch.randn(M, D, device="cuda") * (1.0 / D ** 0.5))
+            t_lo = nn.Parameter(torch.randn(M, device="cuda") * 0.2)
+            log_w = nn.Parameter(torch.full((M,), -0.2, device="cuda"))
+            alpha = nn.Parameter(torch.zeros(M, device="cuda"))
+            bias0 = nn.Parameter(torch.tensor(0.5, device="cuda"))
+            opt = torch.optim.AdamW([
+                {"params": [W_g], "weight_decay": wd},
+                {"params": [alpha], "weight_decay": 5e-2},
+                {"params": [t_lo, log_w, bias0], "weight_decay": 1e-3},
+            ], lr=1.5e-2)
+            xt, yt, et = Xn[tr], y_f[tr], e_val[tr]
+            pw = (yt == 0).sum().float() / yt.sum().clamp(min=1).float()
+            wtr = torch.where(yt > 0.5, pw, torch.ones_like(yt))
+            wtr = wtr / wtr.mean()
+            xe, ee = Xn[te], e_val[te]
+            for step in range(1, max_steps + 1):
+                z = xt @ W_g.T
+                width = F.softplus(log_w) + 0.15
+                rmp = (F.silu(k_r * (z - t_lo * et[:, None]))
+                       - F.silu(k_r * (z - (t_lo + width) * et[:, None]))) / (k_r * width[None, :])
+                fo = bias0 * et + (rmp * alpha[None, :]).sum(-1)
+                loss = (F.binary_cross_entropy_with_logits(beta * (fo - 0.5), yt, reduction="none") * wtr).mean() \
+                     + 0.5 * (F.relu(-fo).square() + F.relu(fo - 1.0).square()).mean()
+                opt.zero_grad()
+                loss.backward()
+                opt.step()
+                if step in oofs:
+                    with torch.no_grad():
+                        ze = xe @ W_g.T
+                        w_e_ = F.softplus(log_w) + 0.15
+                        rmpe = (F.silu(k_r * (ze - t_lo * ee[:, None]))
+                                - F.silu(k_r * (ze - (t_lo + w_e_) * ee[:, None]))) / (k_r * w_e_[None, :])
+                        oofs[step][te] = (bias0 * ee + (rmpe * alpha[None, :]).sum(-1)).cpu()
+        for s, o in oofs.items():
+            auc = auroc(o, y_bin)
+            if best_cfg is None or auc > best_cfg[0]:
+                best_cfg = (auc, wd, s)
+
+    if best_cfg is None:
+        return None
+    best_auc, wd_best, stp_best = best_cfg
+    fold_gu = []
+    for f in range(5):
+        tr = folds_act != f
+        if int(y_bin[tr].sum()) < 2 or int((~y_bin[tr]).sum()) < 2:
+            tr = torch.ones(len(Xa), dtype=torch.bool)
+        pf = train_one(tr, wd_best, stp_best, seed=f)
+        fold_gu.append(compile_nonlin_ramps(*pf, ctx["w_es"], ctx["w_m"], scale, k_r))
+    p_full = train_one(torch.ones(len(Xa), dtype=torch.bool), wd_best, stp_best, seed=0)
+    g_full, u_full = compile_nonlin_ramps(*p_full, ctx["w_es"], ctx["w_m"], scale, k_r)
+    mf, mt, fires_nl, mh = measure_external_fire(ctx["held_nx_s"], g_full, u_full)
+    return {
+        "mode": f"cross-nl{M}", "prev": ctx["sharp_cpu"], "gate": g_full, "up": u_full,
+        "fold_gu": fold_gu, "avoid_dir": ctx["s_dir_cpu"],
+        "auroc": best_auc, "bal_acc": best_auc, "wd": wd_best, "steps": stp_best,
+        "max_fire": mf, "max_hard": mh, "max_task": mt, "fires": fires_nl,
+    }
+
+
 def make_unit(name, kind, ctx, cand, c_val):
     down_c = (-c_val * ctx["u_site"])[:, None].expand(-1, len(cand["gate"])).cpu()
     return {
@@ -843,7 +976,7 @@ def grow_site_multiblock(
     fin_logs = {}
     for b in finalists:
         st = r0_results[b]
-        best_b = (st["oof"], st["c"], st["cand"], len(st["seen"]))
+        best_b = (st["oof"], st["c"], st["cand"], dict(st["seen"]), st["mv"], st["ok"])
         seen_b = st["seen"]
         cur_mv, cur_ok = st["mv"], st["ok"]
         b_hist = [{"round": 0, "pool": len(seen_b), "mode": st["cand"]["mode"],
@@ -872,7 +1005,7 @@ def grow_site_multiblock(
             b_hist.append({"round": rnd, "pool": len(seen_b), "new_q": new_q, "mode": cand_r["mode"],
                            "bal_acc": cand_r["bal_acc"], "c": c_r, "oof": oof_r})
             if c_r > 0 and oof_r > best_b[0] + 1e-9:
-                best_b = (oof_r, c_r, cand_r, len(seen_b))
+                best_b = (oof_r, c_r, cand_r, dict(seen_b), mv_r, ok_r)
                 cur_mv, cur_ok = mv_r, ok_r
             else:
                 break
@@ -880,13 +1013,52 @@ def grow_site_multiblock(
         fin_logs[b] = b_hist
         print(f"  [{tag}] finalist b={b}: " + " -> ".join(f"r{h['round']}:{h['oof']:.3f}(c={h['c']:g})" for h in b_hist), flush=True)
         if best_overall is None or best_b[0] > best_overall[0] + 1e-9:
-            best_overall = (best_b[0], b, best_b[1], best_b[2], best_b[3])
+            best_overall = (best_b[0], b, best_b[1], best_b[2], best_b[3], best_b[4], best_b[5])
 
-    oof_win, b_win, c_win, cand_win, _ = best_overall
+    oof_win, b_win, c_win, cand_win, seen_win, mv_win, ok_win = best_overall
+
+    # Stage 16c-3: optional zero-label nonlinear SwiGLU auto-escalation on winning block b_win
+    nl_hist = []
+    if (args.nonlin_M > 0 and kind == "cell" and ctxs[b_win]["has_cross"]
+            and int(round((1.0 - oof_win) * n_all)) >= 10):
+        seen_nl = dict(seen_win)
+        cur_mv_nl, cur_ok_nl = mv_win, ok_win
+        for rnd in range(args.max_rounds):
+            if rnd > 0 and cur_mv_nl is not None:
+                s_idx = moves_to_site_indices(G, ans, cur_mv_nl, kind, t1_to_site_idx)
+                new_q = 0
+                for i, (sj, ok) in enumerate(zip(s_idx.tolist(), cur_ok_nl.tolist())):
+                    if sj >= 0 and (i, sj) not in seen_nl:
+                        seen_nl[(i, sj)] = not ok
+                        new_q += 1
+                queries += new_q
+                if new_q == 0:
+                    break
+            am, yb, fa = pool_to_site_tensors(seen_nl, n_all, n_sites, fold_all)
+            cand_nl = fit_nonlin_from_ctx(ctxs[b_win], am, yb, fa, M=args.nonlin_M)
+            if cand_nl is None:
+                break
+            c_nl, oof_nl, _, mv_nl, ok_nl = eval_oof_inplace(
+                base_sd, base_cfg, base_units, ctxs[b_win], cand_nl,
+                xp_all, sts_all, fold_all, ans, G, rule, base_pass, mines_sets=mines_sets,
+            )
+            nl_hist.append({"round": rnd, "pool": len(seen_nl), "wd": cand_nl["wd"], "steps": cand_nl["steps"],
+                            "auroc": cand_nl["auroc"], "c": c_nl, "oof": oof_nl, "max_fire": cand_nl["max_fire"]})
+            print(f"  [{tag}] nonlin M={args.nonlin_M} b={b_win} r{rnd}: pool={len(seen_nl)} "
+                  f"(wd={cand_nl['wd']}, stp={cand_nl['steps']}, auc={cand_nl['auroc']:.4f}, "
+                  f"E[a^2]={cand_nl['max_fire']:.2e}) -> c={c_nl:g} oof={oof_nl:.3f} (vs lin {oof_win:.3f})", flush=True)
+            if c_nl > 0 and oof_nl > oof_win + 1e-9:
+                oof_win, c_win, cand_win = oof_nl, c_nl, cand_nl
+                cur_mv_nl, cur_ok_nl = mv_nl, ok_nl
+            else:
+                break
+
     unit_win = make_unit(f"{rule}-{kind}-b{b_win}", kind, ctxs[b_win], cand_win, c_win)
     print(f"  [{tag}] -> WINNER block={b_win} ({cand_win['mode']}, {unit_neurons(unit_win)}n, c={c_win:g}, "
           f"5-fold OOF {base_pass:.3f} -> {oof_win:.3f})", flush=True)
-    return unit_win, oof_win, queries, {"r0": {b: r0_results[b]["oof"] for b in r0_results}, "finalists": fin_logs}, ctxs[b_win], cand_win
+    return unit_win, oof_win, queries, {
+        "r0": {b: r0_results[b]["oof"] for b in r0_results}, "finalists": fin_logs, "nonlin": nl_hist
+    }, ctxs[b_win], cand_win
 
 
 # ---------------------------------------------------------------------------
@@ -1058,6 +1230,8 @@ def main():
     ap.add_argument("--top_k", type=int, default=2, help="top-k blocks from R0 refined across active rounds")
     ap.add_argument("--max_rounds", type=int, default=3, help="active-pool closed-loop refit rounds")
     ap.add_argument("--discover_noncell", type=int, default=1, help="1: enable 16c-2b auto non-cell discovery")
+    ap.add_argument("--nonlin_M", type=int, default=8,
+                    help="16c-3 zero-label nonlinear bounded SwiGLU ramps (2M+3n total) auto-escalation; 0 disables")
     ap.add_argument("--force_noncell_try", action="store_true", help="negative-control stress test: force trying top non-cell")
     ap.add_argument("--mines_referee", choices=("safe", "boom"), default="safe",
                     help="Minesweeper referee base check: 'safe' (visible-board proven-safe) or 'boom' (real-game non-mine)")

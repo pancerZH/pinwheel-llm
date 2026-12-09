@@ -129,3 +129,35 @@ def test_mines_boom_referee_penalizes_mines_without_solver():
     # Clicking a non-mine unopened cell passes normal rule under boom referee
     non_mine_hidden = next(i for i, v in enumerate(st) if v < 0 and i not in ms[0])
     assert bool(referee(GAMES["mines"], [st], torch.tensor([non_mine_hidden]), "normal", mines_sets=ms)[0])
+
+
+def test_compile_nonlin_ramps_matches_swiglu_formula():
+    import torch.nn.functional as F
+    from grow_16c2 import compile_nonlin_ramps
+
+    torch.manual_seed(0)
+    D, M, k_r = 32, 4, 4.0
+    scale = D ** 0.5
+    X = torch.randn(16, D, device="cuda")
+    w_es = torch.randn(D, device="cuda")
+    # Project X so e_val = X @ w_es == 1.0 (as on board cells)
+    X = X - ((X @ w_es)[:, None] - 1.0) * w_es[None, :] / (w_es.norm() ** 2)
+    w_m = torch.randn(D, device="cuda")
+    W_g = torch.randn(M, D, device="cuda") * 0.2
+    t_lo = torch.randn(M, device="cuda") * 0.2
+    log_w = torch.zeros(M, device="cuda")
+    alpha = torch.randn(M, device="cuda")
+    bias0 = torch.tensor(0.4, device="cuda")
+
+    gates, ups = compile_nonlin_ramps(W_g, t_lo, log_w, alpha, bias0, w_es, w_m, scale, k_r)
+    assert gates.shape == (2 * M + 1, D) and ups.shape == (2 * M + 1, D)
+    got = (F.silu(X @ gates.cuda().T) * (X @ ups.cuda().T)).sum(-1)
+
+    e_val = X @ w_es
+    m_val = X @ w_m
+    z = (X / scale) @ W_g.T
+    width = F.softplus(log_w) + 0.15
+    rmp = (F.silu(k_r * (z - t_lo * e_val[:, None]))
+           - F.silu(k_r * (z - (t_lo + width) * e_val[:, None]))) / (k_r * width[None, :])
+    ref = (bias0 * e_val + (rmp * alpha[None, :]).sum(-1)) * m_val
+    assert torch.allclose(got, ref, atol=1e-4, rtol=1e-4)
