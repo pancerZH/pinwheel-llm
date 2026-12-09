@@ -8,11 +8,11 @@ import torch
 from pinwheel.model import GPT, GPTConfig
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
-from grow_16c import greedy_move, pool_to_tensors, prob_of_cell, split_tr_ho  # noqa: E402
+from grow_16c import greedy_move, pool_to_tensors, split_tr_ho  # noqa: E402
 from plant_games import GAMES, cell_scores  # noqa: E402
 
 
-def test_greedy_move_and_prob_match_cell_scores():
+def test_greedy_move_matches_cell_scores():
     torch.manual_seed(0)
     cfg = GPTConfig(vocab_size=64, n_layer=2, n_head=2, n_kv_head=1, d_model=32, d_ff=64, max_seq_len=32)
     m = GPT(cfg).cuda().eval()
@@ -20,13 +20,9 @@ def test_greedy_move_and_prob_match_cell_scores():
     first = [1, 2, 3, 4]
     second = [5, 6, 7, 8]
     cell_of = torch.arange(16).view(4, 4)
-    lp_ref, g_ref = cell_scores(m, x, first, second, cell_of, batch_size=6)
+    _, g_ref = cell_scores(m, x, first, second, cell_of, batch_size=6)
     g_fast = greedy_move(m, x, first, second, cell_of, batch_size=6)
     assert torch.equal(g_fast, g_ref)
-    cells = torch.randint(0, 16, (12,))
-    p_fast = prob_of_cell(m, x, cells, first, second, cell_of, batch_size=6)
-    p_ref = lp_ref.exp()[torch.arange(12), cells]
-    assert torch.allclose(p_fast, p_ref, atol=1e-5)
 
 
 def test_split_tr_ho_whole_games_disjoint():

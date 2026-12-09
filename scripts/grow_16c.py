@@ -4,9 +4,10 @@ Removes both the hand-written rule formula (allowed() over all cells) and hand-g
 concept labels (lines) from grow_16b.py. The new rule exists ONLY inside a black-box referee that
 checks the single cell the model chooses on each position and returns 1 bit (legal / illegal):
 
-  1. Zero-formula block localization (locate_sparse): hooks block L's input with -c*u ONLY on the
-     single rejected cell of round-0 failed positions, picking the block whose intervention yields
-     the highest black-box referee pass rate.
+  1. Base-game interface localization (locate_base): finds the base model's multi-cell read-out
+     block from ordinary base games alone (no new rule needed), by randomly splitting each position's
+     base-legal moves 50/50, vetoing one half with -3*u (stage 14's c=3), and picking argmax mass on
+     the kept half (zero new constants, zero rule leakage).
   2. Multi-round closed-loop sparse growth (on 80% train / 20% held-out fit games):
        - Phase A (active-pool refit, up to --max_rounds): each round decodes greedy moves on train
          positions, queries the referee only on unseen (position, cell) pairs, adds them to the
@@ -17,7 +18,8 @@ checks the single cell the model chooses on each position and returns 1 bit (leg
          Phase A, fits a residual 4n unit on the surviving mistakes vs passes; kept only if held-out
          referee pass rate rises by >= 0.01.
   3. Sparse prune-grow-prune continual switching: reuses grow_16b's atomic units and anchored base
-     bus u, evaluating both pre-prune and post-prune strictly by held-out referee pass rate.
+     bus u, evaluating both pre-prune and post-prune strictly by held-out referee pass rate, with an
+     unblinded fresh-branch check whenever a prior unit survives post-prune.
 """
 
 import argparse
@@ -38,7 +40,7 @@ from pinwheel.model import GPT, GPTConfig
 from pinwheel.tokenizer import load_tokenizer
 
 sys.path.insert(0, str(Path(__file__).parent))
-from compile_plant import Write, collect, negative_prompts  # noqa: E402
+from compile_plant import Write, collect, mass, negative_prompts  # noqa: E402
 from grow_16b import (  # noqa: E402
     assemble_from_units,
     assemble_or_empty,
@@ -129,65 +131,41 @@ def split_tr_ho(G, items, ho_frac=0.2):
 
 
 @torch.no_grad()
-def prob_of_cell(model, x, cells, first, second, cell_of, batch_size=250):
-    """Exact 2-pass probability P(answer == cells[i]) for the specified cell of each position."""
-    dev = next(model.parameters()).device
-    a_of = torch.zeros(cell_of.numel(), dtype=torch.long)
-    b_of = torch.zeros(cell_of.numel(), dtype=torch.long)
-    for a in range(cell_of.size(0)):
-        for b in range(cell_of.size(1)):
-            a_of[cell_of[a, b]] = a
-            b_of[cell_of[a, b]] = b
-    f_all = torch.tensor([first[a_of[c]] for c in cells.tolist()], dtype=torch.long)
-    s_all = torch.tensor([second[b_of[c]] for c in cells.tolist()], dtype=torch.long)
-    out = []
-    for i in range(0, len(x), batch_size):
-        xb = x[i : i + batch_size].to(dev)
-        ft = f_all[i : i + batch_size].to(dev)
-        st = s_all[i : i + batch_size].to(dev)
-        with torch.autocast("cuda", dtype=torch.bfloat16):
-            l1 = model(xb, last=True)[:, -1].float()
-            l2 = model(torch.cat([xb, ft[:, None]], 1), last=True)[:, -1].float()
-        lp1 = torch.log_softmax(l1, -1).gather(1, ft[:, None])[:, 0]
-        lp2 = torch.log_softmax(l2, -1).gather(1, st[:, None])[:, 0]
-        out.append((lp1 + lp2).exp().cpu())
-    return torch.cat(out)
-
-
-@torch.no_grad()
-def locate_sparse(G, model, xp_tr, sts_tr, ans, rule, c=3.0, max_pos=250):
-    """Zero-formula block localization: write -c*u ONLY on the rejected move and pick argmax(1 - P(rejected))."""
-    pass0, mv0, ok0 = eval_referee_pass(model, xp_tr, sts_tr, ans, G, rule)
-    fail = (~ok0 & (mv0 >= 0)).nonzero()[:, 0]
-    if len(fail) == 0:
+def locate_base(G, model, xp_tr, sts_tr, ans, c=3.0, max_pos=300, seed=0):
+    """Base-game interface localization (no new rule): split base-legal moves 50/50, veto half, argmax kept mass."""
+    fav = torch.stack([G.favoured(st) for st in sts_tr])
+    cells = torch.stack([G.cells(st) for st in sts_tr])
+    keep = (fav.sum(1) >= 2).nonzero()[:, 0].tolist()
+    if not keep:
         default_b = 4 if G.name == "othello" else 5
-        print(f"[16c] locate_sparse: 0 failures on tr (pass={pass0:.3f}) -> default block {default_b}", flush=True)
+        print(f"[16c] locate_base: no positions with >=2 base-legal moves -> default block {default_b}", flush=True)
         return default_b, {}
-
-    if len(fail) > max_pos:
-        step = len(fail) / max_pos
-        fail = fail[torch.tensor([int(i * step) for i in range(max_pos)])]
-    x_f = xp_tr[fail]
-    sts_f = [sts_tr[i] for i in fail.tolist()]
-    mv_f = mv0[fail]
-    cells_f = torch.stack([G.cells(st) for st in sts_f])
-    fav_f = torch.stack([G.favoured(st) for st in sts_f])
-    veto_1 = torch.zeros(len(fail), G.n_cells, dtype=torch.bool)
-    veto_1[torch.arange(len(fail)), mv_f] = True
-
+    if len(keep) > max_pos:
+        keep = keep[:: -(-len(keep) // max_pos)]
+    x_k = xp_tr[keep]
+    fav_k, cells_k = fav[keep], cells[keep]
+    gen = torch.Generator().manual_seed(seed)
+    allowed_k = torch.zeros_like(fav_k)
+    veto_k = torch.zeros_like(fav_k)
+    for i in range(len(keep)):
+        idx = fav_k[i].nonzero()[:, 0]
+        perm = idx[torch.randperm(len(idx), generator=gen)]
+        half = len(perm) // 2
+        allowed_k[i, perm[:half]] = True
+        veto_k[i, perm[half:]] = True
+    data = SimpleNamespace(x=x_k, allowed=allowed_k, cells=cells_k, veto=veto_k, favoured=fav_k,
+                           answer=ans, pos=G.pos)
     Ls = list(range(1, len(model.blocks)))
     with capture(model, "resid", Ls) as rs, torch.autocast("cuda", dtype=torch.bfloat16):
-        model(x_f.cuda(), last=True)
-
+        model(x_k.cuda(), last=True)
     scores = {}
     for L in Ls:
         h = rs[L][0][:, G.pos].float()
-        u_L = h[fav_f.cuda()].mean(0) - h[(cells_f & ~fav_f).cuda()].mean(0)
-        p_stay = prob_of_cell(Write(model, L, c, veto_1, u_L, G.pos), x_f, mv_f, *ans, batch_size=len(x_f)).mean().item()
-        scores[L] = 1.0 - p_stay
+        u_L = h[fav_k.cuda()].mean(0) - h[(cells_k & ~fav_k).cuda()].mean(0)
+        scores[L] = mass(Write(model, L, c, veto_k, u_L, G.pos), data)[0]
     del rs
     pick = max(Ls, key=lambda L: scores[L])
-    print(f"[16c] locate_sparse ({len(fail)} failed tr positions, base pass={pass0:.3f}, 1-P(rejected) at c={c:g}):\n  "
+    print(f"[16c] locate_base ({len(keep)} ordinary tr positions, 50/50 legal split mass at c={c:g}):\n  "
           + ", ".join(f"{L}:{scores[L]:.3f}" for L in Ls) + f"\n  -> block {pick}", flush=True)
     return pick, scores
 
@@ -317,13 +295,13 @@ def main():
     print(f"[16c] game={args.game} rule={args.rule} games={args.fit_start}-{args.fit_start + args.fit_games} "
           f"(tr={n_tr}, ho={len(ho_items)}), prune={args.prune}, mode={args.force_mode}", flush=True)
 
-    # ---- Step 0: Zero-formula block localization ----
+    # ---- Step 0: Base-game interface localization (no new rule needed) ----
     if block is None:
         if args.rule == "normal":
             block = 4 if args.game == "othello" else 5
         else:
             m0, _, _ = assemble_from_units(base_sd, base_cfg, 0, [])
-            block, _ = locate_sparse(G, m0, xp_tr, sts_tr, ans, args.rule)
+            block, _ = locate_base(G, m0, xp_tr, sts_tr, ans)
             del m0
 
     # ---- Step 1: Pre-growth atomic prune (strictly by ho referee pass rate) ----
