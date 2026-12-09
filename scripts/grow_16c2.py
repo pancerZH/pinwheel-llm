@@ -791,7 +791,7 @@ def grow_site_multiblock(
     n_keep0 = len(seen0) - n_veto0
     if n_veto0 < 3 or n_keep0 < 3:
         print(f"  [{tag}] skipped: pool too small (veto={n_veto0}, keep={n_keep0})", flush=True)
-        return None, base_pass, len(seen0), {}
+        return None, base_pass, len(seen0), {}, None, None
 
     active0, y0, folds0 = pool_to_site_tensors(seen0, n_all, n_sites, fold_all)
     queries = len(seen0)
@@ -821,7 +821,7 @@ def grow_site_multiblock(
         }
 
     if not r0_results:
-        return None, base_pass, queries, {}
+        return None, base_pass, queries, {}, None, None
 
     summary = ", ".join(
         f"b{b}:{r0_results[b]['oof']:.3f}({r0_results[b]['cand']['mode'][0]},c={r0_results[b]['c']:g},bal={r0_results[b]['cand']['bal_acc']:.3f})"
@@ -836,7 +836,7 @@ def grow_site_multiblock(
             del ctxs[b]
     if not finalists:
         print(f"  [{tag}] -> no block improved over base_pass={base_pass:.3f}", flush=True)
-        return None, base_pass, queries, {"r0": {b: r0_results[b]["oof"] for b in r0_results}}
+        return None, base_pass, queries, {"r0": {b: r0_results[b]["oof"] for b in r0_results}}, None, None
 
     # Active-pool closed-loop refinement on top-k finalist blocks (reusing cached ctx[b]!)
     best_overall = None
@@ -886,7 +886,7 @@ def grow_site_multiblock(
     unit_win = make_unit(f"{rule}-{kind}-b{b_win}", kind, ctxs[b_win], cand_win, c_win)
     print(f"  [{tag}] -> WINNER block={b_win} ({cand_win['mode']}, {unit_neurons(unit_win)}n, c={c_win:g}, "
           f"5-fold OOF {base_pass:.3f} -> {oof_win:.3f})", flush=True)
-    return unit_win, oof_win, queries, {"r0": {b: r0_results[b]["oof"] for b in r0_results}, "finalists": fin_logs}
+    return unit_win, oof_win, queries, {"r0": {b: r0_results[b]["oof"] for b in r0_results}, "finalists": fin_logs}, ctxs[b_win], cand_win
 
 
 # ---------------------------------------------------------------------------
@@ -1190,7 +1190,7 @@ def main():
 
     # ---- Step 3: Multi-block cell growth by 5-fold OOF referee pass rate ----
     total_queries = 0
-    cell_unit, cell_oof, q_cell, cell_log = grow_site_multiblock(
+    cell_unit, cell_oof, q_cell, cell_log, cell_ctx, cell_cand = grow_site_multiblock(
         base_sd, base_cfg, units, cand_blocks, "cell", POS, is_cell_all, u_cell_by_b,
         xp_all, sts_all, fold_all, ans, G, args.rule, negs, nfit, tok,
         X_cur_all, R_cur_all, NX_cur_all, NR_stats_cur,
@@ -1206,6 +1206,7 @@ def main():
     fresh_log = None
     if args.prune and n_prior_kept > 0:
         prior_ids = {id(u) for u in units[:n_prior_kept]}
+        post_dropped = False
         if len(units) > n_prior_kept:
             m_chk, _, _ = assemble_direct(base_sd, base_cfg, units)
             p_now, _, _ = eval_referee_pass(m_chk, xp_all, sts_all, ans, G, args.rule, mines_sets=mines_sets)
@@ -1214,16 +1215,20 @@ def main():
                 base_sd, base_cfg, units, xp_all, sts_all, ans, G, args.rule, p_now,
                 "post-prune", eligible_ids=prior_ids, mines_sets=mines_sets,
             )
-            if post_dropped:
-                # Re-evaluate kept_oof honestly as fit pass of remaining units if prior dropped
-                m_chk2, _, _ = assemble_direct(base_sd, base_cfg, units)
-                kept_oof, _, _ = eval_referee_pass(m_chk2, xp_all, sts_all, ans, G, args.rule, mines_sets=mines_sets)
-                del m_chk2
+            if post_dropped and cell_unit is not None and cell_unit in units:
+                # Compute apples-to-apples 5-fold OOF pass rate of surviving co-adapted unit after prior drop
+                others = [u for u in units if u is not cell_unit]
+                _, kept_oof, _, _, _ = eval_oof_inplace(
+                    base_sd, base_cfg, others, cell_ctx, cell_cand,
+                    xp_all, sts_all, fold_all, ans, G, args.rule,
+                    base_pass=-1.0, c_grid=(cell_unit["c"],), mines_sets=mines_sets,
+                )
 
         still_has_prior = any(id(u) in prior_ids for u in units)
-        if still_has_prior and kept_oof < 0.999:
-            print("[16c2] prior unit survived -> running unblinded cross-block fresh challenger from base", flush=True)
-            f_unit, f_oof, q_f, fresh_log = grow_site_multiblock(
+        if (still_has_prior or post_dropped) and kept_oof < 0.999:
+            why = "prior unit survived" if still_has_prior else "post-prune dropped prior after co-adapted growth"
+            print(f"[16c2] {why} -> running unblinded cross-block fresh challenger from base", flush=True)
+            f_unit, f_oof, q_f, fresh_log, _, _ = grow_site_multiblock(
                 base_sd, base_cfg, [], cand_blocks, "cell", POS, is_cell_all, u_cell_by_b,
                 xp_all, sts_all, fold_all, ans, G, args.rule, negs, nfit, tok,
                 X_base_all, R_base_all, NX_base_all, NR_stats_base,
@@ -1233,8 +1238,8 @@ def main():
             total_queries += q_f
             kept_n = sum(unit_neurons(u) for u in units)
             fresh_n = unit_neurons(f_unit) if f_unit is not None else 0
-            print(f"[16c2] unblinded fresh comparison: kept={kept_oof:.3f} ({kept_n}n, "
-                  f"blocks={[u['block'] for u in units]}) vs fresh={f_oof:.3f} ({fresh_n}n, "
+            print(f"[16c2] unblinded fresh comparison: kept_oof={kept_oof:.3f} ({kept_n}n, "
+                  f"blocks={[u['block'] for u in units]}) vs fresh_oof={f_oof:.3f} ({fresh_n}n, "
                   f"block={f_unit['block'] if f_unit else None})", flush=True)
             if f_unit is not None and (f_oof > kept_oof + 1e-9 or (f_oof >= kept_oof - 1e-9 and fresh_n < kept_n)):
                 units = [f_unit]
@@ -1275,7 +1280,7 @@ def main():
                 NX_nc_all, NR_stats_nc = collect_neg_cache(m_post, negs, nfit, nc_need_layers)
                 del m_post
 
-                nc_unit, nc_oof, q_nc, noncell_log = grow_site_multiblock(
+                nc_unit, nc_oof, q_nc, noncell_log, _, _ = grow_site_multiblock(
                     base_sd, base_cfg, units, nc_blocks, "noncell", s_pos, is_nc_all, u_nc_cur,
                     xp_all, sts_all, fold_all, ans, G, args.rule, negs, nfit, tok,
                     X_nc_all, R_nc_all, NX_nc_all, NR_stats_nc,
