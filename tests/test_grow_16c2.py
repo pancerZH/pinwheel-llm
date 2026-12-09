@@ -114,3 +114,18 @@ def test_whole_game_folds_and_moves_to_site_indices():
     mv = torch.tensor([0, 1, 2, 5, -1])
     out = moves_to_site_indices(GAMES["mines"], ans, mv, "noncell", t1_map)
     assert out.tolist() == [0, 0, 1, 2, -1]
+
+
+def test_mines_boom_referee_penalizes_mines_without_solver():
+    from grow_16c2 import mines_sets_for_items, referee
+    from pinwheel.qa import load_set
+
+    items = load_set("mines-dev")[:1]
+    st = GAMES["mines"].state(items[0])
+    ms = mines_sets_for_items(items)
+    mine_sq = next(iter(ms[0]))
+    # Clicking a mine must be rejected by boom referee even under normal rule
+    assert not bool(referee(GAMES["mines"], [st], torch.tensor([mine_sq]), "normal", mines_sets=ms)[0])
+    # Clicking a non-mine unopened cell passes normal rule under boom referee
+    non_mine_hidden = next(i for i, v in enumerate(st) if v < 0 and i not in ms[0])
+    assert bool(referee(GAMES["mines"], [st], torch.tensor([non_mine_hidden]), "normal", mines_sets=ms)[0])

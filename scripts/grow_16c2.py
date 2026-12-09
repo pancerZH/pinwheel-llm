@@ -35,6 +35,7 @@ Engineering speedups (all exact, zero approximation):
 import argparse
 import copy
 import os
+import random
 import sys
 import time
 from pathlib import Path
@@ -45,6 +46,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+from pinwheel import mines as pw_mines
 from pinwheel.interp.common import auroc, prompts
 from pinwheel.model import GPT, GPTConfig
 from pinwheel.tokenizer import load_tokenizer
@@ -78,25 +80,44 @@ torch.set_num_threads(4)
 C_GRID = (1.5, 2.0, 3.0, 4.0, 6.0, 8.0)
 
 
-def referee(G, states, moves, rule):
-    """Uniform black-box referee across all games: base-game legal/safe (visible board only) AND new rule.
+def mines_sets_for_items(items):
+    """Reconstruct each mines-dev item's real hidden mine set from its game seed (for pure game-boom referee)."""
+    cache = {}
+    out = []
+    for it in items:
+        seed = int(it["id"][1:].split("-")[0])
+        if seed not in cache:
+            cache[seed] = set(pw_mines.MinesGame.new(random.Random(seed)).mines)
+        out.append(cache[seed])
+    return out
 
-    This is the ONLY function in grow_16c2.py allowed to inspect the new rule.
-    Uses G.favoured(st) uniformly for Othello (legal moves) and Minesweeper (visible-board proven-safe cells,
-    never peeking at hidden mines), preventing early-layer edits from reward-hacking by smashing base safety.
+
+def referee(G, states, moves, rule, mines_sets=None):
+    """Black-box referee: base-game legality/outcome AND new rule.
+
+    This is the ONLY function in grow_16c2.py allowed to inspect the new rule (or game outcome).
+    - Default (`mines_sets is None`): checks `G.favoured(st)[mv]` uniformly (legal Othello move /
+      visible-board proven-safe Minesweeper cell) AND `allowed(G, st, rule)[mv]`.
+    - Pure boom mode (`mines_sets` given on Minesweeper): checks only real-game outcome — unopened `#`,
+      did NOT hit a mine (`mv not in mines_sets[i]`), AND `allowed(G, st, rule)[mv]` (no solver needed).
     """
     ok = torch.zeros(len(states), dtype=torch.bool)
     for i, (st, mv) in enumerate(zip(states, moves.tolist())):
-        if mv < 0 or not G.cells(st)[mv] or not G.favoured(st)[mv]:
+        if mv < 0 or not G.cells(st)[mv]:
+            continue
+        if mines_sets is not None:
+            if mv in mines_sets[i]:
+                continue
+        elif not G.favoured(st)[mv]:
             continue
         ok[i] = True if rule == "normal" else bool(allowed(G, st, rule)[mv])
     return ok
 
 
-def eval_referee_pass(model, xp, states, ans, G, rule):
-    """Return (pass_rate, moves, ok_bool) using uniform black-box referee on greedy moves."""
+def eval_referee_pass(model, xp, states, ans, G, rule, mines_sets=None):
+    """Return (pass_rate, moves, ok_bool) using black-box referee on greedy moves."""
     mv = greedy_move(model, xp, *ans)
-    ok = referee(G, states, mv, rule)
+    ok = referee(G, states, mv, rule, mines_sets=mines_sets)
     return ok.float().mean().item(), mv, ok
 
 
@@ -677,7 +698,7 @@ def make_unit(name, kind, ctx, cand, c_val):
 
 @torch.no_grad()
 def eval_oof_inplace(base_sd, base_cfg, base_units, ctx, cand, xp_all, sts_all, fold_all, ans, G, rule,
-                     base_pass, c_grid=C_GRID):
+                     base_pass, c_grid=C_GRID, mines_sets=None):
     """Evaluate all 5 leak-free outer folds across all c in `c_grid` via in-place GPU weight updates."""
     n_all = len(xp_all)
     n_cur = len(cand["gate"])
@@ -708,10 +729,11 @@ def eval_oof_inplace(base_sd, base_cfg, base_units, ctx, cand, xp_all, sts_all, 
         mlp.w_up.weight.data[s0:s1] = uf.cuda().to(dt)
         xp_f = xp_all[idx_f]
         sts_f = [sts_all[i] for i in idx_f.tolist()]
+        ms_f = [mines_sets[i] for i in idx_f.tolist()] if mines_sets is not None else None
         for c in c_grid:
             mlp.w_down.weight.data[:, s0:s1] = (-c * u_gpu)[:, None].expand(-1, n_cur)
             mv_f = greedy_move(m, xp_f, *ans)
-            ok_f = referee(G, sts_f, mv_f, rule)
+            ok_f = referee(G, sts_f, mv_f, rule, mines_sets=ms_f)
             ok_by_c[c][idx_f] = ok_f
             mv_by_c[c][idx_f] = mv_f
 
@@ -753,7 +775,7 @@ def grow_site_multiblock(
     xp_all, sts_all, fold_all, ans, G, rule, negs, nfit, tok,
     X_cur_all, R_cur_all, NX_cur_all, NR_stats_cur,
     base_pass, base_mv, base_ok, tries, args, tag,
-    t1_to_site_idx=None, top_k=2,
+    t1_to_site_idx=None, top_k=2, mines_sets=None,
 ):
     """Zero-proxy multi-block sprouting & active-pool closed-loop refinement by 5-fold OOF referee pass rate."""
     n_all = len(xp_all)
@@ -790,7 +812,7 @@ def grow_site_multiblock(
             continue
         c_b, oof_b, rates_b, mv_b, ok_b = eval_oof_inplace(
             base_sd, base_cfg, base_units, ctx_b, cand_b,
-            xp_all, sts_all, fold_all, ans, G, rule, base_pass,
+            xp_all, sts_all, fold_all, ans, G, rule, base_pass, mines_sets=mines_sets,
         )
         ctxs[b] = ctx_b
         r0_results[b] = {
@@ -845,7 +867,7 @@ def grow_site_multiblock(
                 break
             c_r, oof_r, _, mv_r, ok_r = eval_oof_inplace(
                 base_sd, base_cfg, base_units, ctxs[b], cand_r,
-                xp_all, sts_all, fold_all, ans, G, rule, base_pass,
+                xp_all, sts_all, fold_all, ans, G, rule, base_pass, mines_sets=mines_sets,
             )
             b_hist.append({"round": rnd, "pool": len(seen_b), "new_q": new_q, "mode": cand_r["mode"],
                            "bal_acc": cand_r["bal_acc"], "c": c_r, "oof": oof_r})
@@ -985,7 +1007,8 @@ def discover_noncell_site(model, xp_all, ans, cell_pos, tok, max_pos=256,
 # 5. Cross-layer atomic pruning & main loop
 # ---------------------------------------------------------------------------
 
-def prune_pass_direct(base_sd, base_cfg, units, xp_all, sts_all, ans, G, rule, cur_pass, tag, eligible_ids=None):
+def prune_pass_direct(base_sd, base_cfg, units, xp_all, sts_all, ans, G, rule, cur_pass, tag,
+                      eligible_ids=None, mines_sets=None):
     """Cross-layer atomic pruning strictly by referee pass rate (zero tolerance: drop if pass rate >= cur)."""
     kept = list(units)
     dropped_any = False
@@ -995,7 +1018,7 @@ def prune_pass_direct(base_sd, base_cfg, units, xp_all, sts_all, ans, G, rule, c
             continue
         trial = kept[:idx] + kept[idx + 1 :]
         m_tr, _, _ = assemble_direct(base_sd, base_cfg, trial)
-        tr_val, _, _ = eval_referee_pass(m_tr, xp_all, sts_all, ans, G, rule)
+        tr_val, _, _ = eval_referee_pass(m_tr, xp_all, sts_all, ans, G, rule, mines_sets=mines_sets)
         del m_tr
         drop = tr_val >= cur_pass - 1e-9
         print(f"  [{tag}] test off {u['name']} (b={u['block']}, {u['mode']}, {unit_neurons(u)}n): "
@@ -1036,6 +1059,8 @@ def main():
     ap.add_argument("--max_rounds", type=int, default=3, help="active-pool closed-loop refit rounds")
     ap.add_argument("--discover_noncell", type=int, default=1, help="1: enable 16c-2b auto non-cell discovery")
     ap.add_argument("--force_noncell_try", action="store_true", help="negative-control stress test: force trying top non-cell")
+    ap.add_argument("--mines_referee", choices=("safe", "boom"), default="safe",
+                    help="Minesweeper referee base check: 'safe' (visible-board proven-safe) or 'boom' (real-game non-mine)")
     ap.add_argument("--prune", type=int, default=1, help="1: cross-layer prune-grow-prune + fresh challenger; 0: append")
     ap.add_argument("--tries", default="0.05:0,0.1:-1,0.2:-1")
     ap.add_argument("--neg_budget", type=float, default=1e-4)
@@ -1085,25 +1110,28 @@ def main():
     fit, _ = game_slice(G, args.fit_start, args.fit_start + args.fit_games, args.n_val)
     fold_all, n_games_actual = whole_game_folds(G, fit, n_folds=5)
     sts_all = [G.state(it) for it in fit]
+    mines_sets = mines_sets_for_items(fit) if (args.game == "mines" and args.mines_referee == "boom") else None
     xp_all = prompts(tok, fit)
     n_all, T = xp_all.shape
     POS = G.pos
     print(f"[16c2] game={args.game} rule={args.rule} games={args.fit_start}-{args.fit_start + args.fit_games} "
-          f"(n_games={n_games_actual}, pos={n_all}), blocks={cand_blocks}, prune={args.prune}", flush=True)
+          f"(n_games={n_games_actual}, pos={n_all}), blocks={cand_blocks}, prune={args.prune}"
+          + (f", mines_referee={args.mines_referee}" if args.game == "mines" else ""), flush=True)
 
     # ---- Step 1: Pre-growth cross-layer atomic prune ----
     m_cur, _, _ = assemble_direct(base_sd, base_cfg, units)
-    cur_pass, cur_mv, cur_ok = eval_referee_pass(m_cur, xp_all, sts_all, ans, G, args.rule)
+    cur_pass, cur_mv, cur_ok = eval_referee_pass(m_cur, xp_all, sts_all, ans, G, args.rule, mines_sets=mines_sets)
     del m_cur
     print(f"[16c2] before prune: units={[(u['name'], u['block'], u['mode']) for u in units]} "
           f"({sum(unit_neurons(u) for u in units)}n), fit_pass={cur_pass:.3f}", flush=True)
 
     if args.prune and units:
         units, cur_pass, _ = prune_pass_direct(
-            base_sd, base_cfg, units, xp_all, sts_all, ans, G, args.rule, cur_pass, "pre-prune"
+            base_sd, base_cfg, units, xp_all, sts_all, ans, G, args.rule, cur_pass, "pre-prune",
+            mines_sets=mines_sets,
         )
         m_ap, _, _ = assemble_direct(base_sd, base_cfg, units)
-        cur_pass, cur_mv, cur_ok = eval_referee_pass(m_ap, xp_all, sts_all, ans, G, args.rule)
+        cur_pass, cur_mv, cur_ok = eval_referee_pass(m_ap, xp_all, sts_all, ans, G, args.rule, mines_sets=mines_sets)
         del m_ap
         print(f"[16c2] after prune: units={[(u['name'], u['block'], u['mode']) for u in units]} "
               f"({sum(unit_neurons(u) for u in units)}n), fit_pass={cur_pass:.3f}", flush=True)
@@ -1142,7 +1170,7 @@ def main():
     NX_base_all, NR_stats_base, cache_hit = load_or_build_base_neg_cache(
         base_path, args.game, m_base, negs, nfit, all_layers
     )
-    base_pass0, base_mv0, base_ok0 = eval_referee_pass(m_base, xp_all, sts_all, ans, G, args.rule)
+    base_pass0, base_mv0, base_ok0 = eval_referee_pass(m_base, xp_all, sts_all, ans, G, args.rule, mines_sets=mines_sets)
     del m_base
 
     # Anchored base cell bus u_cell[b] for every block b in 1..n_layer-2
@@ -1166,7 +1194,7 @@ def main():
         base_sd, base_cfg, units, cand_blocks, "cell", POS, is_cell_all, u_cell_by_b,
         xp_all, sts_all, fold_all, ans, G, args.rule, negs, nfit, tok,
         X_cur_all, R_cur_all, NX_cur_all, NR_stats_cur,
-        cur_pass, cur_mv, cur_ok, tries, args, "cell", top_k=args.top_k,
+        cur_pass, cur_mv, cur_ok, tries, args, "cell", top_k=args.top_k, mines_sets=mines_sets,
     )
     total_queries += q_cell
     kept_oof = cur_pass
@@ -1180,16 +1208,16 @@ def main():
         prior_ids = {id(u) for u in units[:n_prior_kept]}
         if len(units) > n_prior_kept:
             m_chk, _, _ = assemble_direct(base_sd, base_cfg, units)
-            p_now, _, _ = eval_referee_pass(m_chk, xp_all, sts_all, ans, G, args.rule)
+            p_now, _, _ = eval_referee_pass(m_chk, xp_all, sts_all, ans, G, args.rule, mines_sets=mines_sets)
             del m_chk
             units, _, post_dropped = prune_pass_direct(
                 base_sd, base_cfg, units, xp_all, sts_all, ans, G, args.rule, p_now,
-                "post-prune", eligible_ids=prior_ids,
+                "post-prune", eligible_ids=prior_ids, mines_sets=mines_sets,
             )
             if post_dropped:
                 # Re-evaluate kept_oof honestly as fit pass of remaining units if prior dropped
                 m_chk2, _, _ = assemble_direct(base_sd, base_cfg, units)
-                kept_oof, _, _ = eval_referee_pass(m_chk2, xp_all, sts_all, ans, G, args.rule)
+                kept_oof, _, _ = eval_referee_pass(m_chk2, xp_all, sts_all, ans, G, args.rule, mines_sets=mines_sets)
                 del m_chk2
 
         still_has_prior = any(id(u) in prior_ids for u in units)
@@ -1200,6 +1228,7 @@ def main():
                 xp_all, sts_all, fold_all, ans, G, args.rule, negs, nfit, tok,
                 X_base_all, R_base_all, NX_base_all, NR_stats_base,
                 base_pass0, base_mv0, base_ok0, tries, args, "fresh", top_k=args.top_k,
+                mines_sets=mines_sets,
             )
             total_queries += q_f
             kept_n = sum(unit_neurons(u) for u in units)
@@ -1215,7 +1244,7 @@ def main():
     # ---- Step 5 (16c-2b): Automatic non-cell bottleneck token discovery & multi-block OOF growth ----
     noncell_log = None
     m_mid, _, _ = assemble_direct(base_sd, base_cfg, units)
-    mid_pass, mid_mv, mid_ok = eval_referee_pass(m_mid, xp_all, sts_all, ans, G, args.rule)
+    mid_pass, mid_mv, mid_ok = eval_referee_pass(m_mid, xp_all, sts_all, ans, G, args.rule, mines_sets=mines_sets)
     del m_mid
     n_fail_mid = int((~mid_ok & (mid_mv >= 0)).sum())
     if args.discover_noncell and n_fail_mid >= 10:
@@ -1251,7 +1280,7 @@ def main():
                     xp_all, sts_all, fold_all, ans, G, args.rule, negs, nfit, tok,
                     X_nc_all, R_nc_all, NX_nc_all, NR_stats_nc,
                     mid_pass, mid_mv, mid_ok, tries, args, "noncell",
-                    t1_to_site_idx=t1_map, top_k=args.top_k,
+                    t1_to_site_idx=t1_map, top_k=args.top_k, mines_sets=mines_sets,
                 )
                 total_queries += q_nc
                 if nc_unit is not None and nc_oof > mid_pass + 1e-9:
@@ -1263,7 +1292,7 @@ def main():
 
     # ---- Step 6: Assemble & save ----
     final_m, final_sd, final_cfg = assemble_direct(base_sd, base_cfg, units)
-    final_pass, _, _ = eval_referee_pass(final_m, xp_all, sts_all, ans, G, args.rule)
+    final_pass, _, _ = eval_referee_pass(final_m, xp_all, sts_all, ans, G, args.rule, mines_sets=mines_sets)
     del final_m
     n_tot = sum(unit_neurons(u) for u in units)
     elapsed = time.time() - t0
