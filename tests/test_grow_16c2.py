@@ -1,0 +1,116 @@
+"""Unit tests for Stage 16c-2 fixed-depth multi-block growth & causal non-cell discovery primitives."""
+
+import sys
+from pathlib import Path
+
+import torch
+
+from pinwheel.model import GPT, GPTConfig
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+from compile_plant import collect, mean_res, quiet  # noqa: E402
+from grow_16c import greedy_move  # noqa: E402
+from grow_16c2 import (  # noqa: E402
+    assemble_direct,
+    collect_layers,
+    collect_neg_cache,
+    moves_to_site_indices,
+    quiet_from_stats,
+    whole_game_folds,
+)
+from plant_games import GAMES  # noqa: E402
+
+
+def _tiny_model():
+    torch.manual_seed(0)
+    cfg = GPTConfig(
+        vocab_size=64, n_layer=5, n_head=2, n_kv_head=1, d_model=32, d_ff=64,
+        max_seq_len=32, bidir_until=3,
+    )
+    m = GPT(cfg).cuda().eval()
+    return m, {k: v.cpu().clone() for k, v in m.state_dict().items()}, cfg.__dict__
+
+
+def test_collect_layers_matches_compile_plant_collect():
+    m, _, _ = _tiny_model()
+    x = torch.randint(4, 60, (10, 12))
+    x[:, 5] = 3  # bidir_until token
+    mi, ro = collect_layers(m, x, [0, 2, 3], want_resid=True, batch_size=4)
+    for b in (0, 2, 3):
+        mi_ref, ro_ref = collect(m, x, b, batch_size=4)
+        assert torch.equal(mi[b], mi_ref)
+        assert torch.equal(ro[b], ro_ref)
+
+
+def test_quiet_from_stats_matches_compile_plant_quiet():
+    m, _, _ = _tiny_model()
+    x = torch.randint(4, 60, (12, 10))
+    negs = {"t1": torch.randint(4, 60, (10, 8)), "t2": torch.randint(4, 60, (10, 6))}
+    nfit = {"t1": 8, "t2": 8}
+    _, ro = collect_layers(m, x, [1, 2], want_resid=True)
+    _, nr_stats = collect_neg_cache(m, negs, nfit, [1, 2], batch_size=4)
+    R0, Rb = ro[1], ro[2]
+    mub = mean_res(Rb)
+    sets = [(R0, None), (Rb, mub)] + [(collect(m, v[: nfit[k]], 2)[1], mub) for k, v in negs.items()]
+    avoid = [torch.randn(32, device="cuda")]
+    d_ref, sd_ref, _ = quiet(sets, avoid)
+    d_fast, sd_fast, _ = quiet_from_stats(R0, Rb, mub, nr_stats[2], avoid)
+    assert abs(sd_fast - sd_ref) < 1e-4
+    # Eigenvector is unique up to sign
+    cos = abs(float((d_ref * d_fast).sum()))
+    assert cos > 0.999
+
+
+def test_assemble_direct_multi_block_and_bit_exact_empty():
+    _, base_sd, base_cfg = _tiny_model()
+    # Empty units -> bit-for-bit identical base
+    m0, sd0, cfg0 = assemble_direct(base_sd, base_cfg, [])
+    assert cfg0["n_layer"] == base_cfg["n_layer"] and cfg0["d_ff"] == base_cfg["d_ff"]
+    for k in base_sd:
+        assert torch.equal(sd0[k], base_sd[k])
+
+    # Coexisting units on different blocks (b=1 and b=3) keep n_layer fixed
+    D = base_cfg["d_model"]
+    u1 = {
+        "name": "u1", "kind": "cell", "block": 1, "mode": "cross", "site_pos": [0],
+        "prev": (torch.randn(2, D), torch.randn(2, D), torch.randn(D, 2)),
+        "cur": (torch.randn(2, D), torch.randn(2, D), torch.randn(D, 2)),
+        "avoid_dir": None, "c": 2.0,
+    }
+    u2 = {
+        "name": "u2", "kind": "noncell", "block": 3, "mode": "single", "site_pos": [1],
+        "prev": None,
+        "cur": (torch.randn(4, D), torch.randn(4, D), torch.randn(D, 4)),
+        "avoid_dir": None, "c": 3.0,
+    }
+    m2, sd2, cfg2, slots = assemble_direct(base_sd, base_cfg, [u1, u2], return_slots=True)
+    assert cfg2["n_layer"] == base_cfg["n_layer"]
+    assert cfg2["d_ff"] == base_cfg["d_ff"] + 4  # max(2 in b0, 2 in b1, 4 in b3) = 4
+    assert slots == [(1, 64, 66), (3, 64, 68)]
+
+    # Verify in-place scaling of u2 matches fresh assembly
+    x = torch.randint(4, 60, (6, 10))
+    ans = ([1, 2], [3, 4], torch.arange(4).view(2, 2))
+    scale = 2.5
+    u2_scaled = {**u2, "cur": (u2["cur"][0], u2["cur"][1], u2["cur"][2] * scale)}
+    m_fresh, _, _ = assemble_direct(base_sd, base_cfg, [u1, u2_scaled])
+    b_s, s0, s1 = slots[1]
+    m2.blocks[b_s].mlp.w_down.weight.data[:, s0:s1] *= scale
+    assert torch.equal(greedy_move(m2, x, *ans), greedy_move(m_fresh, x, *ans))
+
+
+def test_whole_game_folds_and_moves_to_site_indices():
+    items = [{"id": f"m{10_000_000 + g}-{p}"} for g in range(10) for p in range(3)]
+    folds, n_g = whole_game_folds(GAMES["mines"], items, n_folds=5)
+    assert n_g == 10 and len(folds) == 30
+    assert set(folds.tolist()) == {0, 1, 2, 3, 4}
+    # Every game stays in exactly one fold
+    for g in range(10):
+        assert len(set(folds[3 * g : 3 * g + 3].tolist())) == 1
+
+    # Non-cell cell -> t1 -> site_idx mapping
+    ans = ([10, 20, 30], [1, 2], torch.tensor([[0, 1], [2, 3], [4, 5]]))
+    t1_map = {10: 0, 20: 1, 30: 2}
+    mv = torch.tensor([0, 1, 2, 5, -1])
+    out = moves_to_site_indices(GAMES["mines"], ans, mv, "noncell", t1_map)
+    assert out.tolist() == [0, 0, 1, 2, -1]
