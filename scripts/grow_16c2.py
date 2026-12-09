@@ -139,11 +139,24 @@ def retry_pool(model, xp, sts, ans, G, rule, K, mines_sets=None):
     return out
 
 
+STABLE = None  # --stable: (moves, verdicts) of the unedited base on the fitted positions
+
+
+def stable_ok(mv, ok, idx=None):
+    """With --stable, a position passes only if its move is accepted and, where the base's own move was accepted,
+    still the base's move (a change there is never needed and the referee cannot see it: under a rule that adds
+    moves the new move is accepted too). Without it, the verdicts."""
+    if STABLE is None:
+        return ok
+    ref_mv, ref_ok = STABLE if idx is None else (STABLE[0][idx], STABLE[1][idx])
+    return ok & ((mv == ref_mv) | ~ref_ok)
+
+
 def eval_referee_pass(model, xp, states, ans, G, rule, mines_sets=None):
-    """Return (pass_rate, moves, ok_bool) using black-box referee on greedy moves."""
+    """Return (pass_rate, moves, ok_bool) using black-box referee on greedy moves (the rate under --stable)."""
     mv = greedy_move(model, xp, *ans)
     ok = referee(G, states, mv, rule, mines_sets=mines_sets)
-    return ok.float().mean().item(), mv, ok
+    return stable_ok(mv, ok).float().mean().item(), mv, ok
 
 
 # ---------------------------------------------------------------------------
@@ -896,7 +909,7 @@ def eval_oof_inplace(base_sd, base_cfg, base_units, ctx, cand, xp_all, sts_all, 
             mv_by_c[c][idx_f] = mv_f
 
     del m
-    rates = {c: ok_by_c[c].float().mean().item() for c in c_grid}
+    rates = {c: stable_ok(mv_by_c[c], ok_by_c[c]).float().mean().item() for c in c_grid}
     best_r = max(rates.values())
     if best_r <= base_pass + 1e-9:
         return 0.0, base_pass, rates, None, None
@@ -943,7 +956,7 @@ def grow_site_multiblock(
     (the retry pool)."""
     n_all = len(xp_all)
     n_sites = len(site_pos)
-    label = label or (lambda i, sj, ok: not ok)
+    label = label or (lambda i, sj, ok: False if ok is None else not ok)  # ok None: a quiet cell, not a target
 
     def add(seen, i, sj, ok):
         y = label(i, sj, ok)
@@ -1292,8 +1305,15 @@ def main():
     # stage 18b
     ap.add_argument("--items", default="", help="JSON item lists (comma-separated) fitted on with the --fit_games games")
     ap.add_argument("--c_grid", default="", help="write strengths tried (default 16c's)")
-    ap.add_argument("--signs", choices=("veto", "enable", "both"), default="veto",
-                    help="units that veto rejected moves (16c), enable accepted ones (+c u), or both: veto first")
+    ap.add_argument("--signs", choices=("veto", "enable", "both", "enable_veto"), default="veto",
+                    help="units that veto rejected moves (16c), enable accepted ones (+c u), or both: veto first "
+                         "(both) or the enabling unit first (enable_veto)")
+    ap.add_argument("--quiet", type=int, default=0,
+                    help="1: every other empty cell of a position whose unedited base move was accepted is a "
+                         "non-target of every unit (the position needs nothing new)")
+    ap.add_argument("--stable", type=int, default=0,
+                    help="1: score out of fold by stable passes (where the unedited base's move was accepted, the "
+                         "move must stay)")
     ap.add_argument("--keep_normal", type=int, default=1,
                     help="1: where the model's normal move was accepted, every other empty cell is a non-target of "
                          "the enabling unit (nothing new is needed there)")
@@ -1401,6 +1421,9 @@ def main():
     )
     base_pass0, base_mv0, base_ok0 = eval_referee_pass(m_base, xp_all, sts_all, ans, G, args.rule, mines_sets=mines_sets)
     del m_base
+    if args.stable:
+        global STABLE
+        STABLE = (base_mv0, base_ok0)
 
     # Anchored base cell bus u_cell[b] for every block b in 1..n_layer-2
     missing_b = [b for b in range(1, n_layer - 1) if b not in u_cell_by_b]
@@ -1429,14 +1452,81 @@ def main():
         print(f"[16c2] retry pool (K={args.retry}): {len(pool)} tries, {sum(pool.values())} accepted", flush=True)
         return pool
 
+    def quiet(extra):
+        """--quiet: a position whose unedited base move was accepted needs nothing new, so every other empty cell
+        of it is a non-target of the unit (17b's neutral cells), added to round 0 with no query."""
+        extra = dict(extra or {})
+        if args.quiet:
+            for i, (mv_i, ok_i) in enumerate(zip(base_mv0.tolist(), base_ok0.tolist())):
+                if ok_i and mv_i >= 0:
+                    for s_ in empty_all[i].nonzero()[:, 0].tolist():
+                        if s_ != mv_i:
+                            extra.setdefault((i, s_), None)
+        return extra or None
+
+    def grow_enable(units):
+        """Step 4b (18b): an enabling unit, +c u where the referee accepts what the normal rule forbids."""
+        m_e, _, _ = assemble_direct(base_sd, base_cfg, units)
+        e_pass, e_mv, e_ok = eval_referee_pass(m_e, xp_all, sts_all, ans, G, args.rule, mines_sets=mines_sets)
+        if units:
+            X_e, R_e = collect_layers(m_e, xp_all, all_layers, want_resid=True)
+            NX_e, NR_e = collect_neg_cache(m_e, negs, nfit, all_layers)
+        else:
+            X_e, R_e, NX_e, NR_e = X_base_all, R_base_all, NX_base_all, NR_stats_base
+        del m_e
+
+        def enable_label(i, sj, ok):
+            """An accepted move the normal rule forbids is a target; one it allows was already the model's way
+            (left out); a rejected move is not a target, nor (ok None) a cell of a position whose normal move was
+            accepted."""
+            if ok is None:
+                return False
+            return (None if fav_all[i, sj] else True) if ok else False
+
+        extra_e = quiet(retry(units)) or {}
+        if args.keep_normal:
+            for i, (mv_i, ok_i) in enumerate(zip(e_mv.tolist(), e_ok.tolist())):
+                if ok_i and mv_i >= 0 and fav_all[i, mv_i]:
+                    for s_ in empty_all[i].nonzero()[:, 0].tolist():
+                        if s_ != mv_i:
+                            extra_e.setdefault((i, s_), None)
+
+        en_unit, en_oof, q_en, enable_log, _, _ = grow_site_multiblock(
+            base_sd, base_cfg, units, cand_blocks, "cell", POS, is_cell_all,
+            {b: -u for b, u in u_cell_by_b.items()},
+            xp_all, sts_all, fold_all, ans, G, args.rule, negs, nfit, tok,
+            X_e, R_e, NX_e, NR_e, e_pass, e_mv, e_ok, tries, args, "enable", top_k=args.top_k,
+            mines_sets=mines_sets, label=enable_label, unit_kind="enable", extra0=extra_e,
+        )
+        if en_unit is not None and en_oof > e_pass + 1e-9:
+            units = units + [en_unit]
+            print(f"[16c2] enable ACCEPT: {en_unit['name']} (b={en_unit['block']}, {en_unit['mode']}, "
+                  f"{unit_neurons(en_unit)}n, c={en_unit['c']:g}, 5-fold OOF {e_pass:.3f} -> {en_oof:.3f})", flush=True)
+        else:
+            print(f"[16c2] enable REJECT (no strict 5-fold OOF gain over {e_pass:.3f})", flush=True)
+        return units, enable_log, q_en
+
+    enable_log = None
+    if args.signs == "enable_veto":
+        # the enabling unit first, then the veto grown on the model that has it
+        units, enable_log, q_en = grow_enable(units)
+        total_queries += q_en
+        if units:
+            m_u, _, _ = assemble_direct(base_sd, base_cfg, units)
+            X_cur_all, R_cur_all = collect_layers(m_u, xp_all, all_layers, want_resid=True)
+            NX_cur_all, NR_stats_cur = collect_neg_cache(m_u, negs, nfit, all_layers)
+            cur_pass, cur_mv, cur_ok = eval_referee_pass(m_u, xp_all, sts_all, ans, G, args.rule,
+                                                         mines_sets=mines_sets)
+            del m_u
+
     cell_unit, cell_oof, q_cell, cell_log, cell_ctx, cell_cand = None, cur_pass, 0, None, None, None
-    if args.signs in ("veto", "both"):
+    if args.signs in ("veto", "both", "enable_veto"):
         cell_unit, cell_oof, q_cell, cell_log, cell_ctx, cell_cand = grow_site_multiblock(
             base_sd, base_cfg, units, cand_blocks, "cell", POS, is_cell_all, u_cell_by_b,
             xp_all, sts_all, fold_all, ans, G, args.rule, negs, nfit, tok,
             X_cur_all, R_cur_all, NX_cur_all, NR_stats_cur,
             cur_pass, cur_mv, cur_ok, tries, args, "cell", top_k=args.top_k, mines_sets=mines_sets,
-            extra0=retry(units),
+            extra0=quiet(retry(units)),
         )
     total_queries += q_cell
     kept_oof = cur_pass
@@ -1488,48 +1578,9 @@ def main():
                 kept_oof = f_oof
                 print("[16c2] -> MIGRATE / REPLACE prior units with clean fresh unit", flush=True)
 
-    # ---- Step 4b (18b): an enabling unit: +c u where the referee accepts what the normal rule forbids ----
-    enable_log = None
     if args.signs in ("enable", "both"):
-        m_e, _, _ = assemble_direct(base_sd, base_cfg, units)
-        e_pass, e_mv, e_ok = eval_referee_pass(m_e, xp_all, sts_all, ans, G, args.rule, mines_sets=mines_sets)
-        if units:
-            X_e, R_e = collect_layers(m_e, xp_all, all_layers, want_resid=True)
-            NX_e, NR_e = collect_neg_cache(m_e, negs, nfit, all_layers)
-        else:
-            X_e, R_e, NX_e, NR_e = X_base_all, R_base_all, NX_base_all, NR_stats_base
-        del m_e
-
-        def enable_label(i, sj, ok):
-            """An accepted move the normal rule forbids is a target; one it allows was already the model's way
-            (left out); a rejected move is not a target, nor (ok None) a cell of a position whose normal move was
-            accepted."""
-            if ok is None:
-                return False
-            return (None if fav_all[i, sj] else True) if ok else False
-
-        extra_e = retry(units) or {}
-        if args.keep_normal:
-            for i, (mv_i, ok_i) in enumerate(zip(e_mv.tolist(), e_ok.tolist())):
-                if ok_i and mv_i >= 0 and fav_all[i, mv_i]:
-                    for s_ in empty_all[i].nonzero()[:, 0].tolist():
-                        if s_ != mv_i:
-                            extra_e.setdefault((i, s_), None)
-
-        en_unit, en_oof, q_en, enable_log, _, _ = grow_site_multiblock(
-            base_sd, base_cfg, units, cand_blocks, "cell", POS, is_cell_all,
-            {b: -u for b, u in u_cell_by_b.items()},
-            xp_all, sts_all, fold_all, ans, G, args.rule, negs, nfit, tok,
-            X_e, R_e, NX_e, NR_e, e_pass, e_mv, e_ok, tries, args, "enable", top_k=args.top_k,
-            mines_sets=mines_sets, label=enable_label, unit_kind="enable", extra0=extra_e,
-        )
+        units, enable_log, q_en = grow_enable(units)
         total_queries += q_en
-        if en_unit is not None and en_oof > e_pass + 1e-9:
-            units.append(en_unit)
-            print(f"[16c2] enable ACCEPT: {en_unit['name']} (b={en_unit['block']}, {en_unit['mode']}, "
-                  f"{unit_neurons(en_unit)}n, c={en_unit['c']:g}, 5-fold OOF {e_pass:.3f} -> {en_oof:.3f})", flush=True)
-        else:
-            print(f"[16c2] enable REJECT (no strict 5-fold OOF gain over {e_pass:.3f})", flush=True)
 
     # ---- Step 5 (16c-2b): Automatic non-cell bottleneck token discovery & multi-block OOF growth ----
     noncell_log = None
@@ -1609,6 +1660,8 @@ def main():
             "signs": args.signs,
             "retry": args.retry,
             "keep_normal": args.keep_normal,
+            "stable": args.stable,
+            "quiet": args.quiet,
             "elapsed_s": round(elapsed, 1),
         }],
     }

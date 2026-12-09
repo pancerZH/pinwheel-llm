@@ -27,7 +27,7 @@ from pinwheel.model import GPT, GPTConfig
 from pinwheel.tokenizer import load_tokenizer
 
 sys.path.insert(0, str(Path(__file__).parent))
-from grow_16c2 import referee  # noqa: E402
+from grow_16c2 import assemble_direct, referee  # noqa: E402
 from grow_plant import game_slice  # noqa: E402
 from plant_games import GAMES, NEW_LEGAL  # noqa: E402
 
@@ -72,6 +72,7 @@ def main():
     p.add_argument("--ckpts", nargs="+", default=[BASE])
     p.add_argument("--pass_items", default="runs/othello18/pass-eval.json")
     p.add_argument("--n_val", type=int, default=1000)
+    p.add_argument("--per_unit", type=int, default=1)  # also each grown unit alone
     p.add_argument("--oracle", type=int, default=0)  # the layer whose input is written; 0: none
     p.add_argument("--c_grid", default="0.5,1,1.5,2,3,4,6,8")
     p.add_argument("--out", required=True)
@@ -102,9 +103,18 @@ def main():
             r["changed"] = float((mv != base_mv).float().mean())
         return r
 
+    def models():
+        """Each checkpoint, and with --per_unit each grown unit of it alone (assembled on the base)."""
+        for path in a.ckpts:
+            yield path, load(path)
+            ck = torch.load(path, map_location="cpu", weights_only=False)
+            if a.per_unit and len(ck.get("grow16c2", {}).get("units", [])) > 1:
+                base = torch.load(ck["grow16c2"]["base_ckpt"], map_location="cpu", weights_only=True)
+                for u in ck["grow16c2"]["units"]:
+                    yield f"{path}:{u['name']}", assemble_direct(base["model"], base["model_config"], [u])[0]
+
     base_mv = {}
-    for path in a.ckpts:
-        m = load(path)
+    for path, m in models():
         res["models"][path] = {}
         for name, S in sets.items():
             mv, ok = play(m, S, G, ans, a.rule)
