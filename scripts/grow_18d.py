@@ -692,22 +692,23 @@ def main():
     nfit = {k: int(0.8 * len(v)) for k, v in negs.items()}
     NX_base, NR_base, hit = load_or_build_base_neg_cache(args.ckpt, args.game, m_base, negs, nfit, all_layers)
 
+    bus_blocks = sorted(set(range(1, n_layer - 1)) | set(cand_blocks))
     if n_ord > 0:
         lp_cal, _ = cell_scores(m_base, xp_all[:n_ord], *ans)
         lp_cal = lp_cal.cpu().float()
-        R_cal = {b: R_base[b][:n_ord] for b in cand_blocks}
+        R_cal = {b: R_base[b][:n_ord] for b in bus_blocks}
         empty_cal = empty_all[:n_ord]
     else:
         cal_items = game_slice(G, 0, args.cal_games, args.n_val)[0]
         sts_cal = [G.state(it) for it in cal_items]
         xp_cal = prompts(tok, cal_items)
         empty_cal = torch.stack([G.cells(st) for st in sts_cal])
-        _, R_cal = collect_layers(m_base, xp_cal, cand_blocks, want_resid=True)
+        _, R_cal = collect_layers(m_base, xp_cal, bus_blocks, want_resid=True)
         lp_cal, _ = cell_scores(m_base, xp_cal, *ans)
         lp_cal = lp_cal.cpu().float()
 
     u_by_b, base_legal, base_illegal, conf_legal, _, bus_info = discover_base_bus(
-        R_cal, lp_cal, empty_cal, cand_blocks, POS, R_base, empty_all,
+        R_cal, lp_cal, empty_cal, bus_blocks, POS, R_base, empty_all,
     )
     print(f"[18d] unsupervised bus: b_bus={bus_info['b_bus']} (F={bus_info['fisher']}, thr={bus_info['thr_bus']}, "
           f"mu=[{bus_info['mu_lo']},{bus_info['mu_hi']}]), lp_thr={bus_info['thr_lp']} | "
