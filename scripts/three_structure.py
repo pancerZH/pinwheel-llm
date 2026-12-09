@@ -7,7 +7,8 @@ own greedy move, accumulated over rounds (round 0: the base). Only the readout d
   B-soft  8 per-direction linear probes first (fitted on the old rule's per-direction labels: through which
           directions the cell is legal under the normal rule, free and dense on ordinary positions), read linearly
   B       the 8 probes thresholded at 0 first, then read linearly
-  B-count (a diagnostic: it uses the rule) the thresholded probes counted against the rule's own threshold
+  BN      as B, the probes one SiLU hidden layer each (shared) instead of linear, thresholded at logit 0
+  B-count, BN-count (a diagnostic: it uses the rule) the thresholded probes counted against the rule's own threshold
 Every readout is ridge on {0, 1} (1: rejected) or class-balanced logistic regression, with its cut at the best balanced
 accuracy on its own labels. --sites moves the read (blocks[r].mlp's input) and the write (block w's input) apart. The
 write is a hook adding -c u at block w's input to the cells read as vetoed (u: the base's decision bus there on the
@@ -67,6 +68,22 @@ def logistic(X, y, lam=1e-2, iters=30):
         H = X1.T @ (X1 * (wc * p * (1 - p))[:, None]) + R
         beta -= torch.linalg.solve(H, X1.T @ (wc * (p - yf)) + R @ beta)
     return lambda Z: (torch.cat([Z, torch.ones(*Z.shape[:-1], 1, device=Z.device)], -1) @ beta)[..., None]
+
+
+def mlp_probe(X, Y, hidden=64, steps=3000, lr=1e-3, wd=1e-2, seed=0):
+    """Per-direction logits from one SiLU hidden layer: unweighted BCE on Y, full-batch AdamW, X standardized."""
+    mu, sd = X.mean(0), X.std(0) + 1e-6
+    torch.manual_seed(seed)
+    net = torch.nn.Sequential(torch.nn.Linear(X.size(1), hidden), torch.nn.SiLU(),
+                              torch.nn.Linear(hidden, Y.size(1))).to(X.device)
+    opt = torch.optim.AdamW(net.parameters(), lr=lr, weight_decay=wd)
+    with torch.enable_grad():
+        for _ in range(steps):
+            opt.zero_grad()
+            torch.nn.functional.binary_cross_entropy_with_logits(net((X - mu) / sd), Y.float()).backward()
+            opt.step()
+    net.requires_grad_(False)
+    return lambda Z: net((Z - mu) / sd)
 
 
 def balanced_cut(s, y):
@@ -156,8 +173,10 @@ def main():
                if args.probe_cut == "balanced" else torch.zeros(P.size(1), device=P.device))
         pacc = ((P > cut) == parts[cells]).float().mean(0)
         rec = ((P > cut) & parts[cells]).float().sum(0) / parts[cells].float().sum(0)
+        nlp = mlp_probe(F[cells], parts[cells]) if any(k.startswith("BN") for k in args.kinds.split(",")) else None
         feats = {"A": lambda Z: Z, "B-soft": lambda Z, p=probe: p(Z),
-                 "B": lambda Z, p=probe, t=cut: (p(Z) > t).float()}
+                 "B": lambda Z, p=probe, t=cut: (p(Z) > t).float(),
+                 "BN": lambda Z, p=nlp: (p(Z) > 0).float()}
         out = res["sites"][sw] = {"probe_acc": pacc.tolist(), "probe_recall": rec.tolist(), "runs": {}}
         print(f" read {rb} write {wb}: per-direction probe accuracy " + " ".join(f"{a:.4f}" for a in pacc.tolist())
               + "; recall on the lines " + " ".join(f"{a:.3f}" for a in rec.tolist()), flush=True)
@@ -171,6 +190,11 @@ def main():
                 d = out.setdefault("diag", {})[cname] = {
                     "fit": errors_by_lines(P, c0, parts[cells], fnl),
                     "eval": errors_by_lines(Pe, c0, eparts.cuda()[ec], nl.cuda()[ec])}
+            if nlp is not None:
+                z = torch.zeros(P.size(1), device=P.device)
+                out["diag"]["nonlinear"] = {"fit": errors_by_lines(nlp(F[cells]), z, parts[cells], fnl),
+                                            "eval": errors_by_lines(nlp(Fe[ec]), z, eparts.cuda()[ec], nl.cuda()[ec])}
+            for cname, d in out["diag"].items():
                 for where in ("fit", "eval"):
                     print(f"  diag {cname:8s} {where:4s}: " + "; ".join(
                         f"{g} lines (n {v['n']}) false {v['false_line']:.4f} missed {v['missed_line']:.4f} "
@@ -178,10 +202,11 @@ def main():
         for kind, wr in ((k, w) for k in args.kinds.split(",") for w in args.writes.split(",")):
             slope = args.slope if wr == "soft" else None
             hist = []
-            if kind == "B-count":  # the rule's own count on the thresholded probes (a diagnostic)
+            if kind.endswith("-count"):  # the rule's own count on the thresholded probes (a diagnostic)
                 if wr == "soft":
                     continue
-                pred = (((probe(Fe) > cut).sum(-1) <= lines).cpu() & data.cells).float()
+                steps = feats[kind[:-len("-count")]](Fe)
+                pred = ((steps.sum(-1) <= lines).cpu() & data.cells).float()
             else:
                 struct, how = kind.rsplit("-", 1)
                 Xall = feats[struct](F)
