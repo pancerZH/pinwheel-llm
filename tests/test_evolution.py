@@ -156,6 +156,36 @@ class TestEvolutionMechanics(unittest.TestCase):
         self.assertFalse(info2["alive"])
         self.assertEqual(info2["death_cause"], "beetle_swarm")
 
+    def test_fast_wolf_narrow_burrow_disengage_and_scale(self):
+        # Fast 2x-speed wolf cannot enter '~', and disengages when '@' shelters inside '~'
+        terrain = np.full((9, 9), evo.EMPTY, dtype="<U1")
+        terrain[0, :] = terrain[-1, :] = terrain[:, 0] = terrain[:, -1] = evo.WALL
+        terrain[4, 4] = evo.NARROW
+        rules = evo.WorldRules(
+            map_size=9,
+            num_predators=0,
+            num_wolves=1,
+            wolf_chases=True,
+            wolf_lethal=True,
+            wolf_speed=2,
+            wolf_move_prob=1.0,
+            wolf_blocked_by_narrow=True,
+            wolf_loses_aggro_in_narrow=True,
+        )
+        w = evo.World(terrain=terrain, self_pos=(4, 3), wolves=[(4, 6)], rules=rules, rng=np.random.default_rng(0))
+        # Step onto '~' at (4,4); wolf is at dist 2 (<= aggro_dist=4), so it must disengage away from (4,4)
+        info = w.step("R")
+        self.assertTrue(info["alive"])
+        self.assertEqual(w.self_pos, (4, 4))
+        wr, wc = w.wolves[0]
+        self.assertGreater(abs(wr - 4) + abs(wc - 4), 2)
+        self.assertNotEqual((wr, wc), (4, 4))
+
+        # narrow_scale > 1 increases narrow tile density without affecting EPOCH0_RULES default
+        w_def = evo.random_world(np.random.default_rng(42), evo.EPOCH0_RULES)
+        w_hi = evo.random_world(np.random.default_rng(42), evo.WorldRules(narrow_scale=12.0))
+        self.assertGreater(int((w_hi.terrain == evo.NARROW).sum()), int((w_def.terrain == evo.NARROW).sum()))
+
     def test_mutation_rule_hooks_work(self):
         # Verify epoch-1+ rule hook (toxic mushroom) actually kills '@' when enabled
         terrain = np.full((7, 7), evo.EMPTY, dtype="<U1")

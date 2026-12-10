@@ -94,9 +94,11 @@ class WorldRules:
     wolf_speed: int = 1
     wolf_move_prob: float = 0.75
     wolf_blocked_by_narrow: bool = True
+    wolf_loses_aggro_in_narrow: bool = False  # True: '@' sheltered inside '~' breaks wolf pursuit (burrow effect)
     beetle_swarm_lethal: int = 0  # 0 = harmless; k >= 2 = lethal if >= k beetles within dist 1
     beetle_cohesion: float = 0.0  # 0 = independent wander; >0 = prob to step toward nearby beetle (dist 2..4)
     beetle_single_edible: bool = False  # True: stepping onto an isolated lone 'B' (not in a swarm) eats it!
+    narrow_scale: float = 1.0  # multiplier on narrow ('~') shelter density (1.0 = Epoch 0 default)
     fog_radius: float | None = None  # None = full 9x9 daylight
 
 
@@ -260,6 +262,7 @@ class World:
         aggro_dist: int,
         blocked_by_narrow: bool,
         chases: bool,
+        disengage: bool = False,
     ) -> tuple[int, int]:
         if move_prob < 1.0 and float(self.rng.random()) >= move_prob:
             return pos
@@ -288,7 +291,12 @@ class World:
                 cands.append((nr, nc))
             if not cands:
                 break
-            if chases and dist_now <= aggro_dist:
+            if disengage and dist_now <= aggro_dist:
+                dists = [abs(nr - sr) + abs(nc - sc) for nr, nc in cands]
+                best = max(dists)
+                best_cands = [p for p, d in zip(cands, dists) if d == best]
+                cur = best_cands[int(self.rng.integers(len(best_cands)))]
+            elif chases and dist_now <= aggro_dist:
                 dists = [abs(nr - sr) + abs(nc - sc) for nr, nc in cands]
                 best = min(dists)
                 best_cands = [p for p, d in zip(cands, dists) if d == best]
@@ -393,6 +401,7 @@ class World:
             return {"alive": False, "death_cause": self.death_cause, "ate": ate, "bumped": bumped}
 
         # 3. Move wolves
+        self_sheltered = self.rules.wolf_loses_aggro_in_narrow and self.terrain[self.self_pos] == NARROW
         new_wolves: list[tuple[int, int]] = []
         for w_pos in self.wolves:
             occupied_big.discard(w_pos)
@@ -403,7 +412,8 @@ class World:
                 move_prob=self.rules.wolf_move_prob,
                 aggro_dist=self.rules.predator_aggro_dist,
                 blocked_by_narrow=self.rules.wolf_blocked_by_narrow,
-                chases=self.rules.wolf_chases,
+                chases=(self.rules.wolf_chases and not self_sheltered),
+                disengage=self_sheltered,
             )
             occupied_big.add(nw_pos)
             new_wolves.append(nw_pos)
@@ -507,7 +517,9 @@ def random_world(rng: np.random.Generator, rules: WorldRules = EPOCH0_RULES) -> 
                 terrain[r, c] = NARROW if k == gap_idx else WALL
 
     # Scatter extra standalone narrow bushes ('~')
-    for _ in range(int(rng.integers(max(2, round(4 * area_scale)), max(4, round(10 * area_scale))))):
+    n_narrow_lo = max(2, round(4 * area_scale * rules.narrow_scale))
+    n_narrow_hi = max(n_narrow_lo + 1, round(10 * area_scale * rules.narrow_scale))
+    for _ in range(int(rng.integers(n_narrow_lo, n_narrow_hi))):
         r, c = int(rng.integers(1, s - 1)), int(rng.integers(1, s - 1))
         if terrain[r, c] == EMPTY:
             terrain[r, c] = NARROW
@@ -565,11 +577,16 @@ def random_world(rng: np.random.Generator, rules: WorldRules = EPOCH0_RULES) -> 
     occ_all = {self_pos, *predators}
 
     wolves: list[tuple[int, int]] = []
-    for _ in range(rules.num_wolves * 20):
+    wolf_min_dist = 4 if rules.wolf_lethal else 0
+    for _ in range(rules.num_wolves * 25):
         if len(wolves) >= rules.num_wolves:
             break
         r, c = int(rng.integers(1, s - 1)), int(rng.integers(1, s - 1))
-        if (r, c) not in occ_all and terrain[r, c] not in (WALL, SPIKE, NARROW):
+        if (
+            (r, c) not in occ_all
+            and terrain[r, c] not in (WALL, SPIKE, NARROW)
+            and abs(r - sr) + abs(c - sc) >= wolf_min_dist
+        ):
             wolves.append((r, c))
             occ_all.add((r, c))
 
