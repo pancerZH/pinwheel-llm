@@ -29,6 +29,7 @@ from __future__ import annotations
 import argparse
 import copy
 import json
+import math
 import sys
 import time
 from collections import Counter
@@ -210,9 +211,33 @@ def train_grown_slices(
 
     sd_final = {k: v.detach().cpu().clone() for k, v in m.state_dict().items()}
     ev = s2b.eval_life_boards(m, B_ev)
+    # Also collect exact per-cell correctness vector for paired McNemar significance testing (zero manual thresholds!)
+    j_ev = (B_ev["out"] - (B_ev["L"] - 1)).cuda()
+    hits_list = []
+    with torch.no_grad():
+        for k in range(0, len(B_ev["ids"]), 50):
+            xb = B_ev["ids"][k : k + 50].cuda()
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                top = m(xb)[:, B_ev["L"] - 1 : -1, :].argmax(-1)[:, j_ev]
+            tgt = xb[:, B_ev["L"] :][:, j_ev]
+            hits_list.append((top == tgt).cpu().numpy().reshape(-1).astype(np.int8))
+    cell_hits = np.concatenate(hits_list, axis=0)
     tkl = s2b.quick_text_kl(base_model, m, txt_kl)
     del m
-    return {**ev, "quick_text_kl": round(tkl, 6), "elapsed_s": round(time.time() - t0, 1)}, sd_final, cfg_g
+    return {**ev, "quick_text_kl": round(tkl, 6), "elapsed_s": round(time.time() - t0, 1), "_cell_hits": cell_hits}, sd_final, cfg_g
+
+
+def mcnemar_cell_test(hits_mlp: np.ndarray, hits_att: np.ndarray) -> dict:
+    """Two-sided paired McNemar test on exact per-cell correctness (zero hand-set thresholds!)."""
+    assert len(hits_mlp) == len(hits_att) and len(hits_mlp) > 0
+    att_wins = int(((hits_mlp == 0) & (hits_att == 1)).sum())
+    mlp_wins = int(((hits_mlp == 1) & (hits_att == 0)).sum())
+    n_disc = att_wins + mlp_wins
+    if n_disc == 0:
+        return {"att_wins": 0, "mlp_wins": 0, "p_value": 1.0}
+    chi2 = ((abs(att_wins - mlp_wins) - 1.0) ** 2) / n_disc if abs(att_wins - mlp_wins) > 0 else 0.0
+    pval = math.erfc(math.sqrt(chi2 / 2.0))
+    return {"att_wins": att_wins, "mlp_wins": mlp_wins, "p_value": round(pval, 8)}
 
 
 @torch.no_grad()
@@ -346,6 +371,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--ckpt", default="ckpt/17a-life-bidir-1m-replay.pt")
     ap.add_argument("--out", default="runs/stage20/diagnostics.json")
+    ap.add_argument("--part_a_only", action="store_true")
     args = ap.parse_args()
 
     t0 = time.time()
@@ -375,22 +401,34 @@ def main():
 
         m_mlp, _, _ = train_grown_slices(base_model, base_sd, base_cfg, [], [copy.deepcopy(mu_rand)], False, True, B_tr, B_ev, txt_train, txt_kl, kl_weight=2.0, max_steps=500)
         m_att, _, _ = train_grown_slices(base_model, base_sd, base_cfg, [copy.deepcopy(au_rand)], [copy.deepcopy(mu_rand)], True, True, B_tr, B_ev, txt_train, txt_kl, kl_weight=2.0, max_steps=500)
+        mc = mcnemar_cell_test(m_mlp.pop("_cell_hits"), m_att.pop("_cell_hits"))
         red_mlp = round(1.0 - m_mlp["cell_err"] / max(1, base_ev["cell_err"]), 4)
         red_att = round(1.0 - m_att["cell_err"] / max(1, base_ev["cell_err"]), 4)
         gain_att = round(red_att - red_mlp, 4)
-        winner = "KEEP_PURE_MLP" if (m_att["cell_err"] >= m_mlp["cell_err"] * 0.85 and m_mlp["board_acc"] >= 0.95) else "GROW_ATTN_HEAD"
+        # Paired statistical significance (zero hand-set accuracy/ratio thresholds!):
+        winner = "GROW_ATTN_HEAD" if (mc["att_wins"] > mc["mlp_wins"] and mc["p_value"] < 0.01) else "KEEP_PURE_MLP"
         part_a[rule_name] = {
             "base": base_ev,
             "pure_mlp_8n": {**m_mlp, "err_reduction": red_mlp},
             "attn_plus_mlp": {**m_att, "err_reduction": red_att},
             "attn_gain": gain_att,
+            "mcnemar": mc,
             "decision": winner,
         }
         print(
             f"  {rule_name:10s} | Base: {base_ev['board_acc']:.3f} ({base_ev['cell_err']:3d} err) "
             f"| Pure-MLP: {m_mlp['board_acc']:.3f} ({m_mlp['cell_err']:3d} err, red={red_mlp:+.1%}) "
-            f"| Attn+MLP: {m_att['board_acc']:.3f} ({m_att['cell_err']:3d} err, red={red_att:+.1%}) => {winner}"
+            f"| Attn+MLP: {m_att['board_acc']:.3f} ({m_att['cell_err']:3d} err, red={red_att:+.1%}) "
+            f"| McNemar(att_w={mc['att_wins']}, mlp_w={mc['mlp_wins']}, p={mc['p_value']:.2e}) => {winner}"
         )
+
+    if args.part_a_only:
+        out_p = Path(args.out)
+        prev = json.loads(out_p.read_text(encoding="utf-8")) if out_p.exists() else {}
+        prev["part_a_criterion"] = part_a
+        out_p.write_text(json.dumps(prev, indent=2), encoding="utf-8")
+        print(f"[Diag] Updated Part A in {out_p} in {time.time() - t0:.1f}s")
+        return
 
     # =========================================================================
     # PART B: Diagnosing Compiled Head's 2 Anomalies + 2x2 Factorization & Hybrid
@@ -431,8 +469,10 @@ def main():
             mu_rand = {"block": 8, "w_gate": torch.randn(8, d_m) * 0.02, "w_up": torch.randn(8, d_m) * 0.02, "w_down": torch.randn(d_m, 8) * 1e-3}
             # A2: Compiled-Attn (FROZEN!) + 8n Grad-Trained SwiGLU (+KL)
             m_a2, _, _ = train_grown_slices(base_model, base_sd, base_cfg, [copy.deepcopy(au_comp)], [copy.deepcopy(mu_rand)], False, True, B_sub, B_ev, txt_train, txt_kl, kl_weight=2.0, max_steps=500)
+            m_a2.pop("_cell_hits", None)
             # H: Hybrid (Compiled-Attn INIT -> Joint Grad+KL Fine-Tune of Attn + 8n MLP!)
             m_hyb, _, _ = train_grown_slices(base_model, base_sd, base_cfg, [copy.deepcopy(au_comp)], [copy.deepcopy(mu_rand)], True, True, B_sub, B_ev, txt_train, txt_kl, kl_weight=2.0, max_steps=500, lr=1.5e-3)
+            m_hyb.pop("_cell_hits", None)
             factor_2x2[rname][str(n_b)] = {
                 "A2_compiledAttn_gradMLP8n": m_a2,
                 "H_compiledInit_jointGradKL": m_hyb,

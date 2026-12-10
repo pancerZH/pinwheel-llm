@@ -74,6 +74,24 @@ class TestEvo19d(unittest.TestCase):
         self.assertEqual(acts[:2], ["U", "U"])
         self.assertEqual(acts[2], "S")
 
+    def test_pruner_no_hardcoded_symbols_or_stride(self):
+        """AST guard: 19d online revert-pruner functions must NOT hardcode symbols or stride 10."""
+        src = Path("scripts/evo_19d_finalize_and_prune.py").read_text(encoding="utf-8")
+        tree = ast.parse(src)
+        forbidden_syms = {"&", "*", "^", "P", "W", "B", "~", "#", "+", "?"}
+        pruner_fns = {
+            "extract_pure_neuron_units",
+            "run_live_ablation_prune",
+            "run_online_trigger_and_prune_trial",
+        }
+        for node in ast.walk(tree):
+            if isinstance(node, ast.FunctionDef) and node.name in pruner_fns:
+                for sub in ast.walk(node):
+                    if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
+                        self.assertNotIn(sub.value, forbidden_syms, f"Hardcoded symbol {sub.value!r} in {node.name}")
+                    if isinstance(sub, ast.Constant) and isinstance(sub.value, int):
+                        self.assertNotEqual(sub.value, 10, f"Hardcoded stride 10 in {node.name}")
+
     def test_augment_d4_steps_preserves_count_and_stay(self):
         view = np.full((9, 9), evo.EMPTY, dtype="<U1")
         view[3, 4] = evo.NARROW

@@ -152,6 +152,7 @@ def eval_rollouts_batched(
     record_first: int = 0,
     label: str = "Model",
     temp: float = 0.5,
+    include_per_ep: bool = False,
 ) -> tuple[dict, list[dict]]:
     """Run n_episodes sandbox worlds in parallel using batched GPU forward passes."""
     worlds = [evo.random_world(np.random.default_rng(seed_start + i), rules) for i in range(n_episodes)]
@@ -227,6 +228,9 @@ def eval_rollouts_batched(
         "safe_acc": round(sum(safe_hits) / max(1, sum(decisions)), 4),
         "death_causes": {str(k): int(v) for k, v in causes.items()},
     }
+    if include_per_ep:
+        summary["per_ep_alive"] = [int(w.alive) for w in worlds]
+        summary["per_ep_cause"] = [w.death_cause for w in worlds]
 
     recorded: list[dict] = []
     for i in range(record_first):

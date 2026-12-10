@@ -361,8 +361,11 @@ def eval_world_suite(
     temp: float,
     max_steps: int = 200,
 ) -> dict:
-    res, eps = ee.eval_rollouts_batched(model, tok, act_ids, n_eps, max_steps, rules, seed_start, temp=temp)
-    alive_vec = [int(e["alive"]) for e in eps]
+    res, _ = ee.eval_rollouts_batched(
+        model, tok, act_ids, n_eps, max_steps, rules, seed_start, temp=temp, include_per_ep=True
+    )
+    alive_vec = res["per_ep_alive"]
+    assert len(alive_vec) == n_eps, f"Expected {n_eps} per-episode outcomes, got {len(alive_vec)}"
     return {
         "alive_rate": round(float(res["alive_rate"]), 4),
         "avg_steps": round(float(res["avg_steps"]), 1),
