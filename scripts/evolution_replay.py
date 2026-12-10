@@ -70,6 +70,15 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   .badge { padding: 2px 7px; border-radius: 99px; font-size: 11px; font-weight: 600; }
   .ok { background: #163d34; color: #68d391; }
   .bad { background: #4a1c24; color: #fc8181; }
+  .evo-banner {
+    display: none; align-items: center; justify-content: space-between; gap: 10px;
+    background: #132230; border: 1px solid #2b4c65; border-radius: 9px;
+    padding: 9px 14px; margin-bottom: 12px; font-size: 13px;
+  }
+  .evo-banner.show { display: flex; flex-wrap: wrap; }
+  .evo-event { color: #fde047; font-weight: 650; }
+  .evo-pill { background: #1e3a5f; color: #7dd3fc; padding: 3px 9px; border-radius: 99px; font-weight: 650; font-size: 12px; }
+  .evo-pill.active { background: #164e3f; color: #6ee7b7; border: 1px solid #34d399; }
 </style>
 </head>
 <body>
@@ -96,6 +105,14 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         <option value="24">24 fps</option>
       </select>
     </label>
+  </div>
+
+  <div id="evoBanner" class="evo-banner">
+    <div><span id="evoStage" style="font-weight:650"></span> <span id="evoEvent" class="evo-event" style="margin-left:10px"></span></div>
+    <div style="display:flex;gap:8px;align-items:center">
+      <span id="evoNeurons" class="evo-pill">外扩神经元: 0</span>
+      <span id="evoRewinds" class="evo-pill">死亡倒带: 0</span>
+    </div>
   </div>
 
   <div class="main">
@@ -241,14 +258,30 @@ function render() {
   }
   // Highlight 9x9 view box around self_pos so '@' stands out clearly on large 50x50+ maps
   const [sr, sc] = f.self_pos;
+  const isRewind = f.event && f.event.includes("倒带");
   wCtx.save();
-  wCtx.fillStyle = ep.fog_radius ? "rgba(246, 173, 85, 0.08)" : "rgba(79, 209, 197, 0.08)";
+  wCtx.fillStyle = isRewind ? "rgba(239, 68, 68, 0.22)" : (ep.fog_radius ? "rgba(246, 173, 85, 0.08)" : "rgba(79, 209, 197, 0.08)");
   wCtx.fillRect((sc - 4) * ws, (sr - 4) * ws, 9 * ws, 9 * ws);
-  wCtx.strokeStyle = ep.fog_radius ? "#f6ad55" : "#4fd1c5";
-  wCtx.lineWidth = 2.2;
+  wCtx.strokeStyle = isRewind ? "#ef4444" : (ep.fog_radius ? "#f6ad55" : "#4fd1c5");
+  wCtx.lineWidth = isRewind ? 3.2 : 2.2;
   wCtx.setLineDash([5, 4]);
   wCtx.strokeRect((sc - 4) * ws, (sr - 4) * ws, 9 * ws, 9 * ws);
   wCtx.restore();
+
+  // Evolution timeline banner (when present)
+  const banner = document.getElementById("evoBanner");
+  if (f.stage !== undefined) {
+    banner.classList.add("show");
+    document.getElementById("evoStage").textContent = f.stage || "";
+    document.getElementById("evoEvent").textContent = f.event || "";
+    const np = document.getElementById("evoNeurons");
+    const nVal = f.neurons || 0;
+    np.textContent = `外扩神经元: ${nVal}`;
+    np.className = nVal > 0 ? "evo-pill active" : "evo-pill";
+    document.getElementById("evoRewinds").textContent = `死亡倒带: ${f.rewinds || 0}`;
+  } else {
+    banner.classList.remove("show");
+  }
 
   // Draw 9x9 egocentric view (center cell shows true underlying terrain; draw creature overlay on top)
   const vs = viewCv.width / 9;

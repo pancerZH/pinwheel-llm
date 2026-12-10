@@ -92,6 +92,7 @@ class WorldRules:
     wolf_chases: bool = False
     wolf_lethal: bool = False
     wolf_speed: int = 1
+    wolf_move_prob: float = 0.75
     wolf_blocked_by_narrow: bool = True
     beetle_swarm_lethal: int = 0  # 0 = harmless; k >= 2 = lethal if >= k beetles within dist 1
     fog_radius: float | None = None  # None = full 9x9 daylight
@@ -218,7 +219,7 @@ class World:
                     view[vr, vc] = self.terrain[wr, wc]
         return view
 
-    def _respawn_food(self) -> None:
+    def _respawn_symbol(self, sym: str) -> None:
         occupied = {self.self_pos, *self.predators, *self.beetles, *self.wolves}
         empties = np.argwhere(self.terrain == EMPTY)
         if len(empties) == 0:
@@ -227,8 +228,11 @@ class World:
         for i in idx[:32]:
             r, c = int(empties[i, 0]), int(empties[i, 1])
             if (r, c) not in occupied:
-                self.terrain[r, c] = FOOD
+                self.terrain[r, c] = sym
                 return
+
+    def _respawn_food(self) -> None:
+        self._respawn_symbol(FOOD)
 
     def _move_chaser(
         self,
@@ -312,6 +316,10 @@ class World:
             self.alive, self.death_cause = False, "predator"
         elif self.rules.wolf_lethal and self.self_pos in self.wolves:
             self.alive, self.death_cause = False, "wolf"
+        elif self.rules.beetle_swarm_lethal > 0:
+            near_b0 = sum(abs(br - cr) + abs(bc - cc) <= 1 for br, bc in self.beetles)
+            if near_b0 >= self.rules.beetle_swarm_lethal:
+                self.alive, self.death_cause = False, "beetle_swarm"
 
         if not self.alive:
             return {"alive": False, "death_cause": self.death_cause, "ate": False, "bumped": bumped}
@@ -328,6 +336,8 @@ class World:
             self.food_eaten += 1
             self.energy = min(self.rules.max_energy, self.energy + self.rules.food_energy)
             ate = True
+            if int((self.terrain == MUSHROOM).sum()) < self.rules.target_food:
+                self._respawn_symbol(MUSHROOM)
 
         # 2. Move predators
         new_preds: list[tuple[int, int]] = []
@@ -358,7 +368,7 @@ class World:
                 w_pos,
                 occupied_big,
                 speed=self.rules.wolf_speed,
-                move_prob=1.0 if self.rules.wolf_chases else 0.75,
+                move_prob=self.rules.wolf_move_prob,
                 aggro_dist=self.rules.predator_aggro_dist,
                 blocked_by_narrow=self.rules.wolf_blocked_by_narrow,
                 chases=self.rules.wolf_chases,
