@@ -110,6 +110,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   <div id="evoBanner" class="evo-banner">
     <div><span id="evoStage" style="font-weight:650"></span> <span id="evoEvent" class="evo-event" style="margin-left:10px"></span></div>
     <div style="display:flex;gap:8px;align-items:center">
+      <span id="evoHeads" class="evo-pill" style="display:none">外扩头: 0</span>
       <span id="evoNeurons" class="evo-pill">外扩神经元: 0</span>
       <span id="evoRewinds" class="evo-pill">死亡倒带: 0</span>
     </div>
@@ -274,6 +275,14 @@ function render() {
     banner.classList.add("show");
     document.getElementById("evoStage").textContent = f.stage || "";
     document.getElementById("evoEvent").textContent = f.event || "";
+    const hp = document.getElementById("evoHeads");
+    if (f.heads !== undefined) {
+      hp.style.display = "inline-block";
+      hp.textContent = `外扩头: ${f.heads}`;
+      hp.className = (f.heads && f.heads !== "0") ? "evo-pill active" : "evo-pill";
+    } else {
+      hp.style.display = "none";
+    }
     const np = document.getElementById("evoNeurons");
     const nVal = f.neurons || 0;
     np.textContent = `外扩神经元: ${nVal}`;

@@ -137,6 +137,25 @@ class TestEvolutionMechanics(unittest.TestCase):
         self.assertGreaterEqual(alive_cnt, 18)
         self.assertGreaterEqual(np.mean(foods), 20.0)
 
+    def test_swarm_forage_single_edible_vs_swarm_lethal(self):
+        # Lone beetle at (3,4) is edible; pair of adjacent beetles at (3,4),(3,5) is lethal!
+        terrain = np.full((7, 7), evo.EMPTY, dtype="<U1")
+        terrain[0, :] = terrain[-1, :] = terrain[:, 0] = terrain[:, -1] = evo.WALL
+        rules = evo.WorldRules(
+            map_size=7, target_food=0, food_edible=False, beetle_single_edible=True, beetle_swarm_lethal=2
+        )
+        # Case 1: lone beetle -> eaten!
+        w1 = evo.World(terrain=terrain.copy(), self_pos=(3, 3), beetles=[(3, 4)], rules=rules, energy=50, rng=np.random.default_rng(0))
+        info1 = w1.step("R")
+        self.assertTrue(info1["alive"])
+        self.assertTrue(info1["ate"])
+        self.assertEqual(w1.food_eaten, 1)
+        # Case 2: 2 adjacent beetles -> lethal!
+        w2 = evo.World(terrain=terrain.copy(), self_pos=(3, 3), beetles=[(3, 4), (3, 5)], rules=rules, energy=50, rng=np.random.default_rng(0))
+        info2 = w2.step("R")
+        self.assertFalse(info2["alive"])
+        self.assertEqual(info2["death_cause"], "beetle_swarm")
+
     def test_mutation_rule_hooks_work(self):
         # Verify epoch-1+ rule hook (toxic mushroom) actually kills '@' when enabled
         terrain = np.full((7, 7), evo.EMPTY, dtype="<U1")

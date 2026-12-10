@@ -96,6 +96,7 @@ class WorldRules:
     wolf_blocked_by_narrow: bool = True
     beetle_swarm_lethal: int = 0  # 0 = harmless; k >= 2 = lethal if >= k beetles within dist 1
     beetle_cohesion: float = 0.0  # 0 = independent wander; >0 = prob to step toward nearby beetle (dist 2..4)
+    beetle_single_edible: bool = False  # True: stepping onto an isolated lone 'B' (not in a swarm) eats it!
     fog_radius: float | None = None  # None = full 9x9 daylight
 
 
@@ -232,6 +233,21 @@ class World:
                 self.terrain[r, c] = sym
                 return
 
+    def _swarm_beetle_set(self) -> set[tuple[int, int]]:
+        """Beetles that have at least one orthogonal adjacent beetle partner (a true cluster/swarm)."""
+        bset = set(self.beetles)
+        return {b for b in bset if any((b[0] + dr, b[1] + dc) in bset for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)))}
+
+    def _respawn_beetle(self) -> None:
+        occupied = {self.self_pos, *self.predators, *self.beetles, *self.wolves}
+        sr, sc = self.self_pos
+        for _ in range(40):
+            r = int(self.rng.integers(1, self.height - 1))
+            c = int(self.rng.integers(1, self.width - 1))
+            if (r, c) not in occupied and self.terrain[r, c] not in (WALL, SPIKE) and abs(r - sr) + abs(c - sc) >= 4:
+                self.beetles.append((r, c))
+                return
+
     def _respawn_food(self) -> None:
         self._respawn_symbol(FOOD)
 
@@ -318,9 +334,16 @@ class World:
         elif self.rules.wolf_lethal and self.self_pos in self.wolves:
             self.alive, self.death_cause = False, "wolf"
         elif self.rules.beetle_swarm_lethal > 0:
-            near_b0 = sum(abs(br - cr) + abs(bc - cc) <= 1 for br, bc in self.beetles)
-            if near_b0 >= self.rules.beetle_swarm_lethal:
-                self.alive, self.death_cause = False, "beetle_swarm"
+            sw = self._swarm_beetle_set()
+            if self.rules.beetle_single_edible:
+                # Swarm-forage mode: stepping onto a clustered (swarm) beetle kills you;
+                # stepping onto an isolated lone beetle is safe and eats it below!
+                if self.self_pos in sw:
+                    self.alive, self.death_cause = False, "beetle_swarm"
+            else:
+                near_b0 = sum(abs(br - cr) + abs(bc - cc) <= 1 for br, bc in self.beetles)
+                if near_b0 >= self.rules.beetle_swarm_lethal:
+                    self.alive, self.death_cause = False, "beetle_swarm"
 
         if not self.alive:
             return {"alive": False, "death_cause": self.death_cause, "ate": False, "bumped": bumped}
@@ -339,6 +362,14 @@ class World:
             ate = True
             if int((self.terrain == MUSHROOM).sum()) < self.rules.target_food:
                 self._respawn_symbol(MUSHROOM)
+        elif self.rules.beetle_single_edible and self.self_pos in self.beetles:
+            # Survived Phase 1 swarm check -> this beetle is guaranteed lone (isolated)! Eat it!
+            self.beetles.remove(self.self_pos)
+            self.food_eaten += 1
+            self.energy = min(self.rules.max_energy, self.energy + self.rules.food_energy)
+            ate = True
+            if len(self.beetles) < self.rules.num_beetles:
+                self._respawn_beetle()
 
         # 2. Move predators
         new_preds: list[tuple[int, int]] = []
@@ -429,10 +460,16 @@ class World:
         self.beetles = new_beetles
 
         if self.rules.beetle_swarm_lethal > 0:
-            near_b = sum(abs(br - cr) + abs(bc - cc) <= 1 for br, bc in self.beetles)
-            if near_b >= self.rules.beetle_swarm_lethal:
-                self.alive, self.death_cause = False, "beetle_swarm"
-                return {"alive": False, "death_cause": self.death_cause, "ate": ate, "bumped": bumped}
+            if self.rules.beetle_single_edible:
+                sw_after = self._swarm_beetle_set()
+                if self.self_pos in sw_after:
+                    self.alive, self.death_cause = False, "beetle_swarm"
+                    return {"alive": False, "death_cause": self.death_cause, "ate": ate, "bumped": bumped}
+            else:
+                near_b = sum(abs(br - cr) + abs(bc - cc) <= 1 for br, bc in self.beetles)
+                if near_b >= self.rules.beetle_swarm_lethal:
+                    self.alive, self.death_cause = False, "beetle_swarm"
+                    return {"alive": False, "death_cause": self.death_cause, "ate": ate, "bumped": bumped}
 
         # 5. Hunger / energy decay
         self.energy -= 1
