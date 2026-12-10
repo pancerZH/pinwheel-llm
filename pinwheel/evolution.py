@@ -1,0 +1,809 @@
+"""《进化》 (Evolution) 2D sandbox world and paramecium base teacher (stage 19a).
+
+A creature ('@') lives in a larger 2D grid world and observes a 9x9 egocentric window centered on itself.
+Every cell symbol is chosen so that under the 8k BPE tokenizer (data/tok8192/tokenizer.json) NO two adjacent
+symbols or newlines ever merge: every 9x9 grid is strictly 89 tokens with constant row stride 10.
+The action is a single-token direction: U, D, L, R, or S (stay).
+
+Epoch 0 (base world) has simple paramecium physics:
+  - Eat '*' (food) to restore energy and score points.
+  - Avoid '#' (wall), '^' (static spike), and 'P' (chasing predator).
+  - '~' (narrow passage / bush) lets '@' pass, while large creatures ('P', 'W') cannot enter it.
+  - '&' (mushroom), 'B' (beetle), 'W' (large beast) exist peacefully in epoch 0 as dormant ecological niches
+    for future rule mutations (stage 19b+).
+  - '?' (fog / unseen) masks cells outside the current vision radius during night/dim-vision steps.
+"""
+
+from __future__ import annotations
+
+from collections import deque
+from dataclasses import dataclass, field
+from typing import Callable
+
+import numpy as np
+
+# 9x9 egocentric view (radius 4)
+VIEW_RADIUS = 4
+VIEW_SIZE = 2 * VIEW_RADIUS + 1  # 9
+
+# Verified 1-token non-merging alphabet under data/tok8192/tokenizer.json
+EMPTY = "+"
+WALL = "#"
+SELF = "@"
+FOOD = "*"
+SPIKE = "^"
+PREDATOR = "P"
+FOG = "?"
+NARROW = "~"
+MUSHROOM = "&"
+BEETLE = "B"
+WOLF = "W"
+
+ALPHABET = (EMPTY, WALL, SELF, FOOD, SPIKE, PREDATOR, FOG, NARROW, MUSHROOM, BEETLE, WOLF)
+
+HEADER = "World"
+QUESTION = "Move?"
+
+ACTIONS = ("U", "D", "L", "R", "S")
+ACTION_DELTAS: dict[str, tuple[int, int]] = {
+    "U": (-1, 0),
+    "D": (1, 0),
+    "L": (0, -1),
+    "R": (0, 1),
+    "S": (0, 0),
+}
+DELTA_TO_ACTION = {v: k for k, v in ACTION_DELTAS.items()}
+
+# Fog vision radius presets (Euclidean distance from center; 4 adjacent neighbors always stay visible)
+FOG_RADII = (2.3, 3.2)
+
+
+@dataclass(frozen=True)
+class WorldRules:
+    """Configurable world physics rules (epoch 0 defaults; extensible for future mutations / levels)."""
+
+    map_size: int = 24
+    max_energy: int = 90
+    food_energy: int = 40
+    target_food: int = 26
+    num_predators: int = 3
+    num_beetles: int = 6
+    num_wolves: int = 3
+    predator_aggro_dist: int = 4
+    predator_speed: int = 1
+    predator_move_prob: float = 0.75  # slightly slower than '@' so '@' can shake off a chase
+    predator_blocked_by_narrow: bool = True
+    # Future mutation hooks (inactive in epoch 0)
+    spike_lethal: bool = True
+    food_edible: bool = True
+    food_lethal: bool = False
+    mushroom_lethal: bool = False
+    mushroom_edible: bool = False
+    wolf_chases: bool = False
+    wolf_lethal: bool = False
+    wolf_speed: int = 1
+    wolf_blocked_by_narrow: bool = True
+    beetle_swarm_lethal: int = 0  # 0 = harmless; k >= 2 = lethal if >= k beetles within dist 1
+    fog_radius: float | None = None  # None = full 9x9 daylight
+
+
+EPOCH0_RULES = WorldRules()
+
+
+def grid_text(view: list[list[str]] | np.ndarray) -> str:
+    return "\n".join("".join(row) for row in view)
+
+
+def prompt_context(view: list[list[str]] | np.ndarray) -> str:
+    return f"{HEADER}\n{grid_text(view)}"
+
+
+def parse_action(text: str) -> str | None:
+    s = text.strip().upper()
+    if not s:
+        return None
+    tok = s.split()[0]
+    if tok in ACTION_DELTAS:
+        return tok
+    if s[0] in ACTION_DELTAS:
+        return s[0]
+    return None
+
+
+@dataclass
+class World:
+    """Mutable 2D sandbox world state."""
+
+    terrain: np.ndarray  # (H, W) single-char U1: EMPTY, WALL, SPIKE, NARROW, MUSHROOM, FOOD
+    self_pos: tuple[int, int]
+    predators: list[tuple[int, int]] = field(default_factory=list)
+    beetles: list[tuple[int, int]] = field(default_factory=list)
+    wolves: list[tuple[int, int]] = field(default_factory=list)
+    rules: WorldRules = field(default_factory=lambda: EPOCH0_RULES)
+    energy: int = 60
+    step_count: int = 0
+    food_eaten: int = 0
+    alive: bool = True
+    death_cause: str | None = None
+    rng: np.random.Generator = field(default_factory=lambda: np.random.default_rng(0))
+
+    @property
+    def height(self) -> int:
+        return int(self.terrain.shape[0])
+
+    @property
+    def width(self) -> int:
+        return int(self.terrain.shape[1])
+
+    def copy(self) -> "World":
+        return World(
+            terrain=self.terrain.copy(),
+            self_pos=self.self_pos,
+            predators=list(self.predators),
+            beetles=list(self.beetles),
+            wolves=list(self.wolves),
+            rules=self.rules,
+            energy=self.energy,
+            step_count=self.step_count,
+            food_eaten=self.food_eaten,
+            alive=self.alive,
+            death_cause=self.death_cause,
+            rng=np.random.default_rng(int(self.rng.integers(0, 2**31 - 1))),
+        )
+
+    def render_full(self) -> list[str]:
+        """Full map as list of strings (for debugging / replay export)."""
+        grid = self.terrain.copy()
+        for r, c in self.beetles:
+            grid[r, c] = BEETLE
+        for r, c in self.wolves:
+            grid[r, c] = WOLF
+        for r, c in self.predators:
+            grid[r, c] = PREDATOR
+        sr, sc = self.self_pos
+        grid[sr, sc] = SELF
+        return ["".join(row) for row in grid]
+
+    def observe(self, fog_radius: float | None = None) -> np.ndarray:
+        """9x9 egocentric view centered on self_pos. Out-of-bounds is WALL; outside fog_radius is FOG."""
+        rad = self.rules.fog_radius if fog_radius is None else fog_radius
+        sr, sc = self.self_pos
+        h, w = self.height, self.width
+        pred_set = set(self.predators)
+        wolf_set = set(self.wolves)
+        beetle_set = set(self.beetles)
+
+        view = np.full((VIEW_SIZE, VIEW_SIZE), WALL, dtype="<U1")
+        r2_limit = None if rad is None else rad * rad
+        for dr in range(-VIEW_RADIUS, VIEW_RADIUS + 1):
+            for dc in range(-VIEW_RADIUS, VIEW_RADIUS + 1):
+                vr, vc = dr + VIEW_RADIUS, dc + VIEW_RADIUS
+                if dr == 0 and dc == 0:
+                    view[vr, vc] = SELF
+                    continue
+                if r2_limit is not None and (dr * dr + dc * dc) > r2_limit:
+                    view[vr, vc] = FOG
+                    continue
+                wr, wc = sr + dr, sc + dc
+                if not (0 <= wr < h and 0 <= wc < w):
+                    view[vr, vc] = WALL
+                    continue
+                pos = (wr, wc)
+                if pos in pred_set:
+                    view[vr, vc] = PREDATOR
+                elif pos in wolf_set:
+                    view[vr, vc] = WOLF
+                elif pos in beetle_set:
+                    view[vr, vc] = BEETLE
+                else:
+                    view[vr, vc] = self.terrain[wr, wc]
+        return view
+
+    def _respawn_food(self) -> None:
+        occupied = {self.self_pos, *self.predators, *self.beetles, *self.wolves}
+        empties = np.argwhere(self.terrain == EMPTY)
+        if len(empties) == 0:
+            return
+        idx = self.rng.permutation(len(empties))
+        for i in idx[:32]:
+            r, c = int(empties[i, 0]), int(empties[i, 1])
+            if (r, c) not in occupied:
+                self.terrain[r, c] = FOOD
+                return
+
+    def _move_chaser(
+        self,
+        pos: tuple[int, int],
+        other_blocked: set[tuple[int, int]],
+        speed: int,
+        move_prob: float,
+        aggro_dist: int,
+        blocked_by_narrow: bool,
+        chases: bool,
+    ) -> tuple[int, int]:
+        if move_prob < 1.0 and float(self.rng.random()) >= move_prob:
+            return pos
+        h, w = self.height, self.width
+        cur = pos
+        for _ in range(speed):
+            r, c = cur
+            sr, sc = self.self_pos
+            dist_now = abs(r - sr) + abs(c - sc)
+            cands: list[tuple[int, int]] = []
+            for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                nr, nc = r + dr, c + dc
+                if not (0 <= nr < h and 0 <= nc < w):
+                    continue
+                cell = self.terrain[nr, nc]
+                if cell == WALL:
+                    continue
+                if cell == SPIKE and self.rules.spike_lethal:
+                    continue
+                if blocked_by_narrow and cell == NARROW:
+                    continue
+                if (nr, nc) in other_blocked:
+                    continue
+                if not chases and (nr, nc) == self.self_pos:
+                    continue
+                cands.append((nr, nc))
+            if not cands:
+                break
+            if chases and dist_now <= aggro_dist:
+                dists = [abs(nr - sr) + abs(nc - sc) for nr, nc in cands]
+                best = min(dists)
+                best_cands = [p for p, d in zip(cands, dists) if d == best]
+                cur = best_cands[int(self.rng.integers(len(best_cands)))]
+            else:
+                cur = cands[int(self.rng.integers(len(cands)))]
+            if chases and cur == self.self_pos:
+                break
+        return cur
+
+    def step(self, action: str) -> dict:
+        """Advance the world by one turn and return step diagnostics."""
+        if not self.alive:
+            return {"alive": False, "death_cause": self.death_cause, "ate": False, "bumped": False}
+        if action not in ACTION_DELTAS:
+            action = "S"
+
+        self.step_count += 1
+        dr, dc = ACTION_DELTAS[action]
+        sr, sc = self.self_pos
+        nr, nc = sr + dr, sc + dc
+        bumped = False
+        ate = False
+
+        if 0 <= nr < self.height and 0 <= nc < self.width and self.terrain[nr, nc] != WALL:
+            self.self_pos = (nr, nc)
+        else:
+            bumped = action != "S"
+
+        # 1. Immediate collision / terrain effects for '@'
+        cr, cc = self.self_pos
+        cell = self.terrain[cr, cc]
+        if cell == SPIKE and self.rules.spike_lethal:
+            self.alive, self.death_cause = False, "spike"
+        elif cell == MUSHROOM and self.rules.mushroom_lethal:
+            self.alive, self.death_cause = False, "mushroom"
+        elif cell == FOOD and self.rules.food_lethal:
+            self.alive, self.death_cause = False, "food_poison"
+        elif self.self_pos in self.predators:
+            self.alive, self.death_cause = False, "predator"
+        elif self.rules.wolf_lethal and self.self_pos in self.wolves:
+            self.alive, self.death_cause = False, "wolf"
+
+        if not self.alive:
+            return {"alive": False, "death_cause": self.death_cause, "ate": False, "bumped": bumped}
+
+        if cell == FOOD and self.rules.food_edible:
+            self.terrain[cr, cc] = EMPTY
+            self.food_eaten += 1
+            self.energy = min(self.rules.max_energy, self.energy + self.rules.food_energy)
+            ate = True
+            if int((self.terrain == FOOD).sum()) < self.rules.target_food:
+                self._respawn_food()
+        elif cell == MUSHROOM and self.rules.mushroom_edible:
+            self.terrain[cr, cc] = EMPTY
+            self.food_eaten += 1
+            self.energy = min(self.rules.max_energy, self.energy + self.rules.food_energy)
+            ate = True
+
+        # 2. Move predators
+        new_preds: list[tuple[int, int]] = []
+        occupied_big = set(self.predators) | set(self.wolves)
+        for p in self.predators:
+            occupied_big.discard(p)
+            np_pos = self._move_chaser(
+                p,
+                occupied_big,
+                speed=self.rules.predator_speed,
+                move_prob=self.rules.predator_move_prob,
+                aggro_dist=self.rules.predator_aggro_dist,
+                blocked_by_narrow=self.rules.predator_blocked_by_narrow,
+                chases=True,
+            )
+            occupied_big.add(np_pos)
+            new_preds.append(np_pos)
+        self.predators = new_preds
+        if self.self_pos in self.predators:
+            self.alive, self.death_cause = False, "predator"
+            return {"alive": False, "death_cause": self.death_cause, "ate": ate, "bumped": bumped}
+
+        # 3. Move wolves
+        new_wolves: list[tuple[int, int]] = []
+        for w_pos in self.wolves:
+            occupied_big.discard(w_pos)
+            nw_pos = self._move_chaser(
+                w_pos,
+                occupied_big,
+                speed=self.rules.wolf_speed,
+                move_prob=1.0 if self.rules.wolf_chases else 0.75,
+                aggro_dist=self.rules.predator_aggro_dist,
+                blocked_by_narrow=self.rules.wolf_blocked_by_narrow,
+                chases=self.rules.wolf_chases,
+            )
+            occupied_big.add(nw_pos)
+            new_wolves.append(nw_pos)
+        self.wolves = new_wolves
+        if self.rules.wolf_lethal and self.self_pos in self.wolves:
+            self.alive, self.death_cause = False, "wolf"
+            return {"alive": False, "death_cause": self.death_cause, "ate": ate, "bumped": bumped}
+
+        # 4. Move beetles (leisurely random walk; harmless in epoch 0)
+        new_beetles: list[tuple[int, int]] = []
+        beetle_occ = set(self.beetles) | occupied_big | {self.self_pos}
+        for b_pos in self.beetles:
+            beetle_occ.discard(b_pos)
+            if self.rng.random() < 0.5:
+                r, c = b_pos
+                cands = []
+                for dr2, dc2 in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                    nr2, nc2 = r + dr2, c + dc2
+                    if 0 <= nr2 < self.height and 0 <= nc2 < self.width:
+                        if self.terrain[nr2, nc2] not in (WALL, SPIKE) and (nr2, nc2) not in beetle_occ:
+                            cands.append((nr2, nc2))
+                nb_pos = cands[int(self.rng.integers(len(cands)))] if cands else b_pos
+            else:
+                nb_pos = b_pos
+            beetle_occ.add(nb_pos)
+            new_beetles.append(nb_pos)
+        self.beetles = new_beetles
+
+        if self.rules.beetle_swarm_lethal > 0:
+            near_b = sum(abs(br - cr) + abs(bc - cc) <= 1 for br, bc in self.beetles)
+            if near_b >= self.rules.beetle_swarm_lethal:
+                self.alive, self.death_cause = False, "beetle_swarm"
+                return {"alive": False, "death_cause": self.death_cause, "ate": ate, "bumped": bumped}
+
+        # 5. Hunger / energy decay
+        self.energy -= 1
+        if self.energy <= 0:
+            self.alive, self.death_cause = False, "starve"
+            return {"alive": False, "death_cause": self.death_cause, "ate": ate, "bumped": bumped}
+
+        return {"alive": True, "death_cause": None, "ate": ate, "bumped": bumped}
+
+
+def random_world(rng: np.random.Generator, rules: WorldRules = EPOCH0_RULES) -> World:
+    """Create a rich, walkable random 2D sandbox world with walls, narrow passages, hazards, food, and creatures."""
+    s = rules.map_size
+    terrain = np.full((s, s), EMPTY, dtype="<U1")
+    terrain[0, :] = WALL
+    terrain[-1, :] = WALL
+    terrain[:, 0] = WALL
+    terrain[:, -1] = WALL
+
+    # Add a few short wall segments with occasional narrow ('~') gaps so shortcuts/shelters naturally occur
+    n_segments = int(rng.integers(4, 10))
+    for _ in range(n_segments):
+        horiz = bool(rng.integers(2))
+        length = int(rng.integers(3, 7))
+        r0 = int(rng.integers(2, s - 2))
+        c0 = int(rng.integers(2, s - 2))
+        gap_idx = int(rng.integers(length)) if rng.random() < 0.75 else -1
+        for k in range(length):
+            r = r0 if horiz else r0 + k
+            c = c0 + k if horiz else c0
+            if 2 <= r < s - 2 and 2 <= c < s - 2:
+                terrain[r, c] = NARROW if k == gap_idx else WALL
+
+    # Scatter a few extra standalone narrow bushes ('~')
+    for _ in range(int(rng.integers(4, 10))):
+        r, c = int(rng.integers(1, s - 1)), int(rng.integers(1, s - 1))
+        if terrain[r, c] == EMPTY:
+            terrain[r, c] = NARROW
+
+    # Scatter static spikes ('^') and dormant mushrooms ('&')
+    def scatter(sym: str, count: int, forbidden: set[tuple[int, int]]) -> list[tuple[int, int]]:
+        placed: list[tuple[int, int]] = []
+        tries = 0
+        while len(placed) < count and tries < count * 20:
+            tries += 1
+            r, c = int(rng.integers(1, s - 1)), int(rng.integers(1, s - 1))
+            if terrain[r, c] == EMPTY and (r, c) not in forbidden:
+                terrain[r, c] = sym
+                placed.append((r, c))
+                forbidden.add((r, c))
+        return placed
+
+    used: set[tuple[int, int]] = set()
+    # Place '@' first on an open interior cell
+    while True:
+        sr, sc = int(rng.integers(2, s - 2)), int(rng.integers(2, s - 2))
+        if terrain[sr, sc] == EMPTY:
+            self_pos = (sr, sc)
+            break
+    # Keep immediate 1-step ring around spawn free of spikes and predators
+    spawn_safe = {(sr + dr, sc + dc) for dr in range(-2, 3) for dc in range(-2, 3)}
+    used |= spawn_safe
+
+    scatter(SPIKE, int(rng.integers(8, 18)), used)
+    scatter(MUSHROOM, int(rng.integers(8, 18)), set([self_pos]))
+    scatter(FOOD, rules.target_food, set([self_pos]))
+
+    # Place dynamic creatures
+    def place_creatures(count: int, min_dist_self: int, allow_narrow: bool) -> list[tuple[int, int]]:
+        out: list[tuple[int, int]] = []
+        occ = {self_pos, *out}
+        tries = 0
+        while len(out) < count and tries < count * 40:
+            tries += 1
+            r, c = int(rng.integers(1, s - 1)), int(rng.integers(1, s - 1))
+            if (r, c) in occ:
+                continue
+            cell = terrain[r, c]
+            if cell in (WALL, SPIKE):
+                continue
+            if not allow_narrow and cell == NARROW:
+                continue
+            if abs(r - sr) + abs(c - sc) < min_dist_self:
+                continue
+            out.append((r, c))
+            occ.add((r, c))
+        return out
+
+    predators = place_creatures(rules.num_predators, min_dist_self=4, allow_narrow=not rules.predator_blocked_by_narrow)
+    occ_all = {self_pos, *predators}
+
+    wolves: list[tuple[int, int]] = []
+    for _ in range(rules.num_wolves * 20):
+        if len(wolves) >= rules.num_wolves:
+            break
+        r, c = int(rng.integers(1, s - 1)), int(rng.integers(1, s - 1))
+        if (r, c) not in occ_all and terrain[r, c] not in (WALL, SPIKE, NARROW):
+            wolves.append((r, c))
+            occ_all.add((r, c))
+
+    beetles: list[tuple[int, int]] = []
+    for _ in range(rules.num_beetles * 20):
+        if len(beetles) >= rules.num_beetles:
+            break
+        r, c = int(rng.integers(1, s - 1)), int(rng.integers(1, s - 1))
+        if (r, c) not in occ_all and terrain[r, c] not in (WALL, SPIKE):
+            beetles.append((r, c))
+            occ_all.add((r, c))
+
+    return World(
+        terrain=terrain,
+        self_pos=self_pos,
+        predators=predators,
+        beetles=beetles,
+        wolves=wolves,
+        rules=rules,
+        energy=rules.max_energy,
+        rng=rng,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Purely visual Epoch-0 Paramecium Teacher (reads ONLY the 9x9 view!)
+# ---------------------------------------------------------------------------
+
+_PASSABLE_SELF = frozenset((EMPTY, SELF, FOOD, NARROW, MUSHROOM, BEETLE, WOLF))
+_PASSABLE_PRED = frozenset((EMPTY, SELF, FOOD, MUSHROOM, BEETLE, WOLF))
+
+
+def _bfs_dists(view: np.ndarray, starts: list[tuple[int, int]], passable: frozenset[str]) -> np.ndarray:
+    """Shortest-path distance on the 9x9 grid from any cell in `starts`, using only `passable` cells."""
+    dist = np.full((VIEW_SIZE, VIEW_SIZE), 99, dtype=np.int16)
+    q: deque[tuple[int, int]] = deque()
+    for r, c in starts:
+        if 0 <= r < VIEW_SIZE and 0 <= c < VIEW_SIZE and dist[r, c] > 0:
+            dist[r, c] = 0
+            q.append((r, c))
+    while q:
+        r, c = q.popleft()
+        nd = dist[r, c] + 1
+        for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+            nr, nc = r + dr, c + dc
+            if 0 <= nr < VIEW_SIZE and 0 <= nc < VIEW_SIZE and dist[nr, nc] > nd:
+                if view[nr, nc] in passable:
+                    dist[nr, nc] = nd
+                    q.append((nr, nc))
+    return dist
+
+
+def classify_actions(view: np.ndarray) -> dict[str, str]:
+    """Classify each of U/D/L/R/S as 'blocked', 'lethal', 'pred_risk', or 'safe' from the 9x9 view alone."""
+    cr = cc = VIEW_RADIUS
+    preds = [(int(r), int(c)) for r, c in np.argwhere(view == PREDATOR)]
+    status: dict[str, str] = {}
+    for act, (dr, dc) in ACTION_DELTAS.items():
+        nr, nc = cr + dr, cc + dc
+        cell = str(view[nr, nc])
+        if cell == WALL:
+            status[act] = "blocked"
+        elif cell in (SPIKE, PREDATOR):
+            status[act] = "lethal"
+        elif cell != NARROW and any(abs(nr - pr) + abs(nc - pc) == 1 for pr, pc in preds):
+            # Predator can step onto (nr, nc) immediately on the same turn unless (nr, nc) is NARROW
+            status[act] = "pred_risk"
+        else:
+            status[act] = "safe"
+    return status
+
+
+def paramecium_optimal_actions(view: np.ndarray) -> list[str]:
+    """Deterministic, 4-way symmetric optimal action set for Epoch-0 paramecium (purely from 9x9 view).
+
+    Hierarchy:
+      1. Safety: avoid WALL, SPIKE, PREDATOR, and non-NARROW cells adjacent to a visible PREDATOR.
+      2. Flee: if any predator is within path distance <= 4 (or Manhattan <= 3 and can threaten center),
+         maximize distance from predators (with narrow shelter / freedom tie-breaking).
+      3. Forage: otherwise, minimize BFS distance to the nearest visible reachable FOOD '*'.
+      4. Explore: if no food is visible/reachable, move (preferring non-S) toward more open/unseen space.
+    """
+    cr = cc = VIEW_RADIUS
+    status = classify_actions(view)
+    safe = [a for a in ACTIONS if status[a] == "safe"]
+    if not safe:
+        # Desperate fallback: prefer pred_risk over immediate lethal/wall
+        fallback = [a for a in ACTIONS if status[a] == "pred_risk"]
+        if fallback:
+            return fallback
+        fallback = [a for a in ACTIONS if status[a] == "blocked"]
+        return ["S"] if "S" in fallback or not fallback else fallback
+
+    preds = [(int(r), int(c)) for r, c in np.argwhere(view == PREDATOR)]
+    foods = [(int(r), int(c)) for r, c in np.argwhere(view == FOOD)]
+
+    # Predator threat distance on the 9x9 grid (predators cannot enter WALL, SPIKE, NARROW)
+    pred_dist = _bfs_dists(view, preds, _PASSABLE_PRED) if preds else np.full((VIEW_SIZE, VIEW_SIZE), 99, dtype=np.int16)
+    center_pred_d = int(pred_dist[cr, cc])
+    food_dist = _bfs_dists(view, foods, _PASSABLE_SELF) if foods else np.full((VIEW_SIZE, VIEW_SIZE), 99, dtype=np.int16)
+
+    def open_neighbors(r: int, c: int) -> int:
+        cnt = 0
+        for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+            nr, nc = r + dr, c + dc
+            if 0 <= nr < VIEW_SIZE and 0 <= nc < VIEW_SIZE and view[nr, nc] in _PASSABLE_SELF:
+                cnt += 1
+        return cnt
+
+    # Mode 1: Flee nearby predator (within BFS distance <= 4) without backing into corners
+    if preds and center_pred_d <= 4:
+        scores: dict[str, tuple[int, int, int, int]] = {}
+        for a in safe:
+            dr, dc = ACTION_DELTAS[a]
+            nr, nc = cr + dr, cc + dc
+            in_narrow = view[nr, nc] == NARROW
+            pd = 12 if in_narrow else min(int(pred_dist[nr, nc]), 6)
+            d_me = _bfs_dists(view, [(nr, nc)], _PASSABLE_SELF)
+            esc = int(((d_me <= 3) & ((pred_dist >= 2) | (view == NARROW))).sum())
+            safe_tier = 2 if (in_narrow or pd >= 3) else 1
+            f_bonus = -int(food_dist[nr, nc]) if food_dist[nr, nc] < 99 else -20
+            scores[a] = (safe_tier, esc // 3, pd, f_bonus)
+        best = max(scores.values())
+        return [a for a in safe if scores[a] == best]
+
+    # Mode 2: Forage nearest reachable food
+    safe_food_d = {a: int(food_dist[cr + ACTION_DELTAS[a][0], cc + ACTION_DELTAS[a][1]]) for a in safe}
+    best_fd = min(safe_food_d.values())
+    if best_fd < 99:
+        cands = [a for a in safe if safe_food_d[a] == best_fd]
+        non_s = [a for a in cands if a != "S"]
+        if non_s:
+            cands = non_s
+        if len(cands) > 1 and preds:
+            p_scores = {a: min(int(pred_dist[cr + ACTION_DELTAS[a][0], cc + ACTION_DELTAS[a][1]]), 6) for a in cands}
+            mp = max(p_scores.values())
+            cands = [a for a in cands if p_scores[a] == mp]
+        return cands
+
+    # Mode 3: Explore freely (4-way symmetric; avoid immediate 1-exit dead-ends only)
+    move_safe = [a for a in safe if a != "S"]
+    if not move_safe:
+        return ["S"]
+    good = [a for a in move_safe if open_neighbors(cr + ACTION_DELTAS[a][0], cc + ACTION_DELTAS[a][1]) >= 2]
+    return good if good else move_safe
+
+
+def paramecium_teacher(view: np.ndarray, rng: np.random.Generator) -> str:
+    """Sample uniformly among the 4-way symmetric optimal actions."""
+    opts = paramecium_optimal_actions(view)
+    return opts[int(rng.integers(len(opts)))]
+
+
+# ---------------------------------------------------------------------------
+# Symmetry transforms (for unit testing equivariance)
+# ---------------------------------------------------------------------------
+
+_ROT90_ACT = {"U": "L", "L": "D", "D": "R", "R": "U", "S": "S"}  # np.rot90 (CCW)
+_FLIPLR_ACT = {"U": "U", "D": "D", "L": "R", "R": "L", "S": "S"}
+
+
+def rot90_view_action(view: np.ndarray, action: str, k: int = 1) -> tuple[np.ndarray, str]:
+    v = np.rot90(view, k)
+    a = action
+    for _ in range(k % 4):
+        a = _ROT90_ACT[a]
+    return v, a
+
+
+def fliplr_view_action(view: np.ndarray, action: str) -> tuple[np.ndarray, str]:
+    return np.fliplr(view), _FLIPLR_ACT[action]
+
+
+# ---------------------------------------------------------------------------
+# Diverse training scenario sampler (all views come from valid Epoch-0 worlds)
+# ---------------------------------------------------------------------------
+
+
+def _inject_chase_scenario(w: World, rng: np.random.Generator) -> None:
+    """Place 1-2 predators close to '@' (distance 1-3) so high-pressure flee & narrow-shelter frames are plentiful."""
+    sr, sc = w.self_pos
+    n_add = int(rng.integers(1, 3))
+    occ = {w.self_pos, *w.predators, *w.wolves, *w.beetles}
+    for _ in range(n_add):
+        for _try in range(25):
+            dr = int(rng.integers(-3, 4))
+            dc = int(rng.integers(-3, 4))
+            d = abs(dr) + abs(dc)
+            if not (1 <= d <= 3):
+                continue
+            r, c = sr + dr, sc + dc
+            if 1 <= r < w.height - 1 and 1 <= c < w.width - 1:
+                if (r, c) not in occ and w.terrain[r, c] not in (WALL, SPIKE, NARROW):
+                    w.predators.append((r, c))
+                    occ.add((r, c))
+                    break
+
+
+def _inject_forage_scenario(w: World, rng: np.random.Generator) -> None:
+    """Ensure 1-3 food items exist inside '@'s 9x9 view, possibly behind a wall/narrow gap or near spikes."""
+    sr, sc = w.self_pos
+    occ = {w.self_pos, *w.predators, *w.wolves, *w.beetles}
+    for _ in range(int(rng.integers(1, 4))):
+        for _try in range(20):
+            dr = int(rng.integers(-VIEW_RADIUS, VIEW_RADIUS + 1))
+            dc = int(rng.integers(-VIEW_RADIUS, VIEW_RADIUS + 1))
+            if dr == 0 and dc == 0:
+                continue
+            r, c = sr + dr, sc + dc
+            if 1 <= r < w.height - 1 and 1 <= c < w.width - 1:
+                if (r, c) not in occ and w.terrain[r, c] == EMPTY:
+                    w.terrain[r, c] = FOOD
+                    occ.add((r, c))
+                    break
+
+
+def sample_example(rng: np.random.Generator, rules: WorldRules = EPOCH0_RULES) -> tuple[str, np.ndarray, str, list[str]]:
+    """Sample one (subset, 9x9 view, teacher_action, optimal_actions) training/eval example.
+
+    Mixture:
+      - ~55% rollout: natural frames after 0..25 teacher steps in a random sandbox world
+      - ~20% chase: close-range predator flee & narrow-shelter situations
+      - ~10% forage: local food-seeking around obstacles/narrow gaps
+      - ~15% fog: any of the above observed under dim/night vision (outer cells masked with '?')
+    """
+    u = float(rng.random())
+    is_fog = u >= 0.85
+    fog_rad = float(FOG_RADII[int(rng.integers(len(FOG_RADII)))]) if is_fog else None
+
+    w = random_world(rng, rules)
+    if u < 0.55 or (is_fog and rng.random() < 0.55):
+        kind = "fog-rollout" if is_fog else "rollout"
+        steps = int(rng.integers(0, 26))
+        for _ in range(steps):
+            v = w.observe(fog_rad)
+            act = paramecium_teacher(v, rng)
+            w.step(act)
+            if not w.alive:
+                w = random_world(rng, rules)
+    elif u < 0.75 or (is_fog and rng.random() < 0.75):
+        kind = "fog-chase" if is_fog else "chase"
+        _inject_chase_scenario(w, rng)
+    else:
+        kind = "fog-forage" if is_fog else "forage"
+        _inject_forage_scenario(w, rng)
+
+    view = w.observe(fog_rad)
+    opts = paramecium_optimal_actions(view)
+    act = opts[int(rng.integers(len(opts)))]
+    return kind, view, act, opts
+
+
+# ---------------------------------------------------------------------------
+# Episode rollout helper (shared by eval and replay generator)
+# ---------------------------------------------------------------------------
+
+
+def run_episode(
+    policy: Callable[[np.ndarray], str],
+    seed: int,
+    max_steps: int = 200,
+    rules: WorldRules = EPOCH0_RULES,
+    record_frames: bool = False,
+) -> dict:
+    """Run one full sandbox episode and return summary stats (and optional frame-by-frame trace)."""
+    rng = np.random.default_rng(seed)
+    w = random_world(rng, rules)
+    frames = []
+    bumps = 0
+    opt_hits = 0
+    safe_hits = 0
+    decisions = 0
+
+    for t in range(max_steps):
+        view = w.observe()
+        act = policy(view)
+        if act not in ACTION_DELTAS:
+            act = "S"
+        opts = paramecium_optimal_actions(view)
+        st = classify_actions(view)
+        decisions += 1
+        if act in opts:
+            opt_hits += 1
+        if st[act] == "safe":
+            safe_hits += 1
+
+        if record_frames:
+            frames.append(
+                {
+                    "t": t,
+                    "full": w.render_full(),
+                    "view": ["".join(r) for r in view],
+                    "self_pos": [w.self_pos[0], w.self_pos[1]],
+                    "energy": w.energy,
+                    "food_eaten": w.food_eaten,
+                    "action": act,
+                    "optimal": opts,
+                }
+            )
+
+        info = w.step(act)
+        if info["bumped"]:
+            bumps += 1
+        if not w.alive:
+            if record_frames:
+                frames.append(
+                    {
+                        "t": t + 1,
+                        "full": w.render_full(),
+                        "view": ["".join(r) for r in w.observe()],
+                        "self_pos": [w.self_pos[0], w.self_pos[1]],
+                        "energy": w.energy,
+                        "food_eaten": w.food_eaten,
+                        "action": None,
+                        "optimal": [],
+                        "death_cause": w.death_cause,
+                    }
+                )
+            break
+
+    out = {
+        "seed": seed,
+        "steps": w.step_count,
+        "alive": w.alive,
+        "death_cause": w.death_cause,
+        "food_eaten": w.food_eaten,
+        "bumps": bumps,
+        "opt_acc": opt_hits / max(1, decisions),
+        "safe_acc": safe_hits / max(1, decisions),
+        "fog_radius": rules.fog_radius,
+    }
+    if record_frames:
+        out["frames"] = frames
+        out["map_size"] = rules.map_size
+        out["max_energy"] = rules.max_energy
+    return out

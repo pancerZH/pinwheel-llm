@@ -1,0 +1,126 @@
+"""Unit tests for pinwheel.evolution (stage 19a)."""
+
+import unittest
+from pathlib import Path
+
+import numpy as np
+
+from pinwheel import evolution as evo
+from pinwheel.qa import answer_ids_batch, prompt_ids_batch
+from pinwheel.tokenizer import load_tokenizer
+
+
+class TestEvolutionTokenizer(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        tok_path = Path("data/tok8192/tokenizer.json")
+        if not tok_path.exists():
+            raise unittest.SkipTest("tokenizer.json not present")
+        cls.tok = load_tokenizer(tok_path)
+
+    def test_alphabet_zero_merges_and_constant_stride(self):
+        rng = np.random.default_rng(123)
+        alpha = np.array(evo.ALPHABET)
+        cell_ids = {c: self.tok.token_to_id(c) for c in evo.ALPHABET}
+        self.assertTrue(all(v is not None for v in cell_ids.values()))
+
+        # Pairwise check including newline
+        for a in list(evo.ALPHABET) + ["\n"]:
+            for b in list(evo.ALPHABET) + ["\n"]:
+                self.assertEqual(len(self.tok.encode(a + b).ids), 2, f"merged: {a+b!r}")
+
+        # 200 random 9x9 grids through prompt_ids_batch
+        prefix_len = 2 + len(self.tok.encode(f"{evo.HEADER}\n").ids)
+        for _ in range(200):
+            grid = rng.choice(alpha, size=(evo.VIEW_SIZE, evo.VIEW_SIZE))
+            grid[evo.VIEW_RADIUS, evo.VIEW_RADIUS] = evo.SELF
+            pids = prompt_ids_batch(self.tok, [(evo.prompt_context(grid), evo.QUESTION)])[0]
+            self.assertEqual(len(pids), 104)
+            for r in range(evo.VIEW_SIZE):
+                for c in range(evo.VIEW_SIZE):
+                    self.assertEqual(pids[prefix_len + r * 10 + c], cell_ids[str(grid[r, c])])
+
+    def test_actions_are_single_token(self):
+        for a in evo.ACTIONS:
+            aids = answer_ids_batch(self.tok, [a])[0]
+            self.assertEqual(len(aids), 2, f"action {a} should be [tok, end], got {aids}")
+
+
+class TestEvolutionMechanics(unittest.TestCase):
+    def test_teacher_4way_and_mirror_equivariance(self):
+        rng = np.random.default_rng(7)
+        for _ in range(150):
+            _, view, _, opts = evo.sample_example(rng)
+            opts_set = set(opts)
+            for k in (1, 2, 3):
+                v_rot, _ = evo.rot90_view_action(view, "S", k)
+                rot_opts = set(evo.paramecium_optimal_actions(v_rot))
+                expected = {evo.rot90_view_action(view, a, k)[1] for a in opts_set}
+                self.assertEqual(rot_opts, expected, f"rot90 k={k} broke equivariance")
+            v_flip, _ = evo.fliplr_view_action(view, "S")
+            flip_opts = set(evo.paramecium_optimal_actions(v_flip))
+            expected_flip = {evo.fliplr_view_action(view, a)[1] for a in opts_set}
+            self.assertEqual(flip_opts, expected_flip, "fliplr broke equivariance")
+
+    def test_narrow_blocks_predator_but_allows_creature(self):
+        terrain = np.full((7, 7), evo.EMPTY, dtype="<U1")
+        terrain[0, :] = terrain[-1, :] = terrain[:, 0] = terrain[:, -1] = evo.WALL
+        terrain[3, 3] = evo.NARROW
+        w = evo.World(
+            terrain=terrain,
+            self_pos=(3, 2),
+            predators=[(3, 1)],
+            rules=evo.EPOCH0_RULES,
+            rng=np.random.default_rng(0),
+        )
+        # Step right into NARROW; predator at (3,1) tries to chase to (3,2) but cannot enter (3,3)
+        info = w.step("R")
+        self.assertTrue(info["alive"])
+        self.assertEqual(w.self_pos, (3, 3))
+        # Stay inside NARROW while predator is adjacent at (3,2) -> predator still cannot enter (3,3)
+        info2 = w.step("S")
+        self.assertTrue(info2["alive"])
+        self.assertNotIn((3, 3), w.predators)
+
+    def test_fog_keeps_4_neighbors_visible_and_masks_outer_ring(self):
+        w = evo.random_world(np.random.default_rng(11))
+        for rad in evo.FOG_RADII:
+            v = w.observe(fog_radius=rad)
+            self.assertEqual(v[4, 4], evo.SELF)
+            for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                self.assertNotEqual(v[4 + dr, 4 + dc], evo.FOG)
+            self.assertEqual(v[0, 0], evo.FOG)
+            self.assertEqual(v[8, 8], evo.FOG)
+
+    def test_teacher_avoids_spike_and_eats_adjacent_food(self):
+        view = np.full((9, 9), evo.EMPTY, dtype="<U1")
+        view[4, 4] = evo.SELF
+        view[3, 4] = evo.SPIKE
+        view[4, 5] = evo.FOOD
+        self.assertEqual(evo.paramecium_optimal_actions(view), ["R"])
+
+    def test_teacher_survives_and_forages_in_sandbox(self):
+        rng = np.random.default_rng(99)
+        alive_cnt = 0
+        foods = []
+        for ep in range(20):
+            res = evo.run_episode(lambda v: evo.paramecium_teacher(v, rng), seed=1000 + ep, max_steps=120)
+            alive_cnt += int(res["alive"])
+            foods.append(res["food_eaten"])
+        self.assertGreaterEqual(alive_cnt, 16)
+        self.assertGreaterEqual(np.mean(foods), 6.0)
+
+    def test_mutation_rule_hooks_work(self):
+        # Verify epoch-1+ rule hook (toxic mushroom) actually kills '@' when enabled
+        terrain = np.full((7, 7), evo.EMPTY, dtype="<U1")
+        terrain[0, :] = terrain[-1, :] = terrain[:, 0] = terrain[:, -1] = evo.WALL
+        terrain[3, 4] = evo.MUSHROOM
+        rules = evo.WorldRules(mushroom_lethal=True)
+        w = evo.World(terrain=terrain, self_pos=(3, 3), rules=rules, rng=np.random.default_rng(0))
+        info = w.step("R")
+        self.assertFalse(info["alive"])
+        self.assertEqual(info["death_cause"], "mushroom")
+
+
+if __name__ == "__main__":
+    unittest.main()
