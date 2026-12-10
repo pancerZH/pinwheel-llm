@@ -69,12 +69,15 @@ def predict_actions_batch(
     tok,
     act_tok_ids: list[int],
     views: list[np.ndarray],
+    headings: list[str],
     batch_size: int = 256,
     temp: float = 0.0,
     rng: np.random.Generator | None = None,
 ):
     """Return (actions, format_ok, action_logprobs [N, 5]) from a single forward pass per batch."""
-    prompts = prompt_ids_batch(tok, [(evo.prompt_context(v), evo.QUESTION) for v in views])
+    prompts = prompt_ids_batch(
+        tok, [(evo.prompt_context(v), evo.prompt_question(h)) for v, h in zip(views, headings)]
+    )
     act_t = torch.tensor(act_tok_ids, device="cuda")
     actions: list[str] = []
     fmt_ok: list[bool] = []
@@ -102,14 +105,15 @@ def predict_actions_batch(
 
 def eval_one_step(model, tok, act_tok_ids: list[int], n: int = 5000) -> dict:
     items = [evo.sample_example(np.random.default_rng(EVAL_SEED_START + i)) for i in range(n)]
-    views = [v for _, v, _, _ in items]
-    preds, fmt_ok, _ = predict_actions_batch(model, tok, act_tok_ids, views)
+    views = [v for _, v, _, _, _ in items]
+    headings = [h for _, _, h, _, _ in items]
+    preds, fmt_ok, _ = predict_actions_batch(model, tok, act_tok_ids, views, headings)
 
     sub_tot = Counter()
     sub_opt = Counter()
     sub_safe = Counter()
     tot_fmt = tot_opt = tot_safe = 0
-    for (sub, view, _, opts), pred, ok in zip(items, preds, fmt_ok):
+    for (sub, view, _h, _, opts), pred, ok in zip(items, preds, fmt_ok):
         st = evo.classify_actions(view)
         is_opt = ok and (pred in opts)
         is_safe = ok and (st[pred] == "safe")
@@ -163,13 +167,14 @@ def eval_rollouts_batched(
         if not active_idx:
             break
         views = [worlds[i].observe() for i in active_idx]
+        headings = [worlds[i].heading for i in active_idx]
         acts, fmt_ok, _ = predict_actions_batch(
-            model, tok, act_tok_ids, views, batch_size=256, temp=temp, rng=sample_rng
+            model, tok, act_tok_ids, views, headings, batch_size=256, temp=temp, rng=sample_rng
         )
-        for i, view, act, ok in zip(active_idx, views, acts, fmt_ok):
+        for i, view, heading, act, ok in zip(active_idx, views, headings, acts, fmt_ok):
             w = worlds[i]
             chosen = act if ok else "S"
-            opts = evo.paramecium_optimal_actions(view)
+            opts = evo.paramecium_optimal_actions(view, heading)
             st = evo.classify_actions(view)
             decisions[i] += 1
             if chosen in opts:
@@ -183,6 +188,7 @@ def eval_rollouts_batched(
                         "full": w.render_full(),
                         "view": ["".join(r) for r in view],
                         "self_pos": [w.self_pos[0], w.self_pos[1]],
+                        "heading": heading,
                         "energy": w.energy,
                         "food_eaten": w.food_eaten,
                         "action": chosen,
@@ -199,6 +205,7 @@ def eval_rollouts_batched(
                         "full": w.render_full(),
                         "view": ["".join(r) for r in w.observe()],
                         "self_pos": [w.self_pos[0], w.self_pos[1]],
+                        "heading": w.heading,
                         "energy": w.energy,
                         "food_eaten": w.food_eaten,
                         "action": None,
@@ -247,7 +254,9 @@ def eval_rollouts_batched(
 def eval_teacher_rollouts(n_episodes: int, max_steps: int, rules: evo.WorldRules, seed_start: int) -> dict:
     rng_p = np.random.default_rng(seed_start + 99999)
     res = [
-        evo.run_episode(lambda v: evo.paramecium_teacher(v, rng_p), seed=seed_start + i, max_steps=max_steps, rules=rules)
+        evo.run_episode(
+            lambda v, h: evo.paramecium_teacher(v, rng_p, h), seed=seed_start + i, max_steps=max_steps, rules=rules
+        )
         for i in range(n_episodes)
     ]
     causes = Counter(r["death_cause"] for r in res)
@@ -284,8 +293,7 @@ def _kmeans_1d_two(vals: np.ndarray, iters: int = 20) -> tuple[np.ndarray, float
 def probe_neighbor_bus(model, tok, act_tok_ids: list[int], n_samples: int = 800) -> dict:
     """Unsupervised 4-neighbor bus discovery + 4-way sharing & causal ablation check (for stage 19b prep)."""
     items = [evo.sample_example(np.random.default_rng(EVAL_SEED_START + 500_000 + i)) for i in range(n_samples)]
-    views = [v for _, v, _, _ in items]
-    prompts = prompt_ids_batch(tok, [(evo.prompt_context(v), evo.QUESTION) for v in views])
+    prompts = prompt_ids_batch(tok, [(evo.prompt_context(v), evo.prompt_question(h)) for _, v, h, _, _ in items])
     n_blocks = len(model.blocks)
     dirs4 = ("U", "D", "L", "R")
     pos4 = [NEIGHBOR_POS[d] for d in dirs4]

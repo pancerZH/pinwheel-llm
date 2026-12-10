@@ -285,7 +285,8 @@ function render() {
   document.getElementById("energyBar").style.width = `${Math.max(0, Math.min(100, (f.energy / ep.max_energy) * 100))}%`;
   document.getElementById("stOpt").textContent = `${(ep.opt_acc * 100).toFixed(1)}%`;
 
-  const actText = f.action ? `${f.action}  (${(f.optimal || []).join("/")})` : (f.death_cause ? `死亡: ${f.death_cause}` : "结束");
+  const hTag = f.heading ? `朝向${f.heading} → ` : "";
+  const actText = f.action ? `${hTag}${f.action} (${(f.optimal || []).join("/")})` : (f.death_cause ? `死亡: ${f.death_cause}` : "结束");
   document.getElementById("stAct").textContent = actText;
 
   const isOpt = f.action && f.optimal && f.optimal.includes(f.action);
@@ -374,7 +375,7 @@ def main():
             rules = replace(evo.EPOCH0_RULES, fog_radius=fog)
             rng_p = np.random.default_rng(a.seed + 1000 + i)
             ep = evo.run_episode(
-                lambda v, r=rng_p: evo.paramecium_teacher(v, r),
+                lambda v, h, r=rng_p: evo.paramecium_teacher(v, r, h),
                 seed=a.seed + i,
                 max_steps=a.steps,
                 rules=rules,

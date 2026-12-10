@@ -44,7 +44,15 @@ WOLF = "W"
 ALPHABET = (EMPTY, WALL, FOOD, SPIKE, PREDATOR, FOG, NARROW, MUSHROOM, BEETLE, WOLF)
 
 HEADER = "World"
+HEADINGS = ("U", "D", "L", "R")
+OPPOSITE_DIR = {"U": "D", "D": "U", "L": "R", "R": "L"}
 QUESTION = "Move?"
+
+
+def prompt_question(heading: str) -> str:
+    """Question line carrying the creature's 1-token current heading ('Dir U Move?')."""
+    h = heading if heading in OPPOSITE_DIR else "U"
+    return f"Dir {h} Move?"
 
 ACTIONS = ("U", "D", "L", "R", "S")
 ACTION_DELTAS: dict[str, tuple[int, int]] = {
@@ -124,7 +132,8 @@ class World:
     beetles: list[tuple[int, int]] = field(default_factory=list)
     wolves: list[tuple[int, int]] = field(default_factory=list)
     rules: WorldRules = field(default_factory=lambda: EPOCH0_RULES)
-    energy: int = 60
+    heading: str = "U"
+    energy: int = 90
     step_count: int = 0
     food_eaten: int = 0
     alive: bool = True
@@ -147,6 +156,7 @@ class World:
             beetles=list(self.beetles),
             wolves=list(self.wolves),
             rules=self.rules,
+            heading=self.heading,
             energy=self.energy,
             step_count=self.step_count,
             food_eaten=self.food_eaten,
@@ -284,6 +294,8 @@ class World:
 
         if 0 <= nr < self.height and 0 <= nc < self.width and self.terrain[nr, nc] != WALL:
             self.self_pos = (nr, nc)
+            if action in OPPOSITE_DIR:
+                self.heading = action
         else:
             bumped = action != "S"
 
@@ -502,6 +514,7 @@ def random_world(rng: np.random.Generator, rules: WorldRules = EPOCH0_RULES) -> 
         beetles=beetles,
         wolves=wolves,
         rules=rules,
+        heading=HEADINGS[int(rng.integers(len(HEADINGS)))],
         energy=rules.max_energy,
         rng=rng,
     )
@@ -555,21 +568,22 @@ def classify_actions(view: np.ndarray) -> dict[str, str]:
     return status
 
 
-def paramecium_optimal_actions(view: np.ndarray) -> list[str]:
-    """Deterministic, 4-way symmetric optimal action set for Epoch-0 paramecium (purely from 9x9 view).
+def paramecium_optimal_actions(view: np.ndarray, heading: str = "U") -> list[str]:
+    """Deterministic, 4-way symmetric optimal action set for Epoch-0 paramecium (9x9 view + 1-token heading).
 
     Hierarchy:
       1. Safety: avoid WALL, SPIKE, PREDATOR, and non-NARROW cells adjacent to a visible PREDATOR.
-      2. Flee: if any predator is within path distance <= 4 (or Manhattan <= 3 and can threaten center),
-         maximize distance from predators (with narrow shelter / freedom tie-breaking).
-      3. Forage: otherwise, minimize BFS distance to the nearest visible reachable FOOD '*'.
-      4. Explore: if no food is visible/reachable, move (preferring non-S) toward more open/unseen space.
+      2. Flee: if any predator is within path distance <= 4, maximize safe escape space & distance.
+      3. Forage: otherwise, minimize BFS distance to nearest visible reachable FOOD '*' (prefer keeping
+         current heading on ties for smooth motion).
+      4. Cruise + Avoiding Reaction (real paramecium behavior): if no food is visible/reachable, keep
+         swimming straight along `heading` while clear; upon hitting wall/spike/dead-end, turn 90 deg
+         (left/right) and only reverse when both perpendicular turns are blocked.
     """
     cr = cc = VIEW_RADIUS
     status = classify_actions(view)
     safe = [a for a in ACTIONS if status[a] == "safe"]
     if not safe:
-        # Desperate fallback: prefer pred_risk over immediate lethal/wall
         fallback = [a for a in ACTIONS if status[a] == "pred_risk"]
         if fallback:
             return fallback
@@ -579,7 +593,6 @@ def paramecium_optimal_actions(view: np.ndarray) -> list[str]:
     preds = [(int(r), int(c)) for r, c in np.argwhere(view == PREDATOR)]
     foods = [(int(r), int(c)) for r, c in np.argwhere(view == FOOD)]
 
-    # Predator threat distance on the 9x9 grid (predators cannot enter WALL, SPIKE, NARROW)
     pred_dist = _bfs_dists(view, preds, _PASSABLE_PRED) if preds else np.full((VIEW_SIZE, VIEW_SIZE), 99, dtype=np.int16)
     center_pred_d = int(pred_dist[cr, cc])
     food_dist = _bfs_dists(view, foods, _PASSABLE_SELF) if foods else np.full((VIEW_SIZE, VIEW_SIZE), 99, dtype=np.int16)
@@ -620,19 +633,26 @@ def paramecium_optimal_actions(view: np.ndarray) -> list[str]:
             p_scores = {a: min(int(pred_dist[cr + ACTION_DELTAS[a][0], cc + ACTION_DELTAS[a][1]]), 6) for a in cands}
             mp = max(p_scores.values())
             cands = [a for a in cands if p_scores[a] == mp]
+        if len(cands) > 1 and heading in cands:
+            return [heading]
         return cands
 
-    # Mode 3: Explore freely (4-way symmetric; avoid immediate 1-exit dead-ends only)
+    # Mode 3: Cruise straight along `heading`; on obstacle/dead-end, turn 90 deg before reversing
     move_safe = [a for a in safe if a != "S"]
     if not move_safe:
         return ["S"]
     good = [a for a in move_safe if open_neighbors(cr + ACTION_DELTAS[a][0], cc + ACTION_DELTAS[a][1]) >= 2]
-    return good if good else move_safe
+    pool = good if good else move_safe
+    if heading in pool:
+        return [heading]
+    opp = OPPOSITE_DIR.get(heading)
+    perp = [a for a in pool if a != opp]
+    return perp if perp else pool
 
 
-def paramecium_teacher(view: np.ndarray, rng: np.random.Generator) -> str:
+def paramecium_teacher(view: np.ndarray, rng: np.random.Generator, heading: str = "U") -> str:
     """Sample uniformly among the 4-way symmetric optimal actions."""
-    opts = paramecium_optimal_actions(view)
+    opts = paramecium_optimal_actions(view, heading)
     return opts[int(rng.integers(len(opts)))]
 
 
@@ -699,13 +719,14 @@ def _inject_forage_scenario(w: World, rng: np.random.Generator) -> None:
                     break
 
 
-def sample_example(rng: np.random.Generator, rules: WorldRules = SAMPLE_RULES) -> tuple[str, np.ndarray, str, list[str]]:
-    """Sample one (subset, 9x9 view, teacher_action, optimal_actions) training/eval example.
+def sample_example(rng: np.random.Generator, rules: WorldRules = SAMPLE_RULES) -> tuple[str, np.ndarray, str, str, list[str]]:
+    """Sample one (subset, 9x9 view, heading, teacher_action, optimal_actions) training/eval example.
 
     Mixture:
-      - ~55% rollout: natural frames after 0..25 teacher steps in a random sandbox world
-      - ~20% chase: close-range predator flee & narrow-shelter situations
+      - ~50% rollout: natural frames after 0..25 teacher steps in a random sandbox world
+      - ~18% chase: close-range predator flee & narrow-shelter situations
       - ~10% forage: local food-seeking around obstacles/narrow gaps
+      - ~7%  cruise: no visible food (clear or wall-ahead) to sharpen straight cruise & 90-deg turning
       - ~15% fog: any of the above observed under dim/night vision (outer cells masked with '?')
     """
     u = float(rng.random())
@@ -713,26 +734,36 @@ def sample_example(rng: np.random.Generator, rules: WorldRules = SAMPLE_RULES) -
     fog_rad = float(FOG_RADII[int(rng.integers(len(FOG_RADII)))]) if is_fog else None
 
     w = random_world(rng, rules)
-    if u < 0.55 or (is_fog and rng.random() < 0.55):
+    sub_u = float(rng.random()) if is_fog else (u / 0.85)
+    if sub_u < 0.58:
         kind = "fog-rollout" if is_fog else "rollout"
         steps = int(rng.integers(0, 26))
         for _ in range(steps):
             v = w.observe(fog_rad)
-            act = paramecium_teacher(v, rng)
+            act = paramecium_teacher(v, rng, w.heading)
             w.step(act)
             if not w.alive:
                 w = random_world(rng, rules)
-    elif u < 0.75 or (is_fog and rng.random() < 0.75):
+    elif sub_u < 0.80:
         kind = "fog-chase" if is_fog else "chase"
         _inject_chase_scenario(w, rng)
-    else:
+    elif sub_u < 0.91:
         kind = "fog-forage" if is_fog else "forage"
         _inject_forage_scenario(w, rng)
+    else:
+        kind = "fog-cruise" if is_fog else "cruise"
+        # Clear food inside the 9x9 view so straight cruise & wall-bounce turning get dense supervision
+        sr, sc = w.self_pos
+        r0, r1 = max(0, sr - VIEW_RADIUS), min(w.height, sr + VIEW_RADIUS + 1)
+        c0, c1 = max(0, sc - VIEW_RADIUS), min(w.width, sc + VIEW_RADIUS + 1)
+        sub = w.terrain[r0:r1, c0:c1]
+        sub[sub == FOOD] = EMPTY
 
     view = w.observe(fog_rad)
-    opts = paramecium_optimal_actions(view)
+    heading = w.heading
+    opts = paramecium_optimal_actions(view, heading)
     act = opts[int(rng.integers(len(opts)))]
-    return kind, view, act, opts
+    return kind, view, heading, act, opts
 
 
 # ---------------------------------------------------------------------------
@@ -741,7 +772,7 @@ def sample_example(rng: np.random.Generator, rules: WorldRules = SAMPLE_RULES) -
 
 
 def run_episode(
-    policy: Callable[[np.ndarray], str],
+    policy: Callable[[np.ndarray, str], str],
     seed: int,
     max_steps: int = 200,
     rules: WorldRules = EPOCH0_RULES,
@@ -758,10 +789,11 @@ def run_episode(
 
     for t in range(max_steps):
         view = w.observe()
-        act = policy(view)
+        heading = w.heading
+        act = policy(view, heading)
         if act not in ACTION_DELTAS:
             act = "S"
-        opts = paramecium_optimal_actions(view)
+        opts = paramecium_optimal_actions(view, heading)
         st = classify_actions(view)
         decisions += 1
         if act in opts:
@@ -776,6 +808,7 @@ def run_episode(
                     "full": w.render_full(),
                     "view": ["".join(r) for r in view],
                     "self_pos": [w.self_pos[0], w.self_pos[1]],
+                    "heading": heading,
                     "energy": w.energy,
                     "food_eaten": w.food_eaten,
                     "action": act,
@@ -794,6 +827,7 @@ def run_episode(
                         "full": w.render_full(),
                         "view": ["".join(r) for r in w.observe()],
                         "self_pos": [w.self_pos[0], w.self_pos[1]],
+                        "heading": w.heading,
                         "energy": w.energy,
                         "food_eaten": w.food_eaten,
                         "action": None,

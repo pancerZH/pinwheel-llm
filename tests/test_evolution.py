@@ -29,12 +29,13 @@ class TestEvolutionTokenizer(unittest.TestCase):
             for b in list(evo.ALPHABET) + ["\n"]:
                 self.assertEqual(len(self.tok.encode(a + b).ids), 2, f"merged: {a+b!r}")
 
-        # 200 random 9x9 grids through prompt_ids_batch
+        # 200 random 9x9 grids through prompt_ids_batch with all 4 headings
         prefix_len = 2 + len(self.tok.encode(f"{evo.HEADER}\n").ids)
-        for _ in range(200):
+        for i in range(200):
             grid = rng.choice(alpha, size=(evo.VIEW_SIZE, evo.VIEW_SIZE))
-            pids = prompt_ids_batch(self.tok, [(evo.prompt_context(grid), evo.QUESTION)])[0]
-            self.assertEqual(len(pids), 104)
+            heading = evo.HEADINGS[i % 4]
+            pids = prompt_ids_batch(self.tok, [(evo.prompt_context(grid), evo.prompt_question(heading))])[0]
+            self.assertEqual(len(pids), 107)
             for r in range(evo.VIEW_SIZE):
                 for c in range(evo.VIEW_SIZE):
                     self.assertEqual(pids[prefix_len + r * 10 + c], cell_ids[str(grid[r, c])])
@@ -49,17 +50,31 @@ class TestEvolutionMechanics(unittest.TestCase):
     def test_teacher_4way_and_mirror_equivariance(self):
         rng = np.random.default_rng(7)
         for _ in range(150):
-            _, view, _, opts = evo.sample_example(rng)
+            _, view, heading, _, opts = evo.sample_example(rng)
             opts_set = set(opts)
             for k in (1, 2, 3):
-                v_rot, _ = evo.rot90_view_action(view, "S", k)
-                rot_opts = set(evo.paramecium_optimal_actions(v_rot))
+                v_rot, h_rot = evo.rot90_view_action(view, heading, k)
+                rot_opts = set(evo.paramecium_optimal_actions(v_rot, h_rot))
                 expected = {evo.rot90_view_action(view, a, k)[1] for a in opts_set}
                 self.assertEqual(rot_opts, expected, f"rot90 k={k} broke equivariance")
-            v_flip, _ = evo.fliplr_view_action(view, "S")
-            flip_opts = set(evo.paramecium_optimal_actions(v_flip))
+            v_flip, h_flip = evo.fliplr_view_action(view, heading)
+            flip_opts = set(evo.paramecium_optimal_actions(v_flip, h_flip))
             expected_flip = {evo.fliplr_view_action(view, a)[1] for a in opts_set}
             self.assertEqual(flip_opts, expected_flip, "fliplr broke equivariance")
+
+    def test_cruise_and_avoiding_reaction(self):
+        # Empty open space: keep cruising straight along heading (no Brownian jitter)
+        blank = np.full((9, 9), evo.EMPTY, dtype="<U1")
+        for h in evo.HEADINGS:
+            self.assertEqual(evo.paramecium_optimal_actions(blank, h), [h])
+        # Wall right ahead while heading U: turn 90 deg (L or R), do not bounce straight back to D
+        wall_ahead = blank.copy()
+        wall_ahead[3, :] = evo.WALL
+        self.assertEqual(set(evo.paramecium_optimal_actions(wall_ahead, "U")), {"L", "R"})
+        # Dead-end corridor heading U (walls on U, L, R): must reverse D
+        corridor = blank.copy()
+        corridor[3, 4] = corridor[4, 3] = corridor[4, 5] = evo.WALL
+        self.assertEqual(evo.paramecium_optimal_actions(corridor, "U"), ["D"])
 
     def test_narrow_blocks_predator_but_allows_creature(self):
         terrain = np.full((7, 7), evo.EMPTY, dtype="<U1")
@@ -116,11 +131,11 @@ class TestEvolutionMechanics(unittest.TestCase):
         alive_cnt = 0
         foods = []
         for ep in range(20):
-            res = evo.run_episode(lambda v: evo.paramecium_teacher(v, rng), seed=1000 + ep, max_steps=120)
+            res = evo.run_episode(lambda v, h: evo.paramecium_teacher(v, rng, h), seed=1000 + ep, max_steps=200)
             alive_cnt += int(res["alive"])
             foods.append(res["food_eaten"])
-        self.assertGreaterEqual(alive_cnt, 16)
-        self.assertGreaterEqual(np.mean(foods), 6.0)
+        self.assertGreaterEqual(alive_cnt, 18)
+        self.assertGreaterEqual(np.mean(foods), 20.0)
 
     def test_mutation_rule_hooks_work(self):
         # Verify epoch-1+ rule hook (toxic mushroom) actually kills '@' when enabled

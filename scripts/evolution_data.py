@@ -28,14 +28,15 @@ CHUNK = 2500
 
 def make_item(seed: int) -> dict:
     rng = np.random.default_rng(seed)
-    subset, view, act, opts = evo.sample_example(rng)
+    subset, view, heading, act, opts = evo.sample_example(rng)
     return {
         "id": f"e{seed}",
         "subset": subset,
         "context": evo.prompt_context(view),
-        "question": evo.QUESTION,
+        "question": evo.prompt_question(heading),
         "answers": [act],
         "optimal": opts,
+        "heading": heading,
     }
 
 
