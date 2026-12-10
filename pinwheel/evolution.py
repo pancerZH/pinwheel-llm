@@ -62,13 +62,13 @@ FOG_RADII = (2.3, 3.2)
 class WorldRules:
     """Configurable world physics rules (epoch 0 defaults; extensible for future mutations / levels)."""
 
-    map_size: int = 24
+    map_size: int = 50
     max_energy: int = 90
     food_energy: int = 40
-    target_food: int = 26
-    num_predators: int = 3
-    num_beetles: int = 6
-    num_wolves: int = 3
+    target_food: int = 115
+    num_predators: int = 12
+    num_beetles: int = 26
+    num_wolves: int = 14
     predator_aggro_dist: int = 4
     predator_speed: int = 1
     predator_move_prob: float = 0.75  # slightly slower than '@' so '@' can shake off a chase
@@ -393,11 +393,14 @@ def random_world(rng: np.random.Generator, rules: WorldRules = EPOCH0_RULES) -> 
     terrain[:, 0] = WALL
     terrain[:, -1] = WALL
 
-    # Add a few short wall segments with occasional narrow ('~') gaps so shortcuts/shelters naturally occur
-    n_segments = int(rng.integers(4, 10))
+    # Scale terrain features smoothly with interior area (reference: 22x22 = 484 cells)
+    area_scale = max(0.5, ((s - 2) * (s - 2)) / 484.0)
+
+    # Add short wall segments with occasional narrow ('~') gaps so shortcuts/shelters naturally occur
+    n_segments = int(rng.integers(max(2, round(4 * area_scale)), max(4, round(10 * area_scale))))
     for _ in range(n_segments):
         horiz = bool(rng.integers(2))
-        length = int(rng.integers(3, 7))
+        length = int(rng.integers(3, 8))
         r0 = int(rng.integers(2, s - 2))
         c0 = int(rng.integers(2, s - 2))
         gap_idx = int(rng.integers(length)) if rng.random() < 0.75 else -1
@@ -407,8 +410,8 @@ def random_world(rng: np.random.Generator, rules: WorldRules = EPOCH0_RULES) -> 
             if 2 <= r < s - 2 and 2 <= c < s - 2:
                 terrain[r, c] = NARROW if k == gap_idx else WALL
 
-    # Scatter a few extra standalone narrow bushes ('~')
-    for _ in range(int(rng.integers(4, 10))):
+    # Scatter extra standalone narrow bushes ('~')
+    for _ in range(int(rng.integers(max(2, round(4 * area_scale)), max(4, round(10 * area_scale))))):
         r, c = int(rng.integers(1, s - 1)), int(rng.integers(1, s - 1))
         if terrain[r, c] == EMPTY:
             terrain[r, c] = NARROW
@@ -437,8 +440,8 @@ def random_world(rng: np.random.Generator, rules: WorldRules = EPOCH0_RULES) -> 
     spawn_safe = {(sr + dr, sc + dc) for dr in range(-2, 3) for dc in range(-2, 3)}
     used |= spawn_safe
 
-    scatter(SPIKE, int(rng.integers(8, 18)), used)
-    scatter(MUSHROOM, int(rng.integers(8, 18)), set([self_pos]))
+    scatter(SPIKE, int(rng.integers(max(4, round(8 * area_scale)), max(8, round(18 * area_scale)))), used)
+    scatter(MUSHROOM, int(rng.integers(max(4, round(8 * area_scale)), max(8, round(18 * area_scale)))), set([self_pos]))
     scatter(FOOD, rules.target_food, set([self_pos]))
 
     # Place dynamic creatures

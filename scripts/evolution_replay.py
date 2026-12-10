@@ -34,7 +34,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     margin: 0; padding: 18px; background: var(--bg); color: var(--text);
     font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
   }
-  .wrap { max-width: 1120px; margin: 0 auto; }
+  .wrap { max-width: 1240px; margin: 0 auto; }
   header { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 12px; margin-bottom: 14px; }
   h1 { margin: 0; font-size: 20px; font-weight: 650; letter-spacing: 0.3px; }
   .sub { color: var(--muted); font-size: 13px; }
@@ -100,8 +100,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
   <div class="main">
     <div class="card">
-      <h2><span>沙盒大世界 (24×24，虚线框为草履虫 9×9 视野)</span><span id="epBadge"></span></h2>
-      <canvas id="worldCv" width="576" height="576"></canvas>
+      <h2><span id="worldTitle">沙盒大世界 (虚线框为草履虫 9×9 视野)</span><span id="epBadge"></span></h2>
+      <canvas id="worldCv" width="700" height="700"></canvas>
       <div class="legend">
         <span class="lg"><span class="sw" style="background:#38bdf8;border-radius:50%"></span>@ 草履虫</span>
         <span class="lg"><span class="sw" style="background:#4ade80;border-radius:50%"></span>* 食物</span>
@@ -231,6 +231,7 @@ function render() {
   const ep = DATA.episodes[epIdx];
   const f = ep.frames[frameIdx];
   const ms = ep.map_size;
+  document.getElementById("worldTitle").textContent = `沙盒大世界 (${ms}×${ms}，虚线框为草履虫 9×9 视野)`;
   const ws = worldCv.width / ms;
   wCtx.clearRect(0, 0, worldCv.width, worldCv.height);
   for (let r = 0; r < ms; r++) {
@@ -238,11 +239,13 @@ function render() {
       drawCell(wCtx, f.full[r][c], c * ws, r * ws, ws);
     }
   }
-  // Draw 9x9 view box around self_pos
+  // Highlight 9x9 view box around self_pos so '@' stands out clearly on large 50x50+ maps
   const [sr, sc] = f.self_pos;
   wCtx.save();
+  wCtx.fillStyle = ep.fog_radius ? "rgba(246, 173, 85, 0.08)" : "rgba(79, 209, 197, 0.08)";
+  wCtx.fillRect((sc - 4) * ws, (sr - 4) * ws, 9 * ws, 9 * ws);
   wCtx.strokeStyle = ep.fog_radius ? "#f6ad55" : "#4fd1c5";
-  wCtx.lineWidth = 2;
+  wCtx.lineWidth = 2.2;
   wCtx.setLineDash([5, 4]);
   wCtx.strokeRect((sc - 4) * ws, (sr - 4) * ws, 9 * ws, 9 * ws);
   wCtx.restore();
