@@ -64,8 +64,16 @@ def load_model(ckpt_path: str, device: str):
 
 
 @torch.no_grad()
-def predict_actions_batch(model, tok, act_tok_ids: list[int], views: list[np.ndarray], batch_size: int = 256):
-    """Return (greedy_actions, format_ok, action_logprobs [N, 5]) from a single forward pass per batch."""
+def predict_actions_batch(
+    model,
+    tok,
+    act_tok_ids: list[int],
+    views: list[np.ndarray],
+    batch_size: int = 256,
+    temp: float = 0.0,
+    rng: np.random.Generator | None = None,
+):
+    """Return (actions, format_ok, action_logprobs [N, 5]) from a single forward pass per batch."""
     prompts = prompt_ids_batch(tok, [(evo.prompt_context(v), evo.QUESTION) for v in views])
     act_t = torch.tensor(act_tok_ids, device="cuda")
     actions: list[str] = []
@@ -78,9 +86,14 @@ def predict_actions_batch(model, tok, act_tok_ids: list[int], views: list[np.nda
         top_ids = logits.argmax(-1)
         logp_full = F.log_softmax(logits, dim=-1)
         act_lp = logp_full[:, act_t]  # (B, 5)
-        best_a = act_lp.argmax(-1).cpu().tolist()
         in_set = torch.isin(top_ids, act_t).cpu().tolist()
-        for idx, ok in zip(best_a, in_set):
+        if temp > 0.0:
+            probs = F.softmax(logits[:, act_t] / temp, dim=-1).cpu().numpy()
+            assert rng is not None
+            chosen = [int(rng.choice(len(evo.ACTIONS), p=p)) for p in probs]
+        else:
+            chosen = act_lp.argmax(-1).cpu().tolist()
+        for idx, ok in zip(chosen, in_set):
             actions.append(evo.ACTIONS[idx])
             fmt_ok.append(bool(ok))
         logps_all.append(act_lp.cpu().numpy())
@@ -134,9 +147,11 @@ def eval_rollouts_batched(
     seed_start: int,
     record_first: int = 0,
     label: str = "Model",
+    temp: float = 0.5,
 ) -> tuple[dict, list[dict]]:
     """Run n_episodes sandbox worlds in parallel using batched GPU forward passes."""
     worlds = [evo.random_world(np.random.default_rng(seed_start + i), rules) for i in range(n_episodes)]
+    sample_rng = np.random.default_rng(seed_start + 77777)
     bumps = [0] * n_episodes
     opt_hits = [0] * n_episodes
     safe_hits = [0] * n_episodes
@@ -148,7 +163,9 @@ def eval_rollouts_batched(
         if not active_idx:
             break
         views = [worlds[i].observe() for i in active_idx]
-        acts, fmt_ok, _ = predict_actions_batch(model, tok, act_tok_ids, views, batch_size=256)
+        acts, fmt_ok, _ = predict_actions_batch(
+            model, tok, act_tok_ids, views, batch_size=256, temp=temp, rng=sample_rng
+        )
         for i, view, act, ok in zip(active_idx, views, acts, fmt_ok):
             w = worlds[i]
             chosen = act if ok else "S"
@@ -397,6 +414,7 @@ def main():
     p.add_argument("--rollouts", type=int, default=40, help="Daylight rollout episodes")
     p.add_argument("--fog_rollouts", type=int, default=20, help="Rollout episodes per fog preset")
     p.add_argument("--steps", type=int, default=200, help="Max steps per rollout episode")
+    p.add_argument("--temp", type=float, default=0.5, help="Sampling temperature for multi-step rollouts (0=greedy)")
     p.add_argument("--out", type=Path, help="Write JSON report")
     p.add_argument("--replay", type=Path, help="Write self-contained HTML replay viewer")
     p.add_argument("--probe_bus", action="store_true", help="Run unsupervised 4-neighbor bus probe")
@@ -417,7 +435,16 @@ def main():
     ]
     for name, rules, n_ep, s0, rec_k in modes:
         m_sum, rec = eval_rollouts_batched(
-            model, tok, act_tok_ids, n_ep, a.steps, rules, s0, record_first=rec_k if a.replay else 0, label=Path(a.ckpt).stem
+            model,
+            tok,
+            act_tok_ids,
+            n_ep,
+            a.steps,
+            rules,
+            s0,
+            record_first=rec_k if a.replay else 0,
+            label=f"{Path(a.ckpt).stem} (T={a.temp})",
+            temp=a.temp,
         )
         t_sum = eval_teacher_rollouts(n_ep, a.steps, rules, s0)
         rollout_rep[name] = {"model": m_sum, "teacher": t_sum}
