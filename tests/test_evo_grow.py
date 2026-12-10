@@ -49,6 +49,7 @@ class TestEvoGrowCore(unittest.TestCase):
             "_detect_culprit_near_death",
             "grow_evolution_units",
             "prune_obsolete_units",
+            "run_live_online_evolution",
         }
         for node in ast.walk(tree):
             if isinstance(node, ast.FunctionDef) and node.name in learner_fns:

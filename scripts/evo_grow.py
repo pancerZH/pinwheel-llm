@@ -1072,54 +1072,108 @@ def prune_obsolete_units(
 
 
 # ---------------------------------------------------------------------------
-# 6. Continuous Evolution Timeline Episode (for Interactive HTML Replay!)
+# 6. Genuine Single-Timeline Live Online Evolution (ZERO timed switching!)
 # ---------------------------------------------------------------------------
 
 
-def record_evolution_timeline(
+def run_live_online_evolution(
     base_sd,
     base_cfg,
-    grown_units: list[dict],
     tok,
     act_ids: list[int],
+    protos: dict,
     rule_name: str,
     mutated_rules: evo.WorldRules,
+    k_death_trigger: int = 8,
+    k_reward_trigger: int = 5,
+    epoch0_warmup: int = 30,
+    post_evolve_steps: int = 150,
+    revert_observe_steps: int = 30,
+    post_prune_steps: int = 35,
+    max_total_steps: int = 900,
     seed: int = 29_000_000,
-) -> dict:
-    """Record a single continuous 50x50 episode showing the full arc:
-    Epoch 0 (0..50) -> Mutation switches on & deaths trigger 1-step rewind (50..115) ->
-    Evolution fires (+N neurons!) -> Creature thrives under new rule (115..220) ->
-    Rules revert to Epoch 0 & obsolete neurons prune back to 0 (220..270).
-    """
-    m_base, _, _ = assemble_direct(base_sd, base_cfg, [])
-    m_evolved, _, _ = assemble_direct(base_sd, base_cfg, grown_units)
-    n_neurons = sum(u["neurons"] for u in grown_units)
-    unit_desc = ", ".join(f"{u['name']} ({u['neurons']}n)" for u in grown_units) or "无"
+) -> tuple[list[dict], dict, list[dict], list[dict], dict]:
+    """Run ONE genuine continuous 50x50 sandbox timeline where the creature starts at 0 extra neurons,
+    experiences deaths/rewinds & food surprises LIVE in this exact world, grows SwiGLU neurons on the
+    spot strictly when real experience thresholds are met (NO timed fallback!), hot-swaps the grown
+    brain to keep living, and later prunes obsolete neurons LIVE when rules revert to Epoch 0.
 
+    Returns: (evolved_units, grow_meta, kept_after_revert, prune_log, timeline_episode)
+    """
+    # Use the mutated map's creature counts (e.g. dense beetles for beetle_swarm) from t=0,
+    # with all lethal/edible rule mutations turned OFF during Epoch-0 warmup so the transition is seamless.
+    warmup_rules = replace(
+        evo.EPOCH0_RULES,
+        num_beetles=mutated_rules.num_beetles,
+        num_wolves=mutated_rules.num_wolves,
+        num_predators=mutated_rules.num_predators,
+    )
     rng = np.random.default_rng(seed)
     rng_act = np.random.default_rng(seed + 777)
-    w = evo.random_world(rng, evo.EPOCH0_RULES)
-    frames = []
-    rewinds = 0
-    evolved = False
-    reverted = False
-    cur_model = m_base
-    stage_label = "第 0 纪元：原始法则（0 外扩神经元）"
+    w = evo.random_world(rng, warmup_rules)
 
-    for t in range(270):
-        # Phase transitions
-        if t == 45:
+    base_attract_tid = protos["role_tids"]["attract"]
+    units: list[dict] = []
+    cur_model, _, _ = assemble_direct(base_sd, base_cfg, units)
+
+    live_deaths: list[dict] = []
+    live_rewards: list[dict] = []
+    live_safe: list[dict] = []
+    deaths_since_grow = 0
+    rewards_since_grow = 0
+    grow_events_log: list[dict] = []
+
+    frames: list[dict] = []
+    rewinds = 0
+    reward_hits = 0
+    stage_label = "第 0 纪元：原始法则（0 外扩神经元）"
+    phase = "warmup"  # warmup -> mutated -> post_evolve -> reverted_obs -> pruned
+    phase_steps = 0
+    evolved_units_snapshot: list[dict] = []
+    kept_after_revert: list[dict] = []
+    prune_log: list[dict] = []
+
+    def cur_n() -> int:
+        return sum(u["neurons"] for u in units)
+
+    def unit_summary(u_list: list[dict]) -> str:
+        return ", ".join(f"{u['name']} ({u['neurons']}n)" for u in u_list) or "无"
+
+    for t in range(max_total_steps):
+        event_tag = None
+
+        # Phase 0 -> Phase 1: God switches on the mutation at t == epoch0_warmup
+        if phase == "warmup" and t == epoch0_warmup:
+            phase = "mutated"
+            phase_steps = 0
             w.rules = mutated_rules
-            stage_label = f"⚡ 法则突变：{rule_name}（未进化，0 神经元）"
-        if t >= 45 and not evolved and (rewinds >= 4 or t == 115):
-            evolved = True
-            cur_model = m_evolved
-            stage_label = f"🧬 进化完成！+{n_neurons} 神经元 [{unit_desc}]"
-        if t == 220:
-            reverted = True
-            w.rules = evo.EPOCH0_RULES
-            cur_model = m_base
-            stage_label = "♻️ 法则撤回第 0 纪元：剪枝归 0 神经元（逐位还原底座）"
+            stage_label = f"⚡ 法则突变：{rule_name}（未进化，等待真实反馈）"
+            event_tag = f"⚡ 上帝开启法则：{rule_name}（未死绝不进化）"
+
+        # Phase 1b -> Phase 2: After living post_evolve_steps with grown neurons, God reverts rules
+        elif phase == "post_evolve" and phase_steps >= post_evolve_steps:
+            phase = "reverted_obs"
+            phase_steps = 0
+            evolved_units_snapshot = list(units)
+            w.rules = warmup_rules
+            stage_label = f"♻️ 法则撤回第 0 纪元（保留 {cur_n()} 神经元观察中）"
+            event_tag = "♻️ 上帝撤回法则 → 观察旧神经元是否冗余"
+
+        # Phase 2 -> Phase 3: Live pruning check after observing reverted world
+        elif phase == "reverted_obs" and phase_steps >= revert_observe_steps:
+            phase = "pruned"
+            phase_steps = 0
+            kept_after_revert, prune_log = prune_obsolete_units(
+                base_sd, base_cfg, units, tok, act_ids, evo.EPOCH0_RULES
+            )
+            units = list(kept_after_revert)
+            del cur_model
+            cur_model, _, _ = assemble_direct(base_sd, base_cfg, units)
+            stage_label = f"✂️ 剪枝完成：剩余 {cur_n()} 外扩神经元（逐位还原底座）"
+            event_tag = f"✂️ 剪掉 {len(prune_log)} 个过时单元 → 剩余 {cur_n()} 神经元"
+
+        elif phase == "pruned" and phase_steps >= post_prune_steps:
+            break
 
         view = w.observe()
         heading = w.heading
@@ -1130,15 +1184,48 @@ def record_evolution_timeline(
 
         w_prev = w.copy()
         info = w.step(act)
-        event_tag = None
+        phase_steps += 1
 
+        # Case A: Died from hazard/predator/wolf/swarm -> 1-step LIVE REWIND!
         if not info["alive"] and info["death_cause"] != "starve":
             rewinds += 1
-            event_tag = f"💀 死亡({info['death_cause']}) → ⏪ 倒带1步重试 (#{rewinds})"
-            # Record the lethal moment frame (rewind pulse)
+            safe_alts = []
+            alt_worlds = {}
+            for alt in evo.ACTIONS:
+                if alt == act:
+                    continue
+                ok_all = True
+                w_try = None
+                for trial in range(2):
+                    wt = w_prev.copy()
+                    wt.rng = np.random.default_rng(int(rng_act.integers(0, 2**31 - 1)))
+                    inf_t = wt.step(alt)
+                    if not inf_t["alive"] or inf_t["bumped"]:
+                        ok_all = False
+                        break
+                    if trial == 0:
+                        w_try = wt
+                if ok_all and w_try is not None:
+                    safe_alts.append(alt)
+                    alt_worlds[alt] = w_try
+
+            if phase in ("mutated", "post_evolve"):
+                live_deaths.append(
+                    {
+                        "view": view.copy(),
+                        "heading": heading,
+                        "died_act": act,
+                        "safe_alts": safe_alts,
+                        "orig_p": float(probs[evo.ACTIONS.index(act)]),
+                        "death_cause": info["death_cause"],
+                    }
+                )
+                deaths_since_grow += 1
+
+            rewind_msg = f"💀 死亡({info['death_cause']}) → ⏪ 倒带1步重试 (#{rewinds})"
             frames.append(
                 {
-                    "t": t,
+                    "t": len(frames),
                     "full": w_prev.render_full(),
                     "view": ["".join(r) for r in view],
                     "self_pos": [w_prev.self_pos[0], w_prev.self_pos[1]],
@@ -1148,62 +1235,146 @@ def record_evolution_timeline(
                     "action": act,
                     "optimal": [],
                     "stage": stage_label,
-                    "event": event_tag,
-                    "neurons": n_neurons if (evolved and not reverted) else 0,
+                    "event": rewind_msg,
+                    "neurons": cur_n(),
                     "rewinds": rewinds,
                 }
             )
-            # Rewind and take a safe alternative so the creature stays alive in the demo timeline
-            w = w_prev
-            picked = False
-            for alt in evo.ACTIONS:
-                if alt == act:
-                    continue
-                wt = w_prev.copy()
-                if wt.step(alt)["alive"]:
-                    w = wt
-                    picked = True
-                    break
-            if not picked:
-                # Respawn cleanly if completely cornered
+            if safe_alts:
+                w = alt_worlds[safe_alts[int(rng_act.integers(len(safe_alts)))]]
+            else:
+                # Completely boxed in: rewind and teleport only if impossible to escape
+                w = w_prev
                 w.energy = w.rules.max_energy
-            continue
+        elif not info["alive"] and info["death_cause"] == "starve":
+            # Starved while learning (e.g. diet_flip before finding new food): revive energy on the spot to keep evolving
+            w = w_prev
+            w.energy = w.rules.max_energy
+            frames.append(
+                {
+                    "t": len(frames),
+                    "full": w.render_full(),
+                    "view": ["".join(r) for r in view],
+                    "self_pos": [w.self_pos[0], w.self_pos[1]],
+                    "heading": heading,
+                    "energy": w.energy,
+                    "food_eaten": w.food_eaten,
+                    "action": act,
+                    "optimal": [],
+                    "stage": stage_label,
+                    "event": "🪫 饥饿补充能量继续探索（保留已学神经元）",
+                    "neurons": cur_n(),
+                    "rewinds": rewinds,
+                }
+            )
+        else:
+            # Survived this step! Check for LIVE new-food positive surprise
+            stepped_tid = tok.token_to_id(str(view[4 + evo.ACTION_DELTAS[act][0], 4 + evo.ACTION_DELTAS[act][1]]))
+            is_new_food = (
+                phase in ("mutated", "post_evolve")
+                and info["ate"]
+                and stepped_tid != base_attract_tid
+            )
+            if is_new_food:
+                reward_hits += 1
+                rewards_since_grow += 1
+                live_rewards.append(
+                    {
+                        "view": view.copy(),
+                        "heading": heading,
+                        "act": act,
+                        "orig_p": float(probs[evo.ACTIONS.index(act)]),
+                    }
+                )
+                if event_tag is None:
+                    event_tag = f"✨ 意外吃到新食物 (#{reward_hits})"
+            elif not info["bumped"] and len(live_safe) < 200:
+                live_safe.append({"view": view.copy(), "heading": heading, "act": act})
 
-        if t == 45:
-            event_tag = f"⚡ 上帝开启法则：{rule_name}"
-        elif evolved and len(frames) > 0 and frames[-1].get("neurons", 0) == 0 and not reverted:
-            event_tag = f"🧬 进化！长出 +{n_neurons} 个 SwiGLU 神经元"
-        elif t == 220:
-            event_tag = "♻️ 法则撤回 → 过时神经元剪枝归 0"
+            frames.append(
+                {
+                    "t": len(frames),
+                    "full": w.render_full(),
+                    "view": ["".join(r) for r in view],
+                    "self_pos": [w.self_pos[0], w.self_pos[1]],
+                    "heading": heading,
+                    "energy": w.energy,
+                    "food_eaten": w.food_eaten,
+                    "action": act,
+                    "optimal": [],
+                    "stage": stage_label,
+                    "event": event_tag,
+                    "neurons": cur_n(),
+                    "rewinds": rewinds,
+                }
+            )
 
-        frames.append(
-            {
-                "t": t,
-                "full": w.render_full(),
-                "view": ["".join(r) for r in view],
-                "self_pos": [w.self_pos[0], w.self_pos[1]],
-                "heading": heading,
-                "energy": w.energy,
-                "food_eaten": w.food_eaten,
-                "action": act,
-                "optimal": [],
-                "stage": stage_label,
-                "event": event_tag,
-                "neurons": n_neurons if (evolved and not reverted) else 0,
-                "rewinds": rewinds,
+        # STRICTLY EVENT-DRIVEN ONLINE GROWTH (ZERO timed trigger!)
+        has_pos_unit = any(u.get("target_proto") == "attract" for u in units)
+        want_neg_grow = phase == "mutated" and deaths_since_grow >= k_death_trigger
+        want_pos_grow = phase in ("mutated", "post_evolve") and (not has_pos_unit) and rewards_since_grow >= k_reward_trigger
+
+        if want_neg_grow or want_pos_grow:
+            exp_live = {
+                "death_events": list(live_deaths) if want_neg_grow else [],
+                "reward_events": list(live_rewards) if want_pos_grow else [],
+                "safe_surprise_events": [],
+                "safe_steps": list(live_safe),
+                "total_steps": t + 1,
             }
-        )
-        if not w.alive:
-            break
+            prev_n_units = len(units)
+            prev_n_neurons = cur_n()
+            units, glog = grow_evolution_units(
+                base_sd, base_cfg, units, tok, act_ids, protos, exp_live, mutated_rules
+            )
+            if want_neg_grow:
+                deaths_since_grow = 0
+            if want_pos_grow:
+                rewards_since_grow = 0
 
-    del m_base, m_evolved
+            if len(units) > prev_n_units:
+                del cur_model
+                cur_model, _, _ = assemble_direct(base_sd, base_cfg, units)
+                added = cur_n() - prev_n_neurons
+                trigger_src = (
+                    f"{len(live_deaths)}次死亡倒带" if want_neg_grow else f"{len(live_rewards)}次新食物惊喜"
+                )
+                stage_label = f"🧬 在线进化！共 {cur_n()} 神经元 [{unit_summary(units)}]"
+                grow_events_log.append(
+                    {
+                        "frame": len(frames) - 1,
+                        "trigger": trigger_src,
+                        "added_neurons": added,
+                        "total_neurons": cur_n(),
+                        "grow_log": glog,
+                    }
+                )
+                frames[-1]["stage"] = stage_label
+                frames[-1]["neurons"] = cur_n()
+                frames[-1]["event"] = f"🧬 现场进化！基于{trigger_src}长出 +{added} 神经元"
+                if phase == "mutated":
+                    phase = "post_evolve"
+                    phase_steps = 0
+                elif phase == "post_evolve":
+                    # Give extra post-evolution steps after a second (positive-branch) growth!
+                    phase_steps = min(phase_steps, 20)
+
+    if not evolved_units_snapshot:
+        evolved_units_snapshot = list(units)
+        kept_after_revert, prune_log = prune_obsolete_units(
+            base_sd, base_cfg, evolved_units_snapshot, tok, act_ids, evo.EPOCH0_RULES
+        )
+
+    del cur_model
     torch.cuda.empty_cache()
-    return {
-        "label": f"演化:{rule_name} (+{n_neurons}n)",
+
+    n_final = sum(u["neurons"] for u in evolved_units_snapshot)
+    timeline_ep = {
+        "label": f"真实在线演化:{rule_name} (死{rewinds}次→+{n_final}n)",
         "seed": seed,
         "steps": len(frames),
-        "alive": w.alive,
-        "death_cause": w.death_cause,
+        "alive": True,
+        "death_cause": None,
         "food_eaten": w.food_eaten,
         "bumps": 0,
         "opt_acc": 1.0,
@@ -1213,6 +1384,14 @@ def record_evolution_timeline(
         "max_energy": w.rules.max_energy,
         "frames": frames,
     }
+    grow_meta = {
+        "live_deaths": len(live_deaths),
+        "live_rewards": len(live_rewards),
+        "total_rewinds_in_timeline": rewinds,
+        "total_timeline_steps": len(frames),
+        "grow_events": grow_events_log,
+    }
+    return evolved_units_snapshot, grow_meta, kept_after_revert, prune_log, timeline_ep
 
 
 def run_one_mutation(
@@ -1229,72 +1408,35 @@ def run_one_mutation(
 ) -> tuple[dict, dict]:
     t0 = time.time()
     rules = MUTATION_RULES[rule_name]
-    print(f"\n==================== 19b [{rule_name}] ====================")
+    print(f"\n==================== 19b LIVE [{rule_name}] ====================")
 
-    # 1. Baseline in mutated world (before evolution)
+    # 1. Baseline in mutated world (before evolution, on independent held-out evaluation seeds)
     m_base, _, _ = assemble_direct(base_sd, base_cfg, [])
     base_mut, _ = ee.eval_rollouts_batched(m_base, tok, act_ids, eval_eps, eval_steps, rules, 23_000_000, temp=0.5)
     print(
         f"  [Before] alive={base_mut['alive_rate']:.2f} steps={base_mut['avg_steps']:.1f} "
         f"food={base_mut['avg_food']:.1f} causes={base_mut['death_causes']}"
     )
+    del m_base
+    torch.cuda.empty_cache()
 
-    # 2 & 3. Multi-round online evolution (up to 2 rounds: e.g. Round 1 stops dying from lethal '*',
-    # allowing Round 2 to roam long enough to discover newly edible '&'!)
-    units: list[dict] = []
-    round_logs = []
-    total_deaths = total_rewards = total_surp = total_exp_steps = 0
-    for rd in range(2):
-        m_cur, _, _ = assemble_direct(base_sd, base_cfg, units)
-        exp = collect_experience(
-            m_cur,
-            tok,
-            act_ids,
-            rules,
-            base_attract_tid=protos["role_tids"]["attract"],
-            target_deaths=16 if rd == 0 else 10,
-            target_pos=10,
-            max_episodes=16 if rd == 0 else 10,
-            max_steps_per_ep=120,
-            seed_start=25_000_000 + rd * 1000,
-        )
-        del m_cur
-        torch.cuda.empty_cache()
-        total_deaths += len(exp["death_events"])
-        total_rewards += len(exp["reward_events"])
-        total_surp += len(exp["safe_surprise_events"])
-        total_exp_steps += exp["total_steps"]
-        print(
-            f"  [Round {rd+1} Exp] deaths={len(exp['death_events'])} rewards={len(exp['reward_events'])} "
-            f"safe_surp={len(exp['safe_surprise_events'])} safe_steps={len(exp['safe_steps'])} "
-            f"(total {exp['total_steps']} steps)"
-        )
-        prev_n = len(units)
-        units, glog = grow_evolution_units(base_sd, base_cfg, units, tok, act_ids, protos, exp, rules)
-        round_logs.append({"round": rd + 1, "exp": {"deaths": len(exp["death_events"]), "rewards": len(exp["reward_events"])}, "grow_log": glog})
-        if len(units) == prev_n:
-            break
-        # Check if already thriving after round 1; only do round 2 if still starving/dying
-        m_chk, _, _ = assemble_direct(base_sd, base_cfg, units)
-        chk_sum, _ = ee.eval_rollouts_batched(m_chk, tok, act_ids, 8, 120, rules, 24_800_000, temp=0.5)
-        del m_chk
-        torch.cuda.empty_cache()
-        if chk_sum["alive_rate"] >= 0.85 and chk_sum["avg_food"] >= 10.0:
-            break
-
-    grow_log = round_logs
-    exp = {
-        "death_events": [None] * total_deaths,
-        "reward_events": [None] * total_rewards,
-        "safe_surprise_events": [None] * total_surp,
-        "total_steps": total_exp_steps,
-    }
+    # 2 & 3. Genuine single-timeline LIVE online evolution (exact units grown here are evaluated below!)
+    units, grow_meta, kept_after_revert, prune_log, timeline_ep = run_live_online_evolution(
+        base_sd, base_cfg, tok, act_ids, protos, rule_name, rules
+    )
     n_neurons = sum(u["neurons"] for u in units)
+    print(
+        f"  [Live Timeline] steps={grow_meta['total_timeline_steps']} "
+        f"live_deaths={grow_meta['live_deaths']} live_rewards={grow_meta['live_rewards']} "
+        f"total_rewinds={grow_meta['total_rewinds_in_timeline']}"
+    )
+    for ge in grow_meta["grow_events"]:
+        print(f"    -> frame {ge['frame']}: triggered by {ge['trigger']}, +{ge['added_neurons']}n (total {ge['total_neurons']}n)")
     print(f"  [Grew] {len(units)} unit(s), total {n_neurons} SwiGLU neurons:")
     for u in units:
         print(f"    - {u['name']}: block={u['block']} target={u['target_proto']} n={u['neurons']} diag={u['fit_diag']}")
 
-    # 4. Evaluate evolved checkpoint in mutated world (and verify Epoch-0 reversibility)
+    # 4. Evaluate the EXACT live-grown checkpoint on 24 independent held-out 50x50 worlds
     m_ev, ev_sd, ev_cfg = assemble_direct(base_sd, base_cfg, units)
     after_mut, _ = ee.eval_rollouts_batched(m_ev, tok, act_ids, eval_eps, eval_steps, rules, 23_000_000, temp=0.5)
     print(
@@ -1302,7 +1444,6 @@ def run_one_mutation(
         f"food={after_mut['avg_food']:.1f} causes={after_mut['death_causes']}"
     )
 
-    # Save evolved checkpoint as a standard GPT .pt file (compatible with scripts/offtarget.py!)
     ckpt_out = Path(f"ckpt/19b-evo-{rule_name}.pt")
     torch.save(
         {
@@ -1316,8 +1457,7 @@ def run_one_mutation(
     del m_ev
     torch.cuda.empty_cache()
 
-    # 5. Reversible pruning test when world reverts to Epoch 0
-    kept_after_revert, prune_log = prune_obsolete_units(base_sd, base_cfg, units, tok, act_ids, evo.EPOCH0_RULES)
+    # 5. Reversible pruning verification (already run live inside the timeline!)
     _, rev_sd, _ = assemble_direct(base_sd, base_cfg, kept_after_revert)
     max_revert_diff = (
         max(float((rev_sd[k].float() - base_sd[k].float()).abs().max()) for k in base_sd)
@@ -1329,22 +1469,13 @@ def run_one_mutation(
         f"pruned={len(prune_log)} max_weight_diff={max_revert_diff:.1e}"
     )
 
-    # 6. Record one continuous evolution-arc timeline for HTML visualization
-    timeline_ep = record_evolution_timeline(base_sd, base_cfg, units, tok, act_ids, rule_name, rules)
-
     report = {
         "rule": rule_name,
         "ckpt_out": str(ckpt_out),
         "elapsed_s": round(time.time() - t0, 1),
-        "experience": {
-            "deaths": len(exp["death_events"]),
-            "rewards": len(exp["reward_events"]),
-            "safe_surprises": len(exp["safe_surprise_events"]),
-            "total_steps": exp["total_steps"],
-        },
+        "live_evolution": grow_meta,
         "grown_neurons": n_neurons,
         "units": [{k: v for k, v in u.items() if k not in ("cur", "prev")} for u in units],
-        "grow_log": grow_log,
         "before": base_mut,
         "after": after_mut,
         "revert_prune": {
