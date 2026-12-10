@@ -95,6 +95,7 @@ class WorldRules:
     wolf_move_prob: float = 0.75
     wolf_blocked_by_narrow: bool = True
     beetle_swarm_lethal: int = 0  # 0 = harmless; k >= 2 = lethal if >= k beetles within dist 1
+    beetle_cohesion: float = 0.0  # 0 = independent wander; >0 = prob to step toward nearby beetle (dist 2..4)
     fog_radius: float | None = None  # None = full 9x9 daylight
 
 
@@ -380,12 +381,15 @@ class World:
             self.alive, self.death_cause = False, "wolf"
             return {"alive": False, "death_cause": self.death_cause, "ate": ate, "bumped": bumped}
 
-        # 4. Move beetles (leisurely random walk; harmless in epoch 0)
+        # 4. Move beetles (when beetle_cohesion > 0, nearby beetles naturally flock into 2-4 beetle swarms
+        # while isolated beetles still roam alone, giving clear single-vs-swarm contrast)
         new_beetles: list[tuple[int, int]] = []
         beetle_occ = set(self.beetles) | occupied_big | {self.self_pos}
+        all_beetles_snap = list(self.beetles)
         for b_pos in self.beetles:
             beetle_occ.discard(b_pos)
-            if self.rng.random() < 0.5:
+            move_p = 0.70 if self.rules.beetle_cohesion > 0 else 0.50
+            if self.rng.random() < move_p:
                 r, c = b_pos
                 cands = []
                 for dr2, dc2 in ((-1, 0), (1, 0), (0, -1), (0, 1)):
@@ -393,7 +397,31 @@ class World:
                     if 0 <= nr2 < self.height and 0 <= nc2 < self.width:
                         if self.terrain[nr2, nc2] not in (WALL, SPIKE) and (nr2, nc2) not in beetle_occ:
                             cands.append((nr2, nc2))
-                nb_pos = cands[int(self.rng.integers(len(cands)))] if cands else b_pos
+                if not cands:
+                    nb_pos = b_pos
+                elif self.rules.beetle_cohesion > 0 and self.rng.random() < self.rules.beetle_cohesion:
+                    # Find closest other beetle within Manhattan distance 2..5 (if already adjacent dist==1, drift together!)
+                    others = [o for o in all_beetles_snap if o != b_pos]
+                    near_d = [(abs(r - or2) + abs(c - oc2), or2, oc2) for or2, oc2 in others]
+                    in_range = [t for t in near_d if 2 <= t[0] <= 5]
+                    if in_range:
+                        _, tr, tc = min(in_range, key=lambda t: t[0])
+                        dists = [abs(nr2 - tr) + abs(nc2 - tc) for nr2, nc2 in cands]
+                        best_d = min(dists)
+                        best_c = [p for p, d in zip(cands, dists) if d == best_d]
+                        nb_pos = best_c[int(self.rng.integers(len(best_c)))]
+                    else:
+                        # Slightly drift toward '@' if already part of an adjacent swarm (dist==1 to another beetle)
+                        has_adj = any(t[0] == 1 for t in near_d)
+                        if has_adj and abs(r - cr) + abs(c - cc) <= 5 and self.rng.random() < 0.6:
+                            dists = [abs(nr2 - cr) + abs(nc2 - cc) for nr2, nc2 in cands]
+                            best_d = min(dists)
+                            best_c = [p for p, d in zip(cands, dists) if d == best_d]
+                            nb_pos = best_c[int(self.rng.integers(len(best_c)))]
+                        else:
+                            nb_pos = cands[int(self.rng.integers(len(cands)))]
+                else:
+                    nb_pos = cands[int(self.rng.integers(len(cands)))]
             else:
                 nb_pos = b_pos
             beetle_occ.add(nb_pos)
@@ -509,7 +537,30 @@ def random_world(rng: np.random.Generator, rules: WorldRules = EPOCH0_RULES) -> 
             occ_all.add((r, c))
 
     beetles: list[tuple[int, int]] = []
-    for _ in range(rules.num_beetles * 20):
+    # If cohesion > 0, seed ~half the beetles as small 2-3 clusters and ~half as lone beetles
+    if rules.beetle_cohesion > 0 and rules.num_beetles >= 6:
+        n_clustered = rules.num_beetles // 2
+        tries = 0
+        while len(beetles) < n_clustered and tries < rules.num_beetles * 40:
+            tries += 1
+            r, c = int(rng.integers(2, s - 2)), int(rng.integers(2, s - 2))
+            if (r, c) in occ_all or terrain[r, c] in (WALL, SPIKE) or abs(r - sr) + abs(c - sc) < 4:
+                continue
+            cluster_sz = int(rng.integers(2, 4))
+            placed_here = [(r, c)]
+            occ_all.add((r, c))
+            for _ in range(cluster_sz - 1):
+                if len(beetles) + len(placed_here) >= n_clustered:
+                    break
+                br, bc = placed_here[-1]
+                for dr2, dc2 in rng.permutation([(-1, 0), (1, 0), (0, -1), (0, 1)]):
+                    nr2, nc2 = int(br + dr2), int(bc + dc2)
+                    if 1 <= nr2 < s - 1 and 1 <= nc2 < s - 1 and (nr2, nc2) not in occ_all and terrain[nr2, nc2] not in (WALL, SPIKE):
+                        placed_here.append((nr2, nc2))
+                        occ_all.add((nr2, nc2))
+                        break
+            beetles.extend(placed_here)
+    for _ in range(rules.num_beetles * 25):
         if len(beetles) >= rules.num_beetles:
             break
         r, c = int(rng.integers(1, s - 1)), int(rng.integers(1, s - 1))

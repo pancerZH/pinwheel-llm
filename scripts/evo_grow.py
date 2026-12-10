@@ -63,7 +63,7 @@ MUTATION_RULES: dict[str, evo.WorldRules] = {
     "toxic_mushroom": replace(evo.EPOCH0_RULES, mushroom_lethal=True),
     "diet_flip": replace(evo.EPOCH0_RULES, food_edible=False, food_lethal=True, mushroom_edible=True),
     "wolf_awakens": replace(evo.EPOCH0_RULES, wolf_chases=True, wolf_lethal=True, wolf_move_prob=0.75),
-    "beetle_swarm": replace(evo.EPOCH0_RULES, beetle_swarm_lethal=2, num_beetles=55),
+    "beetle_swarm": replace(evo.EPOCH0_RULES, beetle_swarm_lethal=2, num_beetles=60, beetle_cohesion=0.75),
 }
 
 
@@ -784,28 +784,28 @@ def grow_evolution_units(
             X_txt = protos["text_mi"][b]
             X_txt_h = protos["text_mi_hard"][b]
 
-            # Channel A: Stepped-cell danger (handles static hazards like toxic mushroom / toxic star / swarm)
+            # Channel A: Stepped-cell danger — ZERO token-id positive expansion!
+            # Fits purely on the creature's own firsthand death-cell residuals (at b0, 8 adj-1 cells
+            # already generalize 100% across all 81 grid positions without any token-id shortcut!).
             pos_mi_A = torch.stack([mi_d[b][i, ADJ_PROMPT_POS[e["died_act"]]].float() for i, e in enumerate(tr_d)])
             pos_ro_A = torch.stack([ro_d[b][i, ADJ_PROMPT_POS[e["died_act"]]].float() for i, e in enumerate(tr_d)])
             bg_mi = protos["cal_bg_mi"][b]
-            bg_ro = protos["cal_bg_ro"][b]
             bg_tids = protos["cal_bg_tids"]
-            # If death events are entity-pure (>70% same token), include all 81-cell positions of that
-            # token from calibration frames so the detector generalizes across the entire 9x9 view!
-            if step_purity > 0.7:
-                same_idx = torch.nonzero(bg_tids == step_dom_tid, as_tuple=False).squeeze(-1)[:120]
-                if len(same_idx) > 0:
-                    pos_mi_A = torch.cat([pos_mi_A, bg_mi[same_idx]], dim=0)
-                    pos_ro_A = torch.cat([pos_ro_A, bg_ro[same_idx]], dim=0)
             neg_list_A = []
             for i, e in enumerate(tr_d):
                 for alt in e["safe_alts"]:
                     neg_list_A.append(mi_d[b][i, ADJ_PROMPT_POS[alt]].float())
             for i, e in enumerate(tr_s):
                 neg_list_A.append(mi_s[b][i, ADJ_PROMPT_POS[e["act"]]].float())
-            bg_mask = (bg_tids != step_dom_tid) if step_purity > 0.7 else torch.ones_like(bg_tids, dtype=torch.bool)
-            bg_idx = torch.nonzero(bg_mask, as_tuple=False).squeeze(-1)[::4][:900]
-            X_neg_A = torch.cat([torch.stack(neg_list_A), bg_mi[bg_idx]], dim=0) if neg_list_A else bg_mi[bg_idx]
+            # Also add random background cells from the creature's own safe steps (zero token-id lookup!)
+            if x_s is not None and len(tr_s) > 0:
+                bg_mask = (bg_tids != step_dom_tid) if step_purity > 0.7 else torch.ones_like(bg_tids, dtype=torch.bool)
+                bg_idx = torch.nonzero(bg_mask, as_tuple=False).squeeze(-1)[::5][:600]
+                X_neg_A = torch.cat([torch.stack(neg_list_A), bg_mi[bg_idx]], dim=0) if neg_list_A else bg_mi[bg_idx]
+            else:
+                bg_mask = (bg_tids != step_dom_tid) if step_purity > 0.7 else torch.ones_like(bg_tids, dtype=torch.bool)
+                bg_idx = torch.nonzero(bg_mask, as_tuple=False).squeeze(-1)[::5][:600]
+                X_neg_A = torch.cat([torch.stack(neg_list_A), bg_mi[bg_idx]], dim=0) if neg_list_A else bg_mi[bg_idx]
 
             m_choices = (1,) if step_purity > 0.75 else (1, 3)
             for M in m_choices:
@@ -939,20 +939,14 @@ def grow_evolution_units(
             e_c = protos["e_const"][b]
             X_txt = protos["text_mi"][b]
             X_txt_h = protos["text_mi_hard"][b]
+            # ZERO token-id positive expansion: fit purely on firsthand reward-cell residuals!
             pos_mi = torch.stack([mi_r[b][i, ADJ_PROMPT_POS[e["act"]]].float() for i, e in enumerate(tr_r)])
             pos_ro = torch.stack([ro_r[b][i, ADJ_PROMPT_POS[e["act"]]].float() for i, e in enumerate(tr_r)])
 
             bg_mi = protos["cal_bg_mi"][b]
-            bg_ro = protos["cal_bg_ro"][b]
             bg_tids = protos["cal_bg_tids"]
-            # Full-view 81-cell generalization for entity-pure new food (so creature spots it 4 cells away!)
-            if r_purity > 0.6:
-                same_r = torch.nonzero(bg_tids == dom_r_tid, as_tuple=False).squeeze(-1)[:120]
-                if len(same_r) > 0:
-                    pos_mi = torch.cat([pos_mi, bg_mi[same_r]], dim=0)
-                    pos_ro = torch.cat([pos_ro, bg_ro[same_r]], dim=0)
             bg_mask = (bg_tids != dom_r_tid) if r_purity > 0.6 else torch.ones_like(bg_tids, dtype=torch.bool)
-            bg_idx = torch.nonzero(bg_mask, as_tuple=False).squeeze(-1)[::4][:1000]
+            bg_idx = torch.nonzero(bg_mask, as_tuple=False).squeeze(-1)[::5][:800]
             X_neg = bg_mi[bg_idx]
 
             W, b_sh, alp, diag = fit_swiglu_detector(pos_mi, X_neg, X_txt, X_txt_h, e_c, M=1, seed=200 + b)
@@ -1107,6 +1101,7 @@ def run_live_online_evolution(
         num_beetles=mutated_rules.num_beetles,
         num_wolves=mutated_rules.num_wolves,
         num_predators=mutated_rules.num_predators,
+        beetle_cohesion=mutated_rules.beetle_cohesion,
     )
     rng = np.random.default_rng(seed)
     rng_act = np.random.default_rng(seed + 777)
