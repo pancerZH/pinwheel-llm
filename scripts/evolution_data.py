@@ -72,6 +72,7 @@ def main():
     p.add_argument("--start", type=int, default=0)
     p.add_argument("--dev", type=int, default=2000)
     p.add_argument("--suffix", default="-500k")
+    p.add_argument("--dev_suffix", default="")
     p.add_argument("--workers", type=int, default=16)
     a = p.parse_args()
 
@@ -79,7 +80,7 @@ def main():
     assert a.start + a.n <= DEV_SEED_START
     write_split(QA_DIR / f"evo-train{a.suffix}.jsonl", a.start, a.n, a.workers)
     if a.dev:
-        write_split(QA_DIR / "evo-dev.jsonl", DEV_SEED_START, a.dev, a.workers)
+        write_split(QA_DIR / f"evo-dev{a.dev_suffix}.jsonl", DEV_SEED_START, a.dev, a.workers)
 
 
 if __name__ == "__main__":

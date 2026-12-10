@@ -33,7 +33,6 @@ class TestEvolutionTokenizer(unittest.TestCase):
         prefix_len = 2 + len(self.tok.encode(f"{evo.HEADER}\n").ids)
         for _ in range(200):
             grid = rng.choice(alpha, size=(evo.VIEW_SIZE, evo.VIEW_SIZE))
-            grid[evo.VIEW_RADIUS, evo.VIEW_RADIUS] = evo.SELF
             pids = prompt_ids_batch(self.tok, [(evo.prompt_context(grid), evo.QUESTION)])[0]
             self.assertEqual(len(pids), 104)
             for r in range(evo.VIEW_SIZE):
@@ -86,15 +85,28 @@ class TestEvolutionMechanics(unittest.TestCase):
         w = evo.random_world(np.random.default_rng(11))
         for rad in evo.FOG_RADII:
             v = w.observe(fog_radius=rad)
-            self.assertEqual(v[4, 4], evo.SELF)
+            self.assertEqual(v[4, 4], w.terrain[w.self_pos])
+            self.assertNotEqual(v[4, 4], evo.SELF)
             for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
                 self.assertNotEqual(v[4 + dr, 4 + dc], evo.FOG)
             self.assertEqual(v[0, 0], evo.FOG)
             self.assertEqual(v[8, 8], evo.FOG)
 
+    def test_center_shows_narrow_without_occluding_shelter(self):
+        # Regression for episode #1: standing inside '~' on a wall separating '@' from 'P' must NOT
+        # look like an open breach in the wall, so '@' should not panic-flee downward and oscillate.
+        view = np.full((9, 9), evo.EMPTY, dtype="<U1")
+        view[4, :] = evo.WALL
+        view[4, 4] = evo.NARROW  # creature is standing inside '~'
+        view[2, 4] = evo.PREDATOR
+        view[2, 5] = evo.FOOD
+        st = evo.classify_actions(view)
+        self.assertEqual(st["S"], "safe")
+        # With 'P' separated by '~' and food above, teacher should stay sheltered ('S'), NOT flee 'D'
+        self.assertNotIn("D", evo.paramecium_optimal_actions(view))
+
     def test_teacher_avoids_spike_and_eats_adjacent_food(self):
         view = np.full((9, 9), evo.EMPTY, dtype="<U1")
-        view[4, 4] = evo.SELF
         view[3, 4] = evo.SPIKE
         view[4, 5] = evo.FOOD
         self.assertEqual(evo.paramecium_optimal_actions(view), ["R"])

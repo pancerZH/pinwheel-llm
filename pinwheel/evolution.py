@@ -27,9 +27,11 @@ VIEW_RADIUS = 4
 VIEW_SIZE = 2 * VIEW_RADIUS + 1  # 9
 
 # Verified 1-token non-merging alphabet under data/tok8192/tokenizer.json
+# Note: '@' is NOT written into the 9x9 observation; center (4,4) shows the actual terrain
+# underneath the creature (e.g. '+' or '~') so standing inside a narrow passage is never occluded.
 EMPTY = "+"
 WALL = "#"
-SELF = "@"
+SELF = "@"  # used only for full-map ASCII/UI rendering, never inside the model's 9x9 view
 FOOD = "*"
 SPIKE = "^"
 PREDATOR = "P"
@@ -39,7 +41,7 @@ MUSHROOM = "&"
 BEETLE = "B"
 WOLF = "W"
 
-ALPHABET = (EMPTY, WALL, SELF, FOOD, SPIKE, PREDATOR, FOG, NARROW, MUSHROOM, BEETLE, WOLF)
+ALPHABET = (EMPTY, WALL, FOOD, SPIKE, PREDATOR, FOG, NARROW, MUSHROOM, BEETLE, WOLF)
 
 HEADER = "World"
 QUESTION = "Move?"
@@ -88,6 +90,8 @@ class WorldRules:
 
 
 EPOCH0_RULES = WorldRules()
+# Fast equivalent-density 24x24 world used only when sampling 9x9 local training/eval views
+SAMPLE_RULES = WorldRules(map_size=24, target_food=26, num_predators=3, num_beetles=6, num_wolves=3)
 
 
 def grid_text(view: list[list[str]] | np.ndarray) -> str:
@@ -165,7 +169,12 @@ class World:
         return ["".join(row) for row in grid]
 
     def observe(self, fog_radius: float | None = None) -> np.ndarray:
-        """9x9 egocentric view centered on self_pos. Out-of-bounds is WALL; outside fog_radius is FOG."""
+        """9x9 egocentric view centered on self_pos.
+
+        Center (4, 4) shows the true terrain underneath the creature (no '@' overlay), so standing
+        on '~' (narrow shelter) or '&' (mushroom) stays fully visible. Out-of-bounds is WALL;
+        outside fog_radius is FOG.
+        """
         rad = self.rules.fog_radius if fog_radius is None else fog_radius
         sr, sc = self.self_pos
         h, w = self.height, self.width
@@ -179,7 +188,7 @@ class World:
             for dc in range(-VIEW_RADIUS, VIEW_RADIUS + 1):
                 vr, vc = dr + VIEW_RADIUS, dc + VIEW_RADIUS
                 if dr == 0 and dc == 0:
-                    view[vr, vc] = SELF
+                    view[vr, vc] = self.terrain[sr, sc]
                     continue
                 if r2_limit is not None and (dr * dr + dc * dc) > r2_limit:
                     view[vr, vc] = FOG
@@ -502,8 +511,8 @@ def random_world(rng: np.random.Generator, rules: WorldRules = EPOCH0_RULES) -> 
 # Purely visual Epoch-0 Paramecium Teacher (reads ONLY the 9x9 view!)
 # ---------------------------------------------------------------------------
 
-_PASSABLE_SELF = frozenset((EMPTY, SELF, FOOD, NARROW, MUSHROOM, BEETLE, WOLF))
-_PASSABLE_PRED = frozenset((EMPTY, SELF, FOOD, MUSHROOM, BEETLE, WOLF))
+_PASSABLE_SELF = frozenset((EMPTY, FOOD, NARROW, MUSHROOM, BEETLE, WOLF))
+_PASSABLE_PRED = frozenset((EMPTY, FOOD, MUSHROOM, BEETLE, WOLF))
 
 
 def _bfs_dists(view: np.ndarray, starts: list[tuple[int, int]], passable: frozenset[str]) -> np.ndarray:
@@ -690,7 +699,7 @@ def _inject_forage_scenario(w: World, rng: np.random.Generator) -> None:
                     break
 
 
-def sample_example(rng: np.random.Generator, rules: WorldRules = EPOCH0_RULES) -> tuple[str, np.ndarray, str, list[str]]:
+def sample_example(rng: np.random.Generator, rules: WorldRules = SAMPLE_RULES) -> tuple[str, np.ndarray, str, list[str]]:
     """Sample one (subset, 9x9 view, teacher_action, optimal_actions) training/eval example.
 
     Mixture:

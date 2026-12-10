@@ -250,7 +250,7 @@ function render() {
   wCtx.strokeRect((sc - 4) * ws, (sr - 4) * ws, 9 * ws, 9 * ws);
   wCtx.restore();
 
-  // Draw 9x9 egocentric view
+  // Draw 9x9 egocentric view (center cell shows true underlying terrain; draw creature overlay on top)
   const vs = viewCv.width / 9;
   vCtx.clearRect(0, 0, viewCv.width, viewCv.height);
   for (let r = 0; r < 9; r++) {
@@ -258,6 +258,16 @@ function render() {
       drawCell(vCtx, f.view[r][c], c * vs, r * vs, vs);
     }
   }
+  // Draw semi-transparent creature marker at center (4,4) without hiding underlying terrain like '~'
+  const ccx = 4.5 * vs, ccy = 4.5 * vs;
+  vCtx.save();
+  vCtx.strokeStyle = "#38bdf8";
+  vCtx.fillStyle = "rgba(56, 189, 248, 0.45)";
+  vCtx.lineWidth = 2.5;
+  vCtx.beginPath(); vCtx.ellipse(ccx, ccy, vs*0.36, vs*0.28, -0.35, 0, Math.PI*2); vCtx.fill(); vCtx.stroke();
+  vCtx.fillStyle = "#e0f2fe";
+  vCtx.beginPath(); vCtx.arc(ccx + vs*0.08, ccy - vs*0.06, vs*0.09, 0, Math.PI*2); vCtx.fill();
+  vCtx.restore();
   // Draw chosen action arrow on 9x9 view
   if (f.action && f.action !== "S") {
     const d = {U:[-1,0], D:[1,0], L:[0,-1], R:[0,1]}[f.action];
