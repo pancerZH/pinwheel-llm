@@ -86,10 +86,34 @@ NICHES: dict[str, evo.WorldRules] = {
         food_edible=False,
         num_beetles=0,
         num_wolves=0,
-        target_mushrooms=120,
+        target_mushrooms=300,
         mushroom_swarm_lethal=3,
         mushroom_single_edible=True,
         mushroom_cluster_prob=1.0,
+    ),
+    # Depth-2 tests: inert '&' as isolated singles and 2-3 cell patches, '*' grown next to a '&'.
+    # spore_food: '*' touching a patch is lethal (half the '*' grow next to a '&', half anywhere).
+    # patch_only_food: only '*' touching a patch is edible (all '*' grow next to a '&').
+    # No 'W' / 'B': wandering creatures standing on a cell hide it from view.
+    "spore_food": replace(
+        evo.EPOCH0_RULES,
+        target_food=80,
+        num_beetles=0,
+        num_wolves=0,
+        target_mushrooms=120,
+        mushroom_cluster_prob=0.5,
+        patch_food_rule="near_lethal",
+        food_near_mushroom=0.5,
+    ),
+    "patch_only_food": replace(
+        evo.EPOCH0_RULES,
+        target_food=80,
+        num_beetles=0,
+        num_wolves=0,
+        target_mushrooms=120,
+        mushroom_cluster_prob=0.8,
+        patch_food_rule="far_lethal",
+        food_near_mushroom=1.0,
     ),
 }
 

@@ -49,6 +49,8 @@ def test_ast_guard_evo23_genome_zero_priors():
         "fast_wolf",
         "swarm_mushroom",
         "triple_mushroom",
+        "spore_food",
+        "patch_only_food",
         "wolf_awakens",
         "beetle_swarm",
     )
@@ -257,3 +259,35 @@ def test_serial_genome_composes_genes():
         g = g23.mutate_genome(g, rng, syms, max_genes=6)
         assert g.serial
         assert g23.Genome.from_list(g.to_list(), serial=True) == g
+
+
+def test_patch_food_rules():
+    terrain = np.full((12, 12), evo.EMPTY, dtype="<U1")
+    terrain[0, :] = terrain[-1, :] = terrain[:, 0] = terrain[:, -1] = evo.WALL
+    terrain[5, 7] = terrain[5, 8] = evo.MUSHROOM  # 2-cell patch, food at (5, 6) touches it
+    terrain[5, 6] = evo.FOOD
+    terrain[5, 2] = evo.MUSHROOM  # lone mushroom, food at (5, 3) touches it
+    terrain[5, 3] = evo.FOOD
+    terrain[3, 5] = evo.FOOD  # food touching no mushroom
+
+    def go(niche, path):
+        w = evo.World(terrain=terrain.copy(), self_pos=(5, 5), rules=r23.NICHES[niche], energy=50)
+        info = {}
+        for a in path:
+            info = w.step(a)
+        return info
+
+    assert go("spore_food", "R")["death_cause"] == "spore"
+    assert go("spore_food", "LL")["ate"] is True
+    assert go("spore_food", "UU")["ate"] is True
+    assert go("patch_only_food", "R")["ate"] is True
+    assert go("patch_only_food", "LL")["death_cause"] == "spore"
+    assert go("patch_only_food", "UU")["death_cause"] == "spore"
+
+    rw = evo.random_world(np.random.default_rng(5), r23.NICHES["patch_only_food"])
+    food = list(zip(*np.nonzero(rw.terrain == evo.FOOD)))
+    assert len(food) >= 70
+    assert all(
+        any(rw.terrain[r + dr, c + dc] == evo.MUSHROOM for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)))
+        for r, c in food
+    )

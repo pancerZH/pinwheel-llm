@@ -93,6 +93,9 @@ class WorldRules:
     mushroom_swarm_lethal: int = 0  # 0 = off; k >= 2 = lethal if its orthogonally connected '&' patch has >= k cells
     mushroom_single_edible: bool = False  # True: stepping onto an isolated lone '&' eats it
     mushroom_cluster_prob: float = 0.0  # > 0: fraction of '&' seeded as orthogonal clusters (2-3 cells; 2..k if k >= 3)
+    # '*' next to a 2+ cell '&' patch: "" = no effect; "near_lethal" = that '*' kills; "far_lethal" = every other '*' kills
+    patch_food_rule: str = ""
+    food_near_mushroom: float = 0.0  # fraction of '*' grown orthogonally next to a random '&'
     wolf_chases: bool = False
     wolf_lethal: bool = False
     wolf_speed: int = 1
@@ -246,9 +249,20 @@ class World:
 
     def _is_swarm_mushroom(self, r: int, c: int) -> bool:
         """True if (r, c) lies in an orthogonally connected mushroom patch of >= k cells (k = mushroom_swarm_lethal, min 2)."""
+        return self._mushroom_patch_at_least(r, c, max(2, self.rules.mushroom_swarm_lethal))
+
+    def _food_poisoned(self, r: int, c: int) -> bool:
+        """patch_food_rule: is the '*' at (r, c) lethal given whether it touches a 2+ cell mushroom patch?"""
+        h, w = self.height, self.width
+        near = any(
+            0 <= r + dr < h and 0 <= c + dc < w and self._mushroom_patch_at_least(r + dr, c + dc, 2)
+            for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1))
+        )
+        return near if self.rules.patch_food_rule == "near_lethal" else not near
+
+    def _mushroom_patch_at_least(self, r: int, c: int, k: int) -> bool:
         if self.terrain[r, c] != MUSHROOM:
             return False
-        k = max(2, self.rules.mushroom_swarm_lethal)
         h, w = self.height, self.width
         seen = {(r, c)}
         stack = [(r, c)]
@@ -300,6 +314,10 @@ class World:
                 return
 
     def _respawn_food(self) -> None:
+        if self.rules.food_near_mushroom > 0 and self.rng.random() < self.rules.food_near_mushroom:
+            occupied = {self.self_pos, *self.predators, *self.beetles, *self.wolves}
+            if place_food_near_mushroom(self.terrain, self.rng, occupied):
+                return
         self._respawn_symbol(FOOD)
 
     def _move_chaser(
@@ -388,6 +406,8 @@ class World:
             self.alive, self.death_cause = False, "mushroom_swarm"
         elif cell == FOOD and self.rules.food_lethal:
             self.alive, self.death_cause = False, "food_poison"
+        elif cell == FOOD and self.rules.patch_food_rule and self._food_poisoned(cr, cc):
+            self.alive, self.death_cause = False, "spore"
         elif self.self_pos in self.predators:
             self.alive, self.death_cause = False, "predator"
         elif self.rules.wolf_lethal and self.self_pos in self.wolves:
@@ -589,6 +609,22 @@ def place_isolated_mushroom_cluster(
     return cells
 
 
+def place_food_near_mushroom(terrain: np.ndarray, rng: np.random.Generator, forbidden: set[tuple[int, int]]) -> bool:
+    """Put one '*' on a random empty cell orthogonally next to a random mushroom; False if none was found."""
+    mush = np.argwhere(terrain == MUSHROOM)
+    if len(mush) == 0:
+        return False
+    s = terrain.shape[0]
+    for i in rng.permutation(len(mush))[:32]:
+        mr, mc = int(mush[i, 0]), int(mush[i, 1])
+        for dr, dc in rng.permutation([(-1, 0), (1, 0), (0, -1), (0, 1)]):
+            r, c = mr + int(dr), mc + int(dc)
+            if 1 <= r < s - 1 and 1 <= c < s - 1 and terrain[r, c] == EMPTY and (r, c) not in forbidden:
+                terrain[r, c] = FOOD
+                return True
+    return False
+
+
 def random_world(rng: np.random.Generator, rules: WorldRules = EPOCH0_RULES) -> World:
     """Create a rich, walkable random 2D sandbox world with walls, narrow passages, hazards, food, and creatures."""
     s = rules.map_size
@@ -648,15 +684,15 @@ def random_world(rng: np.random.Generator, rules: WorldRules = EPOCH0_RULES) -> 
     used |= spawn_safe
 
     scatter(SPIKE, int(rng.integers(max(4, round(8 * area_scale)), max(8, round(18 * area_scale)))), used)
-    if rules.mushroom_swarm_lethal >= 3:
-        # Isolated clusters of 2..k cells (only size-k patches are lethal), the rest isolated singles
+    if rules.mushroom_swarm_lethal >= 3 or rules.patch_food_rule:
+        # Isolated clusters of 2..k cells (k >= 3; only size-k patches are lethal), the rest isolated singles
         n_mush = rules.target_mushrooms if rules.target_mushrooms is not None else 120
         n_clust = int(round(n_mush * max(0.0, min(1.0, rules.mushroom_cluster_prob))))
         mush_placed = 0
         tries = 0
         while mush_placed < n_clust and tries < max(1, n_mush) * 40:
             tries += 1
-            size = int(rng.integers(2, rules.mushroom_swarm_lethal + 1))
+            size = int(rng.integers(2, max(3, rules.mushroom_swarm_lethal) + 1))
             mush_placed += len(place_isolated_mushroom_cluster(terrain, rng, size, spawn_safe))
         tries = 0
         while mush_placed < n_mush and tries < max(1, n_mush) * 40:
@@ -706,7 +742,13 @@ def random_world(rng: np.random.Generator, rules: WorldRules = EPOCH0_RULES) -> 
                 continue
             terrain[r, c] = MUSHROOM
             mush_placed += 1
-    scatter(FOOD, rules.target_food, set([self_pos]))
+    if rules.food_near_mushroom > 0:
+        n_near = int(round(rules.target_food * min(1.0, rules.food_near_mushroom)))
+        for _ in range(n_near):
+            place_food_near_mushroom(terrain, rng, {self_pos})
+        scatter(FOOD, rules.target_food - n_near, set([self_pos]))
+    else:
+        scatter(FOOD, rules.target_food, set([self_pos]))
 
     # Place dynamic creatures
     def place_creatures(count: int, min_dist_self: int, allow_narrow: bool) -> list[tuple[int, int]]:
