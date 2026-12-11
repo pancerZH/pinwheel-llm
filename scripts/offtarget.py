@@ -105,8 +105,9 @@ def main():
     edit, _, _ = load_ckpt(args.edit, "cuda")
     out = {"base": args.base, "edit": args.edit, "fp32": args.fp32}
     out["text"] = text(base, edit, TokenData(args.data_dir), token_byte_lengths(tok).cuda(), args.text_tokens)
-    for name in SETS:
-        out[name] = answers(base, edit, tok, load_set(name, args.items))
+    if args.items > 0:
+        for name in SETS:
+            out[name] = answers(base, edit, tok, load_set(name, args.items))
     for k, r in out.items():
         if isinstance(r, dict):
             extra = (f"bpb {r['bpb_base']:.4f} -> {r['bpb_edit']:.4f}" if k == "text" else
