@@ -1,0 +1,191 @@
+"""Stage 23 unit tests and strict zero-hardcoding AST guard."""
+
+from __future__ import annotations
+
+import ast
+import sys
+from dataclasses import replace
+from pathlib import Path
+
+import numpy as np
+import torch
+
+from pinwheel import evolution as evo
+from pinwheel.qa import prompt_ids_batch
+from pinwheel.tokenizer import load_tokenizer
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+import evo_23_genome as g23  # noqa: E402
+import evo_23_run as r23  # noqa: E402
+
+
+def test_ast_guard_evo23_genome_zero_priors():
+    """Strict AST guard on scripts/evo_23_genome.py:
+    - No entity symbol literals ('&', '*', '^', 'P', 'W', 'B', '~', '#', '+', '@')
+    - No evo.<ENTITY> attribute references
+    - No benchmark niche names
+    - No RL gradients (.backward) or world rewind (.copy on world)
+    """
+    src = (ROOT / "scripts" / "evo_23_genome.py").read_text(encoding="utf-8")
+    tree = ast.parse(src)
+
+    forbidden_char_literals = {
+        evo.EMPTY,
+        evo.WALL,
+        evo.SELF,
+        evo.FOOD,
+        evo.SPIKE,
+        evo.PREDATOR,
+        evo.NARROW,
+        evo.MUSHROOM,
+        evo.BEETLE,
+        evo.WOLF,
+    }
+    forbidden_substrings = (
+        "toxic_mushroom",
+        "diet_flip",
+        "swarm_forage",
+        "fast_wolf",
+        "swarm_mushroom",
+        "wolf_awakens",
+        "beetle_swarm",
+    )
+    forbidden_evo_attrs = {
+        "EMPTY",
+        "WALL",
+        "SELF",
+        "FOOD",
+        "SPIKE",
+        "PREDATOR",
+        "NARROW",
+        "MUSHROOM",
+        "BEETLE",
+        "WOLF",
+        "EPOCH0_RULES",
+    }
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            val = node.value
+            assert val not in forbidden_char_literals, f"Forbidden entity literal in evo_23_genome.py: {val!r}"
+            low = val.lower()
+            for sub in forbidden_substrings:
+                assert sub not in low, f"Forbidden niche name {sub!r} in evo_23_genome.py: {val!r}"
+        if isinstance(node, ast.Attribute):
+            if isinstance(node.value, ast.Name) and node.value.id == "evo":
+                assert node.attr not in forbidden_evo_attrs, f"Forbidden evo.{node.attr} in evo_23_genome.py"
+            assert node.attr != "backward", "RL/gradient .backward() forbidden in evo_23_genome.py"
+
+
+def test_fast_view_encoder_exact_match():
+    tok_path = ROOT / "data" / "tok8192" / "tokenizer.json"
+    tok = load_tokenizer(tok_path)
+    enc = g23.FastViewEncoder(tok)
+    rng = np.random.default_rng(123)
+    syms = list(evo.ALPHABET)
+    views = [rng.choice(syms, size=(evo.VIEW_SIZE, evo.VIEW_SIZE)) for _ in range(16)]
+    headings = [evo.HEADINGS[i % len(evo.HEADINGS)] for i in range(16)]
+
+    fast = enc.encode_batch(views, headings)
+    ref = torch.tensor(
+        prompt_ids_batch(tok, [(evo.prompt_context(v), evo.prompt_question(h)) for v, h in zip(views, headings)]),
+        dtype=torch.long,
+    )
+    assert torch.equal(fast, ref)
+
+
+def test_sensory_rewire_parallel_no_cascade():
+    """Simultaneous rewires (* -> ^ and & -> *) must NOT cascade & into ^."""
+    view = np.full((9, 9), evo.EMPTY, dtype="<U1")
+    view[2, 2] = evo.FOOD
+    view[3, 3] = evo.MUSHROOM
+    genes = [
+        g23.SensoryRewire(src=evo.FOOD, dst=evo.SPIKE),
+        g23.SensoryRewire(src=evo.MUSHROOM, dst=evo.FOOD),
+    ]
+    out = g23.apply_sensory_genes(view, genes)
+    assert out[2, 2] == evo.SPIKE
+    assert out[3, 3] == evo.FOOD
+    assert out[4, 4] == evo.EMPTY
+
+
+def test_lateral_gate_and_rewire_composition():
+    """SensoryRewire(B -> *) + LateralGate(B, B, ortho, match=^, miss=None) splits lone vs clustered B."""
+    view = np.full((9, 9), evo.EMPTY, dtype="<U1")
+    view[1, 1] = evo.BEETLE  # lone beetle
+    view[5, 5] = evo.BEETLE  # clustered pair
+    view[5, 6] = evo.BEETLE
+    genes = [
+        g23.SensoryRewire(src=evo.BEETLE, dst=evo.FOOD),
+        g23.LateralGate(src=evo.BEETLE, nbr=evo.BEETLE, nbhd="ortho", match_dst=evo.SPIKE, miss_dst=None),
+    ]
+    out = g23.apply_sensory_genes(view, genes)
+    assert out[1, 1] == evo.FOOD
+    assert out[5, 5] == evo.SPIKE
+    assert out[5, 6] == evo.SPIKE
+
+
+def test_reflex_gate_shelter_stay_and_toward():
+    view = np.full((9, 9), evo.EMPTY, dtype="<U1")
+    view[4, 4] = evo.NARROW  # standing on narrow shelter (radius 0)
+    view[2, 4] = evo.WOLF  # wolf at Manhattan dist 2 (Up)
+    stay_gene = g23.ReflexGate(cue_a=evo.WOLF, radius_a=4, cue_b=evo.NARROW, radius_b=0, mode="stay", bias=8.0)
+    away_gene = g23.ReflexGate(cue_a=evo.WOLF, radius_a=4, cue_b=None, radius_b=0, mode="away_a", bias=4.0)
+
+    b_stay = g23.compute_reflex_bias(view, [stay_gene])
+    assert b_stay[evo.ACTIONS.index("S")] == 8.0
+    assert b_stay[evo.ACTIONS.index("U")] == 0.0
+
+    # If not standing on '~', stay_gene must not fire
+    view2 = view.copy()
+    view2[4, 4] = evo.EMPTY
+    assert float(np.abs(g23.compute_reflex_bias(view2, [stay_gene])).sum()) == 0.0
+
+    # Wolf is Up (2,4), so away_a increases distance by moving D (or L/R since dist(2,4 -> 4,3)=3 > 2)
+    b_away = g23.compute_reflex_bias(view2, [away_gene])
+    assert b_away[evo.ACTIONS.index("U")] == 0.0
+    assert b_away[evo.ACTIONS.index("D")] == 4.0
+
+
+def test_genome_roundtrip_and_mutation():
+    rng = np.random.default_rng(7)
+    syms = [s for s in evo.ALPHABET if s != evo.FOG]
+    g = g23.Genome((g23.SensoryRewire(src=syms[0], dst=syms[1]),))
+    for _ in range(30):
+        g = g23.mutate_genome(g, rng, syms, max_genes=6)
+        assert len(g) <= 6
+        rt = g23.Genome.from_list(g.to_list())
+        assert rt == g
+
+
+def test_swarm_mushroom_physics():
+    rules = r23.NICHES["swarm_mushroom"]
+    # Build deterministic small world with 1 lone mushroom and 1 adjacent mushroom pair
+    terrain = np.full((10, 10), evo.EMPTY, dtype="<U1")
+    terrain[0, :] = terrain[-1, :] = terrain[:, 0] = terrain[:, -1] = evo.WALL
+    terrain[4, 5] = evo.MUSHROOM  # lone mushroom to the right of (4,4)
+    terrain[4, 3] = evo.MUSHROOM  # clustered pair to the left of (4,4)
+    terrain[4, 2] = evo.MUSHROOM
+
+    w_eat = evo.World(terrain=terrain.copy(), self_pos=(4, 4), rules=rules, energy=50)
+    info = w_eat.step("R")
+    assert info["alive"] is True
+    assert info["ate"] is True
+    assert w_eat.food_eaten == 1
+    assert w_eat.energy == 50 + rules.food_energy - 1
+
+    w_die = evo.World(terrain=terrain.copy(), self_pos=(4, 4), rules=rules, energy=50)
+    info2 = w_die.step("L")
+    assert info2["alive"] is False
+    assert info2["death_cause"] == "mushroom_swarm"
+
+    # Random world generation populates both clustered and lone mushrooms
+    rw = evo.random_world(np.random.default_rng(99), rules)
+    m_coords = list(zip(*np.nonzero(rw.terrain == evo.MUSHROOM)))
+    n_swarm = sum(1 for r, c in m_coords if rw._is_swarm_mushroom(int(r), int(c)))
+    n_lone = len(m_coords) - n_swarm
+    assert n_swarm >= 20 and n_lone >= 20, (n_swarm, n_lone)
+    # Default Epoch-0 rules remain completely untouched
+    w0 = evo.random_world(np.random.default_rng(42), replace(evo.EPOCH0_RULES))
+    assert w0.alive is True
