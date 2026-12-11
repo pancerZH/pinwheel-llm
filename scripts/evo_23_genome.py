@@ -14,6 +14,7 @@ zero world-copy rewind, zero death-cause inspection, zero task or symbol priors)
 
 Genes read the raw grid in parallel by default; a `serial` genome applies them in order instead,
 each gene reading the previous gene's output (reflexes read the final remapped grid).
+Frozen genomes of earlier epochs (the no-consolidation control) act after an individual's own genes.
 
 All symbols are discovered online from raw observations during an initial unmutated
 probe; mutations are blind random proposals filtered strictly by multi-generation
@@ -345,6 +346,22 @@ def load_base_model(ckpt_path: str, device: str = "cuda", dtype: torch.dtype | N
 
 
 @torch.inference_mode()
+def genome_stages(
+    views: Sequence[np.ndarray], genomes: Sequence[Genome], frozen: Sequence[Genome] = ()
+) -> list[tuple[list[np.ndarray], list[np.ndarray], list[Genome]]]:
+    """(input grids, output grids, genomes) per stage: each individual's own genome first, then the
+    frozen genomes of earlier epochs, newest first, each reading what the stage before it produced.
+    This mirrors a consolidated base, whose old concepts read the grid the new genes re-encoded."""
+    n = len(views)
+    cur = list(views)
+    stages = []
+    for stage_genomes in [list(genomes)] + [[fg] * n for fg in frozen]:
+        out = [apply_sensory_genes(cur[i], stage_genomes[i].genes, stage_genomes[i].serial) for i in range(n)]
+        stages.append((cur, out, stage_genomes))
+        cur = out
+    return stages
+
+
 def forward_genome_logits(
     model: GPT,
     encoder: FastViewEncoder,
@@ -354,10 +371,14 @@ def forward_genome_logits(
     genomes: Sequence[Genome],
     batch_size: int = 512,
     device: str = "cuda",
+    frozen: Sequence[Genome] = (),
 ) -> torch.Tensor:
-    """Batched forward pass returning (N, len(ACTIONS)) float32 logits with sensory+reflex genes applied."""
+    """Batched forward pass returning (N, len(ACTIONS)) float32 logits with sensory+reflex genes applied.
+
+    `frozen` genomes (newest first) act after each individual's own genes, see `genome_stages`."""
     n = len(views)
-    mapped_views = [apply_sensory_genes(views[i], genomes[i].genes, genomes[i].serial) for i in range(n)]
+    stages = genome_stages(views, genomes, frozen)
+    mapped_views = stages[-1][1]
     x = encoder.encode_batch(mapped_views, headings)
     out_chunks = []
     use_amp = device.startswith("cuda") and next(model.parameters()).dtype == torch.float32
@@ -370,11 +391,12 @@ def forward_genome_logits(
             lo = model(xb, last=True)[:, 0, :][:, act_t].float()
         out_chunks.append(lo.cpu())
     logits = torch.cat(out_chunks, dim=0)
-    # Add reflex biases computed on raw observations (on the remapped grid for serial genomes)
-    for i in range(n):
-        if any(isinstance(g, ReflexGate) for g in genomes[i].genes):
-            b = compute_reflex_bias(mapped_views[i] if genomes[i].serial else views[i], genomes[i].genes)
-            logits[i] += torch.from_numpy(b)
+    # Add reflex biases computed on each stage's input grid (on its remapped grid for serial genomes)
+    for stage_in, stage_out, stage_genomes in stages:
+        for i in range(n):
+            if any(isinstance(g, ReflexGate) for g in stage_genomes[i].genes):
+                b = compute_reflex_bias(stage_out[i] if stage_genomes[i].serial else stage_in[i], stage_genomes[i].genes)
+                logits[i] += torch.from_numpy(b)
     return logits
 
 
@@ -392,8 +414,10 @@ def evaluate_genomes(
     batch_size: int = 512,
     gene_cost: float = 0.015,
     device: str = "cuda",
+    frozen: Sequence[Genome] = (),
 ) -> list[dict]:
     """Evaluate a cohort of genomes in parallel on shared episode seeds (fair tournament).
+    `frozen` genomes act after every individual's own genes and are not charged gene cost.
 
     Returns one metrics dict per genome; death_causes is only collected for external reporting
     and is NEVER read by the evolutionary selection loop.
@@ -423,7 +447,7 @@ def evaluate_genomes(
         headings = [worlds[wi].heading for wi in alive_ids]
         step_genomes = [genomes[owner[wi]] for wi in alive_ids]
         logits = forward_genome_logits(
-            model, encoder, act_t, views, headings, step_genomes, batch_size=batch_size, device=device
+            model, encoder, act_t, views, headings, step_genomes, batch_size=batch_size, device=device, frozen=frozen
         )
         if temp > 0:
             probs = F.softmax(logits / temp, dim=-1).numpy()
@@ -488,6 +512,7 @@ def discover_observed_symbols(
     max_steps: int = 60,
     seed: int = 1000,
     device: str = "cuda",
+    frozen: Sequence[Genome] = (),
 ) -> list[str]:
     """Run an unmutated organism briefly to discover which symbols exist in its environment."""
     act_t = torch.tensor(act_ids, device=device)
@@ -504,7 +529,7 @@ def discover_observed_symbols(
             seen.update(np.unique(v).tolist())
         headings = [worlds[i].heading for i in alive]
         logits = forward_genome_logits(
-            model, encoder, act_t, views, headings, [empty_genome] * len(alive), device=device
+            model, encoder, act_t, views, headings, [empty_genome] * len(alive), device=device, frozen=frozen
         )
         probs = F.softmax(logits / 0.8, dim=-1).numpy()
         nxt = []
@@ -766,6 +791,7 @@ def evolve_blind(
     device: str = "cuda",
     verbose: bool = True,
     serial: bool = False,
+    frozen: Sequence[Genome] = (),
 ) -> dict:
     """Run blind multi-generation developmental evolution with zero task priors.
 
@@ -779,7 +805,8 @@ def evolve_blind(
     # 1. Discover observed stimuli purely from unmutated environmental probes;
     #    target concept vocabulary is the organism's full innate/learned alphabet (excluding unseen mask).
     symbols = discover_observed_symbols(
-        model, encoder, act_ids, world_factory, n_eps=8, max_steps=60, seed=10_000_000 + evo_seed * 1000, device=device
+        model, encoder, act_ids, world_factory, n_eps=8, max_steps=60, seed=10_000_000 + evo_seed * 1000, device=device,
+        frozen=frozen,
     )
     target_symbols = sorted(set(symbols) | {s for s in evo.ALPHABET if s != evo.FOG})
     if verbose:
@@ -833,6 +860,7 @@ def evolve_blind(
             batch_size=batch_size,
             gene_cost=gene_cost,
             device=device,
+            frozen=frozen,
         )
         order1 = sorted(range(len(population)), key=lambda i: screen_res[i]["fitness"], reverse=True)
         top_idx = order1[: min(verify_top_k, len(population))]
@@ -852,6 +880,7 @@ def evolve_blind(
             batch_size=batch_size,
             gene_cost=gene_cost,
             device=device,
+            frozen=frozen,
         )
 
         # Combine screen + verify weighted by episode count
@@ -967,6 +996,7 @@ def evolve_blind(
         batch_size=batch_size,
         gene_cost=gene_cost,
         device=device,
+        frozen=frozen,
     )
     champ_idx = max(range(len(final_cands)), key=lambda i: val_res[i]["fitness"])
     champ_genome = final_cands[champ_idx]

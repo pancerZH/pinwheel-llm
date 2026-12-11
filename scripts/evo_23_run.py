@@ -25,6 +25,7 @@ import argparse
 import json
 import sys
 import time
+from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
 
@@ -118,6 +119,19 @@ NICHES: dict[str, evo.WorldRules] = {
 }
 
 
+def frozen_from_config(config: dict) -> list[g23.Genome]:
+    return [g23.Genome.from_list(f["genes"], serial=f["serial"]) for f in config.get("frozen", [])]
+
+
+def frozen_chain(evolve_json: str | None) -> list[g23.Genome]:
+    """An earlier epoch's champion followed by what that run had frozen: newest first."""
+    if not evolve_json:
+        return []
+    ev = json.loads(Path(evolve_json).read_text(encoding="utf-8"))
+    champ = g23.Genome.from_list(ev["summary"]["best_val_genome"], serial=bool(ev["config"].get("serial", False)))
+    return [champ] + frozen_from_config(ev["config"])
+
+
 def make_world_factory(niche: str):
     rules = NICHES[niche]
     return lambda rng: evo.random_world(rng, rules)
@@ -135,6 +149,7 @@ def blind_eval(
     temp: float = 0.5,
     batch_size: int = 512,
     device: str = "cuda",
+    frozen: Sequence[g23.Genome] = (),
 ) -> dict:
     return g23.evaluate_genomes(
         model,
@@ -149,6 +164,7 @@ def blind_eval(
         batch_size=batch_size,
         gene_cost=0.0,
         device=device,
+        frozen=frozen,
     )[0]
 
 
@@ -163,10 +179,12 @@ def cmd_evolve(args) -> None:
     encoder = g23.FastViewEncoder(tok)
     primitives = tuple(p.strip() for p in args.primitives.split(",") if p.strip())
     seeds = [int(s) for s in args.seeds.split(",") if s.strip()]
+    frozen = frozen_chain(args.freeze_from)
 
     print(
         f"=== Stage 23 Blind Evolution | niche={args.niche} | ckpt={args.ckpt} "
-        f"| pop={args.pop} gens={args.gens} primitives={primitives} seeds={seeds} ===",
+        f"| pop={args.pop} gens={args.gens} primitives={primitives} seeds={seeds} "
+        f"| frozen={[g.to_list() for g in frozen]} ===",
         flush=True,
     )
     base_test = blind_eval(
@@ -181,6 +199,7 @@ def cmd_evolve(args) -> None:
         temp=args.temp,
         batch_size=args.batch_size,
         device=args.device,
+        frozen=frozen,
     )
     print(
         f"[base test{args.n_test}] alive={base_test['alive_rate']:.3f} steps={base_test['avg_steps']:.1f} "
@@ -211,6 +230,7 @@ def cmd_evolve(args) -> None:
             device=args.device,
             verbose=True,
             serial=args.serial,
+            frozen=frozen,
         )
         champ = g23.Genome.from_list(evo_res["champion_genome"], serial=args.serial)
         test_m = blind_eval(
@@ -225,6 +245,7 @@ def cmd_evolve(args) -> None:
             temp=args.temp,
             batch_size=args.batch_size,
             device=args.device,
+            frozen=frozen,
         )
         evo_res["champion_test"] = test_m
         runs.append(evo_res)
@@ -250,6 +271,7 @@ def cmd_evolve(args) -> None:
             "elite_k": args.elite_k,
             "max_genes": args.max_genes,
             "serial": args.serial,
+            "frozen": [{"genes": g.to_list(), "serial": g.serial} for g in frozen],
             "gene_cost": args.gene_cost,
             "max_steps": args.max_steps,
             "temp": args.temp,
@@ -705,12 +727,14 @@ def cmd_eval(args) -> None:
     encoder = g23.FastViewEncoder(tok)
 
     named: list[tuple[str, g23.Genome]] = []
+    frozen: list[g23.Genome] = []
     if args.genomes_json:
         for name, items in json.loads(args.genomes_json).items():
             named.append((name, g23.Genome.from_list(items, serial=args.serial)))
     if args.evolve_json:
         ev = json.loads(Path(args.evolve_json).read_text(encoding="utf-8"))
         ev_serial = bool(ev["config"].get("serial", False))
+        frozen = frozen_from_config(ev["config"])
         for run in ev["runs"]:
             for row in run["history"]:
                 g = g23.Genome.from_list(row["best_genome"], serial=ev_serial)
@@ -732,6 +756,7 @@ def cmd_eval(args) -> None:
         batch_size=args.batch_size,
         gene_cost=0.0,
         device=args.device,
+        frozen=frozen,
     )
     by_genome = dict(zip(uniq, res))
     table = {name: {"genome": g.to_list(), **by_genome[g]} for name, g in named}
@@ -745,6 +770,7 @@ def cmd_eval(args) -> None:
         "niche": args.niche,
         "ckpt": args.ckpt,
         "evolve_json": args.evolve_json,
+        "frozen": [{"genes": g.to_list(), "serial": g.serial} for g in frozen],
         "n_test": args.n_test,
         "test_seed": args.test_seed,
         "results": table,
@@ -774,6 +800,11 @@ def main() -> None:
     p_ev.add_argument("--temp", type=float, default=0.5)
     p_ev.add_argument("--primitives", default="rewire,lateral,reflex")
     p_ev.add_argument("--serial", action="store_true", help="genes act in order, each reading the previous output")
+    p_ev.add_argument(
+        "--freeze_from",
+        default=None,
+        help="earlier epoch's evolve json: its champion (and what it froze) acts after every new genome, unconsolidated",
+    )
     p_ev.add_argument("--n_test", type=int, default=128)
     p_ev.add_argument("--test_seed", type=int, default=45_000_000)
     p_ev.add_argument("--batch_size", type=int, default=512)
@@ -821,7 +852,9 @@ def main() -> None:
     p_ea.add_argument("--niche", required=True, choices=sorted(NICHES.keys()))
     p_ea.add_argument("--ckpt", default="ckpt/19a-evo-v3-bidir-500k-replay.pt")
     p_ea.add_argument("--genomes_json", default=None, help='{"name": [gene dicts], ...}')
-    p_ea.add_argument("--evolve_json", default=None, help="evaluate every generation's best genome")
+    p_ea.add_argument(
+        "--evolve_json", default=None, help="evaluate every generation's best genome (with the run's frozen genomes, if any)"
+    )
     p_ea.add_argument("--serial", action="store_true", help="--genomes_json genomes act in order")
     p_ea.add_argument("--max_steps", type=int, default=160)
     p_ea.add_argument("--n_test", type=int, default=128)

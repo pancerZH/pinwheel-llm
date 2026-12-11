@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import json
 import sys
 from dataclasses import replace
 from pathlib import Path
@@ -291,3 +292,25 @@ def test_patch_food_rules():
         any(rw.terrain[r + dr, c + dc] == evo.MUSHROOM for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)))
         for r, c in food
     )
+
+
+def test_frozen_genome_stages(tmp_path):
+    """Own genes act first, then frozen genomes newest first, each on the previous stage's output."""
+    view = np.full((9, 9), evo.EMPTY, dtype="<U1")
+    view[2, 2] = evo.FOOD
+    own = g23.Genome((g23.SensoryRewire(evo.FOOD, evo.MUSHROOM),))
+    newest = g23.Genome((g23.SensoryRewire(evo.BEETLE, evo.SPIKE),))
+    oldest = g23.Genome((g23.SensoryRewire(evo.MUSHROOM, evo.BEETLE),))
+    stages = g23.genome_stages([view], [own], [newest, oldest])
+    assert [s[1][0][2, 2] for s in stages] == [evo.MUSHROOM, evo.MUSHROOM, evo.BEETLE]
+    only = g23.genome_stages([view], [own])
+    assert len(only) == 1 and only[0][1][0][2, 2] == evo.MUSHROOM
+
+    run = {
+        "summary": {"best_val_genome": newest.to_list()},
+        "config": {"serial": False, "frozen": [{"genes": oldest.to_list(), "serial": False}]},
+    }
+    path = tmp_path / "e2.json"
+    path.write_text(json.dumps(run))
+    assert r23.frozen_chain(str(path)) == [newest, oldest]
+    assert r23.frozen_chain(None) == []
