@@ -90,9 +90,9 @@ class WorldRules:
     mushroom_lethal: bool = False
     mushroom_edible: bool = False
     target_mushrooms: int | None = None  # None = Epoch 0 random count
-    mushroom_swarm_lethal: int = 0  # 0 = off; >= 2 = lethal if >= 1 orthogonal adjacent '&'
+    mushroom_swarm_lethal: int = 0  # 0 = off; k >= 2 = lethal if its orthogonally connected '&' patch has >= k cells
     mushroom_single_edible: bool = False  # True: stepping onto an isolated lone '&' eats it
-    mushroom_cluster_prob: float = 0.0  # > 0: fraction of '&' seeded as orthogonal 2-3 clusters
+    mushroom_cluster_prob: float = 0.0  # > 0: fraction of '&' seeded as orthogonal clusters (2-3 cells; 2..k if k >= 3)
     wolf_chases: bool = False
     wolf_lethal: bool = False
     wolf_speed: int = 1
@@ -245,15 +245,31 @@ class World:
         return {b for b in bset if any((b[0] + dr, b[1] + dc) in bset for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)))}
 
     def _is_swarm_mushroom(self, r: int, c: int) -> bool:
-        """True if (r, c) is a mushroom with at least one orthogonal adjacent mushroom partner."""
+        """True if (r, c) lies in an orthogonally connected mushroom patch of >= k cells (k = mushroom_swarm_lethal, min 2)."""
         if self.terrain[r, c] != MUSHROOM:
             return False
+        k = max(2, self.rules.mushroom_swarm_lethal)
         h, w = self.height, self.width
-        for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
-            nr, nc = r + dr, c + dc
-            if 0 <= nr < h and 0 <= nc < w and self.terrain[nr, nc] == MUSHROOM:
-                return True
+        seen = {(r, c)}
+        stack = [(r, c)]
+        while stack:
+            pr, pc = stack.pop()
+            for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                nr, nc = pr + dr, pc + dc
+                if 0 <= nr < h and 0 <= nc < w and (nr, nc) not in seen and self.terrain[nr, nc] == MUSHROOM:
+                    seen.add((nr, nc))
+                    if len(seen) >= k:
+                        return True
+                    stack.append((nr, nc))
         return False
+
+    def _respawn_mushroom_cluster(self) -> None:
+        """Place a fresh isolated mushroom cluster of 2..k cells (k = mushroom_swarm_lethal >= 3)."""
+        occupied = {self.self_pos, *self.predators, *self.beetles, *self.wolves}
+        size = int(self.rng.integers(2, self.rules.mushroom_swarm_lethal + 1))
+        for _ in range(64):
+            if place_isolated_mushroom_cluster(self.terrain, self.rng, size, occupied):
+                return
 
     def _respawn_lone_mushroom(self) -> None:
         occupied = {self.self_pos, *self.predators, *self.beetles, *self.wolves}
@@ -405,7 +421,9 @@ class World:
             ate = True
             target_m = self.rules.target_mushrooms if self.rules.target_mushrooms is not None else self.rules.target_food
             if int((self.terrain == MUSHROOM).sum()) < target_m:
-                if self.rules.mushroom_single_edible and self.rules.mushroom_swarm_lethal > 0:
+                if self.rules.mushroom_single_edible and self.rules.mushroom_swarm_lethal >= 3:
+                    self._respawn_mushroom_cluster()
+                elif self.rules.mushroom_single_edible and self.rules.mushroom_swarm_lethal > 0:
                     self._respawn_lone_mushroom()
                 else:
                     self._respawn_symbol(MUSHROOM)
@@ -529,6 +547,48 @@ class World:
         return {"alive": True, "death_cause": None, "ate": ate, "bumped": bumped}
 
 
+def place_isolated_mushroom_cluster(
+    terrain: np.ndarray, rng: np.random.Generator, size: int, forbidden: set[tuple[int, int]]
+) -> list[tuple[int, int]]:
+    """Grow one orthogonally connected cluster of `size` mushrooms by a random walk on empty interior cells.
+
+    No cell of the cluster touches (8-neighborhood) any other mushroom, so clusters stay separate patches.
+    Returns the placed cells, or [] (terrain untouched) if this attempt failed.
+    """
+    s = terrain.shape[0]
+
+    def free(r: int, c: int, own: list[tuple[int, int]]) -> bool:
+        if not (1 <= r < s - 1 and 1 <= c < s - 1) or terrain[r, c] != EMPTY or (r, c) in forbidden:
+            return False
+        for dr in (-1, 0, 1):
+            for dc in (-1, 0, 1):
+                nr, nc = r + dr, c + dc
+                if (nr, nc) not in own and 0 <= nr < s and 0 <= nc < s and terrain[nr, nc] == MUSHROOM:
+                    return False
+        return True
+
+    r, c = int(rng.integers(2, s - 2)), int(rng.integers(2, s - 2))
+    if not free(r, c, []):
+        return []
+    cells = [(r, c)]
+    terrain[r, c] = MUSHROOM
+    while len(cells) < size:
+        options = [
+            (cr + dr, cc + dc)
+            for cr, cc in cells
+            for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1))
+            if (cr + dr, cc + dc) not in cells and free(cr + dr, cc + dc, cells)
+        ]
+        if not options:
+            for pr, pc in cells:
+                terrain[pr, pc] = EMPTY
+            return []
+        nr, nc = options[int(rng.integers(len(options)))]
+        terrain[nr, nc] = MUSHROOM
+        cells.append((nr, nc))
+    return cells
+
+
 def random_world(rng: np.random.Generator, rules: WorldRules = EPOCH0_RULES) -> World:
     """Create a rich, walkable random 2D sandbox world with walls, narrow passages, hazards, food, and creatures."""
     s = rules.map_size
@@ -588,7 +648,21 @@ def random_world(rng: np.random.Generator, rules: WorldRules = EPOCH0_RULES) -> 
     used |= spawn_safe
 
     scatter(SPIKE, int(rng.integers(max(4, round(8 * area_scale)), max(8, round(18 * area_scale)))), used)
-    if rules.target_mushrooms is None and rules.mushroom_cluster_prob <= 0.0:
+    if rules.mushroom_swarm_lethal >= 3:
+        # Isolated clusters of 2..k cells (only size-k patches are lethal), the rest isolated singles
+        n_mush = rules.target_mushrooms if rules.target_mushrooms is not None else 120
+        n_clust = int(round(n_mush * max(0.0, min(1.0, rules.mushroom_cluster_prob))))
+        mush_placed = 0
+        tries = 0
+        while mush_placed < n_clust and tries < max(1, n_mush) * 40:
+            tries += 1
+            size = int(rng.integers(2, rules.mushroom_swarm_lethal + 1))
+            mush_placed += len(place_isolated_mushroom_cluster(terrain, rng, size, spawn_safe))
+        tries = 0
+        while mush_placed < n_mush and tries < max(1, n_mush) * 40:
+            tries += 1
+            mush_placed += len(place_isolated_mushroom_cluster(terrain, rng, 1, {self_pos}))
+    elif rules.target_mushrooms is None and rules.mushroom_cluster_prob <= 0.0:
         scatter(MUSHROOM, int(rng.integers(max(4, round(8 * area_scale)), max(8, round(18 * area_scale)))), set([self_pos]))
     else:
         n_mush = rules.target_mushrooms if rules.target_mushrooms is not None else int(

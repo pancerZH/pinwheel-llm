@@ -12,6 +12,9 @@ zero world-copy rewind, zero death-cause inspection, zero task or symbol priors)
   3. ReflexGate(cue_a, radius_a, cue_b, radius_b, mode, bias)
      Context-conditioned action logit bias over the generic action delta space.
 
+Genes read the raw grid in parallel by default; a `serial` genome applies them in order instead,
+each gene reading the previous gene's output (reflexes read the final remapped grid).
+
 All symbols are discovered online from raw observations during an initial unmutated
 probe; mutations are blind random proposals filtered strictly by multi-generation
 two-stage tournament survival + foraging - metabolic gene cost.
@@ -107,6 +110,7 @@ Gene = Union[SensoryRewire, LateralGate, ReflexGate]
 @dataclass(frozen=True)
 class Genome:
     genes: tuple[Gene, ...] = ()
+    serial: bool = False
 
     def __len__(self) -> int:
         return len(self.genes)
@@ -115,7 +119,7 @@ class Genome:
         return [g.to_dict() for g in self.genes]
 
     @staticmethod
-    def from_list(items: Sequence[dict]) -> "Genome":
+    def from_list(items: Sequence[dict], serial: bool = False) -> "Genome":
         out: list[Gene] = []
         for item in items:
             kind = item["kind"]
@@ -144,11 +148,12 @@ class Genome:
                 )
             else:
                 raise ValueError(f"Unknown gene kind: {kind}")
-        return normalize_genome(Genome(tuple(out)))
+        return normalize_genome(Genome(tuple(out), serial))
 
 
 def normalize_genome(genome: Genome, max_genes: int = 6) -> Genome:
-    """Deduplicate identical genes and keep canonical order (rewire -> lateral -> reflex)."""
+    """Deduplicate identical genes; parallel genomes get canonical order (rewire -> lateral -> reflex),
+    serial genomes keep their order (it is part of the phenotype)."""
     seen: set[Gene] = set()
     order_rank = {SensoryRewire: 0, LateralGate: 1, ReflexGate: 2}
     uniq: list[Gene] = []
@@ -156,12 +161,19 @@ def normalize_genome(genome: Genome, max_genes: int = 6) -> Genome:
         if g not in seen:
             seen.add(g)
             uniq.append(g)
-    uniq.sort(key=lambda g: (order_rank[type(g)], repr(g)))
-    return Genome(tuple(uniq[:max_genes]))
+    if not genome.serial:
+        uniq.sort(key=lambda g: (order_rank[type(g)], repr(g)))
+    return Genome(tuple(uniq[:max_genes]), genome.serial)
 
 
-def apply_sensory_genes(view: np.ndarray, genes: Sequence[Gene]) -> np.ndarray:
-    """Apply SensoryRewire and LateralGate in parallel on the raw 2D grid."""
+def apply_sensory_genes(view: np.ndarray, genes: Sequence[Gene], serial: bool = False) -> np.ndarray:
+    """Apply SensoryRewire and LateralGate in parallel on the raw 2D grid, or in order if `serial`."""
+    if serial:
+        out = view
+        for g in genes:
+            if isinstance(g, (SensoryRewire, LateralGate)):
+                out = apply_sensory_genes(out, (g,))
+        return out
     has_sensory = any(isinstance(g, (SensoryRewire, LateralGate)) for g in genes)
     if not has_sensory:
         return view
@@ -345,7 +357,7 @@ def forward_genome_logits(
 ) -> torch.Tensor:
     """Batched forward pass returning (N, len(ACTIONS)) float32 logits with sensory+reflex genes applied."""
     n = len(views)
-    mapped_views = [apply_sensory_genes(views[i], genomes[i].genes) for i in range(n)]
+    mapped_views = [apply_sensory_genes(views[i], genomes[i].genes, genomes[i].serial) for i in range(n)]
     x = encoder.encode_batch(mapped_views, headings)
     out_chunks = []
     use_amp = device.startswith("cuda") and next(model.parameters()).dtype == torch.float32
@@ -358,10 +370,10 @@ def forward_genome_logits(
             lo = model(xb, last=True)[:, 0, :][:, act_t].float()
         out_chunks.append(lo.cpu())
     logits = torch.cat(out_chunks, dim=0)
-    # Add reflex biases computed on raw observations
+    # Add reflex biases computed on raw observations (on the remapped grid for serial genomes)
     for i in range(n):
         if any(isinstance(g, ReflexGate) for g in genomes[i].genes):
-            b = compute_reflex_bias(views[i], genomes[i].genes)
+            b = compute_reflex_bias(mapped_views[i] if genomes[i].serial else views[i], genomes[i].genes)
             logits[i] += torch.from_numpy(b)
     return logits
 
@@ -684,12 +696,16 @@ def mutate_genome(
     coopt = _genome_active_symbols(genome)
     if not genes:
         genes.append(random_gene(rng, symbols, primitives, coopt, target_symbols=target_symbols))
-        return normalize_genome(Genome(tuple(genes)), max_genes=max_genes)
+        return normalize_genome(Genome(tuple(genes), genome.serial), max_genes=max_genes)
 
     r = float(rng.random())
     if r < 0.35 and len(genes) < max_genes:
-        # Add a new blind random gene
-        genes.append(random_gene(rng, symbols, primitives, coopt, target_symbols=target_symbols))
+        # Add a new blind random gene (at a random position when order matters)
+        new_gene = random_gene(rng, symbols, primitives, coopt, target_symbols=target_symbols)
+        if genome.serial:
+            genes.insert(int(rng.integers(len(genes) + 1)), new_gene)
+        else:
+            genes.append(new_gene)
     elif r < 0.52:
         # Delete a random gene (allows pruning useless mutations under metabolic pressure)
         del genes[int(rng.integers(len(genes)))]
@@ -701,7 +717,7 @@ def mutate_genome(
         # Replace one gene with a fresh random gene
         idx = int(rng.integers(len(genes)))
         genes[idx] = random_gene(rng, symbols, primitives, coopt, target_symbols=target_symbols)
-    return normalize_genome(Genome(tuple(genes)), max_genes=max_genes)
+    return normalize_genome(Genome(tuple(genes), genome.serial), max_genes=max_genes)
 
 
 def crossover_genomes(
@@ -713,14 +729,14 @@ def crossover_genomes(
     """Uniform gene-set recombination of two parents."""
     pool = list(dict.fromkeys(parent_a.genes + parent_b.genes))
     if not pool:
-        return Genome()
+        return Genome(serial=parent_a.serial)
     kept = [g for g in pool if rng.random() < 0.5]
     if not kept:
         kept = [_pick(rng, pool)]
     if len(kept) > max_genes:
         idx = rng.choice(len(kept), size=max_genes, replace=False)
         kept = [kept[int(i)] for i in idx]
-    return normalize_genome(Genome(tuple(kept)), max_genes=max_genes)
+    return normalize_genome(Genome(tuple(kept), parent_a.serial), max_genes=max_genes)
 
 
 # ---------------------------------------------------------------------------
@@ -749,6 +765,7 @@ def evolve_blind(
     batch_size: int = 512,
     device: str = "cuda",
     verbose: bool = True,
+    serial: bool = False,
 ) -> dict:
     """Run blind multi-generation developmental evolution with zero task priors.
 
@@ -773,14 +790,15 @@ def evolve_blind(
         )
 
     # 2. Initialize generation 0: unmutated base + blind 1-2 gene random variants
-    population: list[Genome] = [Genome()]
-    seen_init: set[Genome] = {Genome()}
+    empty = Genome(serial=serial)
+    population: list[Genome] = [empty]
+    seen_init: set[Genome] = {empty}
     tries = 0
     while len(population) < pop_size and tries < pop_size * 20:
         tries += 1
         n_g = 1 if (max_genes == 1 or rng.random() < 0.7) else min(2, max_genes)
         g = normalize_genome(
-            Genome(tuple(random_gene(rng, symbols, primitives, target_symbols=target_symbols) for _ in range(n_g))),
+            Genome(tuple(random_gene(rng, symbols, primitives, target_symbols=target_symbols) for _ in range(n_g)), serial),
             max_genes=max_genes,
         )
         if g not in seen_init:
@@ -788,11 +806,11 @@ def evolve_blind(
             population.append(g)
     while len(population) < pop_size:
         population.append(
-            mutate_genome(Genome(), rng, symbols, primitives, max_genes=max_genes, target_symbols=target_symbols)
+            mutate_genome(empty, rng, symbols, primitives, max_genes=max_genes, target_symbols=target_symbols)
         )
 
     history: list[dict] = []
-    best_overall_genome = Genome()
+    best_overall_genome = empty
     best_overall_fit = -1e9
     best_overall_metrics: dict = {}
 
@@ -903,7 +921,7 @@ def evolve_blind(
         n_immigrants = max(4, pop_size // 10)
         for _ in range(n_immigrants):
             imm = normalize_genome(
-                Genome((random_gene(rng, symbols, primitives, target_symbols=target_symbols),)),
+                Genome((random_gene(rng, symbols, primitives, target_symbols=target_symbols),), serial),
                 max_genes=max_genes,
             )
             if imm not in seen_next and len(next_pop) < pop_size:
@@ -957,6 +975,7 @@ def evolve_blind(
         "evo_seed": evo_seed,
         "symbols": symbols,
         "primitives": list(primitives),
+        "serial": serial,
         "champion_genome": champ_genome.to_list(),
         "champion_val48": champ_val,
         "history": history,

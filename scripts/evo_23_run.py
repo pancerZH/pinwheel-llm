@@ -77,6 +77,20 @@ NICHES: dict[str, evo.WorldRules] = {
         mushroom_single_edible=True,
         mushroom_cluster_prob=0.5,
     ),
+    # Depth test: isolated mushroom patches of 2 or 3 cells (no lone '&' at start, no '*', no 'B');
+    # 2-cell patches (and singles left after eating) are edible, 3-cell patches are lethal.
+    # No 'W': wandering wolves standing on a patch cell hide it from view.
+    "triple_mushroom": replace(
+        evo.EPOCH0_RULES,
+        target_food=0,
+        food_edible=False,
+        num_beetles=0,
+        num_wolves=0,
+        target_mushrooms=120,
+        mushroom_swarm_lethal=3,
+        mushroom_single_edible=True,
+        mushroom_cluster_prob=1.0,
+    ),
 }
 
 
@@ -172,8 +186,9 @@ def cmd_evolve(args) -> None:
             batch_size=args.batch_size,
             device=args.device,
             verbose=True,
+            serial=args.serial,
         )
-        champ = g23.Genome.from_list(evo_res["champion_genome"])
+        champ = g23.Genome.from_list(evo_res["champion_genome"], serial=args.serial)
         test_m = blind_eval(
             model,
             encoder,
@@ -210,6 +225,7 @@ def cmd_evolve(args) -> None:
             "verify_eps": args.verify_eps,
             "elite_k": args.elite_k,
             "max_genes": args.max_genes,
+            "serial": args.serial,
             "gene_cost": args.gene_cost,
             "max_steps": args.max_steps,
             "temp": args.temp,
@@ -352,11 +368,13 @@ def cmd_consolidate(args) -> None:
     if args.evolve_json:
         ev = json.loads(Path(args.evolve_json).read_text(encoding="utf-8"))
         genome_list = ev["summary"]["best_val_genome"]
+        serial = bool(ev["config"].get("serial", False))
     elif args.genome_json:
         genome_list = json.loads(args.genome_json)
+        serial = False
     else:
         raise ValueError("Provide either --evolve_json or --genome_json")
-    teacher_genome = g23.Genome.from_list(genome_list)
+    teacher_genome = g23.Genome.from_list(genome_list, serial=serial)
 
     # Student starts as an exact zero-gene copy of the base model (same 50M parameter count)
     student = GPT(GPTConfig(**base_cfg)).to(args.device)
@@ -665,12 +683,14 @@ def cmd_eval(args) -> None:
     named: list[tuple[str, g23.Genome]] = []
     if args.genomes_json:
         for name, items in json.loads(args.genomes_json).items():
-            named.append((name, g23.Genome.from_list(items)))
+            named.append((name, g23.Genome.from_list(items, serial=args.serial)))
     if args.evolve_json:
         ev = json.loads(Path(args.evolve_json).read_text(encoding="utf-8"))
+        ev_serial = bool(ev["config"].get("serial", False))
         for run in ev["runs"]:
             for row in run["history"]:
-                named.append((f"seed{run['evo_seed']}/gen{row['gen']:02d}", g23.Genome.from_list(row["best_genome"])))
+                g = g23.Genome.from_list(row["best_genome"], serial=ev_serial)
+                named.append((f"seed{run['evo_seed']}/gen{row['gen']:02d}", g))
     if not named:
         raise ValueError("Provide --genomes_json and/or --evolve_json")
 
@@ -729,6 +749,7 @@ def main() -> None:
     p_ev.add_argument("--max_steps", type=int, default=160)
     p_ev.add_argument("--temp", type=float, default=0.5)
     p_ev.add_argument("--primitives", default="rewire,lateral,reflex")
+    p_ev.add_argument("--serial", action="store_true", help="genes act in order, each reading the previous output")
     p_ev.add_argument("--n_test", type=int, default=128)
     p_ev.add_argument("--test_seed", type=int, default=45_000_000)
     p_ev.add_argument("--batch_size", type=int, default=512)
@@ -777,6 +798,7 @@ def main() -> None:
     p_ea.add_argument("--ckpt", default="ckpt/19a-evo-v3-bidir-500k-replay.pt")
     p_ea.add_argument("--genomes_json", default=None, help='{"name": [gene dicts], ...}')
     p_ea.add_argument("--evolve_json", default=None, help="evaluate every generation's best genome")
+    p_ea.add_argument("--serial", action="store_true", help="--genomes_json genomes act in order")
     p_ea.add_argument("--max_steps", type=int, default=160)
     p_ea.add_argument("--n_test", type=int, default=128)
     p_ea.add_argument("--test_seed", type=int, default=45_000_000)

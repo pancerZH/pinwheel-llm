@@ -48,6 +48,7 @@ def test_ast_guard_evo23_genome_zero_priors():
         "swarm_forage",
         "fast_wolf",
         "swarm_mushroom",
+        "triple_mushroom",
         "wolf_awakens",
         "beetle_swarm",
     )
@@ -189,3 +190,70 @@ def test_swarm_mushroom_physics():
     # Default Epoch-0 rules remain completely untouched
     w0 = evo.random_world(np.random.default_rng(42), replace(evo.EPOCH0_RULES))
     assert w0.alive is True
+
+
+def test_triple_mushroom_patch_lethality():
+    rules = r23.NICHES["triple_mushroom"]
+    terrain = np.full((12, 12), evo.EMPTY, dtype="<U1")
+    terrain[0, :] = terrain[-1, :] = terrain[:, 0] = terrain[:, -1] = evo.WALL
+    terrain[5, 6] = terrain[5, 7] = evo.MUSHROOM  # 2-cell patch to the right: edible
+    terrain[5, 4] = terrain[5, 3] = terrain[5, 2] = evo.MUSHROOM  # 3-cell straight patch to the left: lethal
+
+    w_eat = evo.World(terrain=terrain.copy(), self_pos=(5, 5), rules=rules, energy=50)
+    info = w_eat.step("R")
+    assert info["alive"] is True and info["ate"] is True
+    info = w_eat.step("R")  # the partner is now a lone single: still edible
+    assert info["alive"] is True and info["ate"] is True
+
+    w_die = evo.World(terrain=terrain.copy(), self_pos=(5, 5), rules=rules, energy=50)
+    info2 = w_die.step("L")  # end cell of the 3-cell patch
+    assert info2["alive"] is False and info2["death_cause"] == "mushroom_swarm"
+
+    # k = 2 keeps the old meaning: any orthogonal partner is lethal
+    w_k2 = evo.World(terrain=terrain.copy(), self_pos=(5, 5), rules=r23.NICHES["swarm_mushroom"], energy=50)
+    assert w_k2.step("R")["alive"] is False
+
+
+def test_triple_mushroom_world_patches():
+    rules = r23.NICHES["triple_mushroom"]
+    rw = evo.random_world(np.random.default_rng(7), rules)
+    m = rw.terrain == evo.MUSHROOM
+    seen = np.zeros_like(m)
+    sizes = []
+    for r, c in zip(*np.nonzero(m)):
+        if seen[r, c]:
+            continue
+        stack, comp = [(r, c)], 0
+        seen[r, c] = True
+        while stack:
+            pr, pc = stack.pop()
+            comp += 1
+            for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                nr, nc = pr + dr, pc + dc
+                if m[nr, nc] and not seen[nr, nc]:
+                    seen[nr, nc] = True
+                    stack.append((nr, nc))
+        sizes.append(comp)
+    assert set(sizes) == {2, 3}, sorted(set(sizes))
+    assert sum(sizes) >= 100
+
+
+def test_serial_genome_composes_genes():
+    view = np.full((evo.VIEW_SIZE, evo.VIEW_SIZE), evo.EMPTY, dtype="<U1")
+    view[2, 2] = evo.MUSHROOM
+    genes = (
+        g23.SensoryRewire(src=evo.MUSHROOM, dst=evo.BEETLE),
+        g23.SensoryRewire(src=evo.BEETLE, dst=evo.WALL),
+    )
+    par = g23.apply_sensory_genes(view, genes)
+    ser = g23.apply_sensory_genes(view, genes, serial=True)
+    assert par[2, 2] == evo.BEETLE  # parallel: the second gene only sees the raw grid
+    assert ser[2, 2] == evo.WALL  # serial: the second gene reads the first gene's output
+
+    rng = np.random.default_rng(3)
+    syms = [evo.MUSHROOM, evo.BEETLE, evo.WALL, evo.FOOD]
+    g = g23.Genome(serial=True)
+    for _ in range(30):
+        g = g23.mutate_genome(g, rng, syms, max_genes=6)
+        assert g.serial
+        assert g23.Genome.from_list(g.to_list(), serial=True) == g
