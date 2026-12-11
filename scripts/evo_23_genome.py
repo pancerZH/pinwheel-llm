@@ -88,9 +88,13 @@ class LateralGate:
     nbhd: str
     match_dst: str | None
     miss_dst: str | None
+    min_count: int = 1
 
     def to_dict(self) -> dict:
-        return {"kind": "lateral", **asdict(self)}
+        d = {"kind": "lateral", **asdict(self)}
+        if self.min_count == 1:
+            d.pop("min_count", None)
+        return d
 
 
 @dataclass(frozen=True)
@@ -135,6 +139,7 @@ class Genome:
                         nbhd=item["nbhd"],
                         match_dst=item["match_dst"],
                         miss_dst=item["miss_dst"],
+                        min_count=int(item.get("min_count", 1)),
                     )
                 )
             elif kind == "reflex":
@@ -193,18 +198,19 @@ def apply_sensory_genes(view: np.ndarray, genes: Sequence[Gene], serial: bool = 
         if not src_mask.any():
             continue
         nbr_mask = view == g.nbr
-        has_nbr = np.zeros((h, w), dtype=bool)
+        nbr_cnt = np.zeros((h, w), dtype=np.int8)
         if nbr_mask.any():
             for dr, dc in NBHD_OFFSETS[g.nbhd]:
                 r0 = max(0, -dr)
                 r1 = min(h, h - dr)
                 c0 = max(0, -dc)
                 c1 = min(w, w - dc)
-                has_nbr[r0:r1, c0:c1] |= nbr_mask[r0 + dr : r1 + dr, c0 + dc : c1 + dc]
+                nbr_cnt[r0:r1, c0:c1] += nbr_mask[r0 + dr : r1 + dr, c0 + dc : c1 + dc]
+        matched = nbr_cnt >= g.min_count
         if g.match_dst is not None:
-            out[src_mask & has_nbr] = g.match_dst
+            out[src_mask & matched] = g.match_dst
         if g.miss_dst is not None:
-            out[src_mask & (~has_nbr)] = g.miss_dst
+            out[src_mask & (~matched)] = g.miss_dst
     return out
 
 
@@ -573,17 +579,39 @@ def _genome_active_symbols(genome: Genome) -> list[str]:
     return sorted(set(syms))
 
 
+def _genome_written_symbols(genome: Genome) -> list[str]:
+    """Symbols produced by existing sensory genes (available for downstream serial reads)."""
+    syms: list[str] = []
+    for g in genome.genes:
+        if isinstance(g, SensoryRewire):
+            syms.append(g.dst)
+        elif isinstance(g, LateralGate):
+            if g.match_dst is not None:
+                syms.append(g.match_dst)
+            if g.miss_dst is not None:
+                syms.append(g.miss_dst)
+    return sorted(set(syms))
+
+
+def _sample_min_count(rng: np.random.Generator, nbhd: str, max_threshold: int) -> int:
+    hi = min(max(1, max_threshold), len(NBHD_OFFSETS[nbhd]))
+    if hi <= 1:
+        return 1
+    return int(rng.integers(1, hi + 1))
+
+
 def random_gene(
     rng: np.random.Generator,
     symbols: Sequence[str],
     primitives: Sequence[str] = ALL_PRIMITIVES,
     coopt_symbols: Sequence[str] = (),
     target_symbols: Sequence[str] | None = None,
+    max_threshold: int = 1,
 ) -> Gene:
     """Sample a blind random developmental gene from the allowed primitive set.
 
-    `symbols` are stimuli observed in the current world; `target_symbols` are all internal
-    concept tokens known to the organism's brain (defaults to `symbols`).
+    `symbols` are stimuli observed in the current world (plus any upstream serial markers);
+    `target_symbols` are all internal concept tokens known to the organism's brain.
     """
     targets = symbols if target_symbols is None else target_symbols
     kind = str(_pick(rng, primitives))
@@ -603,6 +631,7 @@ def random_gene(
         else:
             nbr = str(_pick(rng, [s for s in symbols if s != src]))
         nbhd = _random_nbhd(rng)
+        min_count = _sample_min_count(rng, nbhd, max_threshold)
         others = [s for s in targets if s != src]
         # Randomly choose whether match, miss, or both remap
         branch = int(rng.integers(3))
@@ -615,7 +644,9 @@ def random_gene(
         else:
             match_dst = str(_pick(rng, others))
             miss_dst = str(_pick(rng, [s for s in others if s != match_dst])) if len(others) > 1 else None
-        return LateralGate(src=src, nbr=nbr, nbhd=nbhd, match_dst=match_dst, miss_dst=miss_dst)
+        return LateralGate(
+            src=src, nbr=nbr, nbhd=nbhd, match_dst=match_dst, miss_dst=miss_dst, min_count=min_count
+        )
 
     if kind == "reflex":
         # Co-option: 50% chance to build a reflex around a symbol already sensitized in the genome
@@ -651,6 +682,7 @@ def mutate_single_gene(
     symbols: Sequence[str],
     primitives: Sequence[str],
     target_symbols: Sequence[str] | None = None,
+    max_threshold: int = 1,
 ) -> Gene:
     """Point-mutate one attribute of an existing gene (or specialize rewire -> lateral)."""
     targets = symbols if target_symbols is None else target_symbols
@@ -659,11 +691,16 @@ def mutate_single_gene(
         if "lateral" in primitives and rng.random() < 0.35:
             nbr = gene.src if rng.random() < 0.5 else str(_pick(rng, [s for s in symbols if s != gene.src]))
             nbhd = _random_nbhd(rng)
+            min_count = _sample_min_count(rng, nbhd, max_threshold)
             others = [s for s in targets if s != gene.src and s != gene.dst]
             alt = str(_pick(rng, others)) if others else None
             if rng.random() < 0.5:
-                return LateralGate(src=gene.src, nbr=nbr, nbhd=nbhd, match_dst=alt, miss_dst=gene.dst)
-            return LateralGate(src=gene.src, nbr=nbr, nbhd=nbhd, match_dst=gene.dst, miss_dst=alt)
+                return LateralGate(
+                    src=gene.src, nbr=nbr, nbhd=nbhd, match_dst=alt, miss_dst=gene.dst, min_count=min_count
+                )
+            return LateralGate(
+                src=gene.src, nbr=nbr, nbhd=nbhd, match_dst=gene.dst, miss_dst=alt, min_count=min_count
+            )
         if rng.random() < 0.5:
             dst = str(_pick(rng, [s for s in targets if s != gene.src]))
             return SensoryRewire(src=gene.src, dst=dst)
@@ -671,23 +708,29 @@ def mutate_single_gene(
         return SensoryRewire(src=src, dst=gene.dst)
 
     if isinstance(gene, LateralGate):
-        field_id = int(rng.integers(5))
+        n_fields = 6 if max_threshold > 1 else 5
+        field_id = int(rng.integers(n_fields))
         others_obs = [s for s in symbols if s != gene.src]
         others_tgt = [s for s in targets if s != gene.src]
         if field_id == 0:
             nbr = gene.src if rng.random() < 0.5 else str(_pick(rng, others_obs))
-            return LateralGate(gene.src, nbr, gene.nbhd, gene.match_dst, gene.miss_dst)
+            return LateralGate(gene.src, nbr, gene.nbhd, gene.match_dst, gene.miss_dst, gene.min_count)
         if field_id == 1:
-            return LateralGate(gene.src, gene.nbr, _random_nbhd(rng), gene.match_dst, gene.miss_dst)
+            nbhd = _random_nbhd(rng)
+            mc = min(gene.min_count, len(NBHD_OFFSETS[nbhd]))
+            return LateralGate(gene.src, gene.nbr, nbhd, gene.match_dst, gene.miss_dst, mc)
         if field_id == 2:
             cands = [None] + others_tgt if gene.miss_dst is not None else others_tgt
-            return LateralGate(gene.src, gene.nbr, gene.nbhd, _pick(rng, cands), gene.miss_dst)
+            return LateralGate(gene.src, gene.nbr, gene.nbhd, _pick(rng, cands), gene.miss_dst, gene.min_count)
         if field_id == 3:
             cands = [None] + others_tgt if gene.match_dst is not None else others_tgt
-            return LateralGate(gene.src, gene.nbr, gene.nbhd, gene.match_dst, _pick(rng, cands))
+            return LateralGate(gene.src, gene.nbr, gene.nbhd, gene.match_dst, _pick(rng, cands), gene.min_count)
+        if field_id == 5:
+            mc = _sample_min_count(rng, gene.nbhd, max_threshold)
+            return LateralGate(gene.src, gene.nbr, gene.nbhd, gene.match_dst, gene.miss_dst, mc)
         src = str(_pick(rng, symbols))
         nbr = src if gene.nbr == gene.src else gene.nbr
-        return LateralGate(src, nbr, gene.nbhd, gene.match_dst, gene.miss_dst)
+        return LateralGate(src, nbr, gene.nbhd, gene.match_dst, gene.miss_dst, gene.min_count)
 
     if isinstance(gene, ReflexGate):
         field_id = int(rng.integers(6))
@@ -718,18 +761,27 @@ def mutate_genome(
     primitives: Sequence[str] = ALL_PRIMITIVES,
     max_genes: int = 6,
     target_symbols: Sequence[str] | None = None,
+    max_threshold: int = 1,
 ) -> Genome:
     """Blindly mutate a genome by adding, deleting, point-mutating, or replacing a gene."""
     genes = list(genome.genes)
     coopt = _genome_active_symbols(genome)
+    # In serial genomes, symbols written by upstream genes become readable by downstream genes
+    read_syms = sorted(set(symbols) | set(_genome_written_symbols(genome))) if genome.serial else symbols
     if not genes:
-        genes.append(random_gene(rng, symbols, primitives, coopt, target_symbols=target_symbols))
+        genes.append(
+            random_gene(
+                rng, read_syms, primitives, coopt, target_symbols=target_symbols, max_threshold=max_threshold
+            )
+        )
         return normalize_genome(Genome(tuple(genes), genome.serial), max_genes=max_genes)
 
     r = float(rng.random())
     if r < 0.35 and len(genes) < max_genes:
         # Add a new blind random gene (at a random position when order matters)
-        new_gene = random_gene(rng, symbols, primitives, coopt, target_symbols=target_symbols)
+        new_gene = random_gene(
+            rng, read_syms, primitives, coopt, target_symbols=target_symbols, max_threshold=max_threshold
+        )
         if genome.serial:
             genes.insert(int(rng.integers(len(genes) + 1)), new_gene)
         else:
@@ -740,11 +792,15 @@ def mutate_genome(
     elif r < 0.85:
         # Point-mutate one existing gene
         idx = int(rng.integers(len(genes)))
-        genes[idx] = mutate_single_gene(genes[idx], rng, symbols, primitives, target_symbols=target_symbols)
+        genes[idx] = mutate_single_gene(
+            genes[idx], rng, read_syms, primitives, target_symbols=target_symbols, max_threshold=max_threshold
+        )
     else:
         # Replace one gene with a fresh random gene
         idx = int(rng.integers(len(genes)))
-        genes[idx] = random_gene(rng, symbols, primitives, coopt, target_symbols=target_symbols)
+        genes[idx] = random_gene(
+            rng, read_syms, primitives, coopt, target_symbols=target_symbols, max_threshold=max_threshold
+        )
     return normalize_genome(Genome(tuple(genes), genome.serial), max_genes=max_genes)
 
 
@@ -795,6 +851,7 @@ def evolve_blind(
     verbose: bool = True,
     serial: bool = False,
     frozen: Sequence[Genome] = (),
+    max_threshold: int = 1,
 ) -> dict:
     """Run blind multi-generation developmental evolution with zero task priors.
 
@@ -828,7 +885,15 @@ def evolve_blind(
         tries += 1
         n_g = 1 if (max_genes == 1 or rng.random() < 0.7) else min(2, max_genes)
         g = normalize_genome(
-            Genome(tuple(random_gene(rng, symbols, primitives, target_symbols=target_symbols) for _ in range(n_g)), serial),
+            Genome(
+                tuple(
+                    random_gene(
+                        rng, symbols, primitives, target_symbols=target_symbols, max_threshold=max_threshold
+                    )
+                    for _ in range(n_g)
+                ),
+                serial,
+            ),
             max_genes=max_genes,
         )
         if g not in seen_init:
@@ -836,7 +901,15 @@ def evolve_blind(
             population.append(g)
     while len(population) < pop_size:
         population.append(
-            mutate_genome(empty, rng, symbols, primitives, max_genes=max_genes, target_symbols=target_symbols)
+            mutate_genome(
+                empty,
+                rng,
+                symbols,
+                primitives,
+                max_genes=max_genes,
+                target_symbols=target_symbols,
+                max_threshold=max_threshold,
+            )
         )
 
     history: list[dict] = []
@@ -953,7 +1026,14 @@ def evolve_blind(
         n_immigrants = max(4, pop_size // 10)
         for _ in range(n_immigrants):
             imm = normalize_genome(
-                Genome((random_gene(rng, symbols, primitives, target_symbols=target_symbols),), serial),
+                Genome(
+                    (
+                        random_gene(
+                            rng, symbols, primitives, target_symbols=target_symbols, max_threshold=max_threshold
+                        ),
+                    ),
+                    serial,
+                ),
                 max_genes=max_genes,
             )
             if imm not in seen_next and len(next_pop) < pop_size:
@@ -967,11 +1047,23 @@ def evolve_blind(
                 child = crossover_genomes(pick_parent(), pick_parent(), rng, max_genes=max_genes)
                 if rng.random() < 0.65:
                     child = mutate_genome(
-                        child, rng, symbols, primitives, max_genes=max_genes, target_symbols=target_symbols
+                        child,
+                        rng,
+                        symbols,
+                        primitives,
+                        max_genes=max_genes,
+                        target_symbols=target_symbols,
+                        max_threshold=max_threshold,
                     )
             else:
                 child = mutate_genome(
-                    pick_parent(), rng, symbols, primitives, max_genes=max_genes, target_symbols=target_symbols
+                    pick_parent(),
+                    rng,
+                    symbols,
+                    primitives,
+                    max_genes=max_genes,
+                    target_symbols=target_symbols,
+                    max_threshold=max_threshold,
                 )
             if child not in seen_next:
                 seen_next.add(child)
@@ -979,7 +1071,13 @@ def evolve_blind(
         while len(next_pop) < pop_size:
             next_pop.append(
                 mutate_genome(
-                    pick_parent(), rng, symbols, primitives, max_genes=max_genes, target_symbols=target_symbols
+                    pick_parent(),
+                    rng,
+                    symbols,
+                    primitives,
+                    max_genes=max_genes,
+                    target_symbols=target_symbols,
+                    max_threshold=max_threshold,
                 )
             )
         population = next_pop
@@ -1022,22 +1120,53 @@ def fission_offspring(
     rng: np.random.Generator,
     mutate: Callable[[Genome], Genome],
     mut_rate: float,
+    fission_power: float = 1.0,
+    lineage: dict[Genome, tuple[int, Genome | None]] | None = None,
+    gen: int = 0,
 ) -> list[Genome]:
-    """Asexual fission: draw the next generation (same size) in proportion to fitness;
+    """Asexual fission: draw the next generation (same size) in proportion to fitness**fission_power;
     each daughter is an exact copy of its mother unless mutated (probability mut_rate)."""
-    w = np.clip(np.asarray(fitness, dtype=np.float64), 1e-6, None)
+    w = np.clip(np.asarray(fitness, dtype=np.float64), 1e-6, None) ** fission_power
     mothers = rng.choice(len(population), size=len(population), p=w / w.sum())
-    return [mutate(population[i]) if rng.random() < mut_rate else population[i] for i in mothers]
+    daughters: list[Genome] = []
+    for i in mothers:
+        mom = population[int(i)]
+        if rng.random() < mut_rate:
+            child = mutate(mom)
+            if lineage is not None and child != mom and child not in lineage:
+                lineage[child] = (gen, mom)
+            daughters.append(child)
+        else:
+            daughters.append(mom)
+    return daughters
 
 
-def abundance_ranking(population: Sequence[Genome], fitness: Sequence[float]) -> list[tuple[Genome, float, int]]:
-    """Genotypes ranked by expected share of the next generation (summed fitness of their copies)."""
+def abundance_ranking(
+    population: Sequence[Genome],
+    fitness: Sequence[float],
+    fission_power: float = 1.0,
+) -> list[tuple[Genome, float, int]]:
+    """Genotypes ranked by expected share of the next generation (summed fitness**fission_power of their copies)."""
     total: dict[Genome, float] = {}
     copies: dict[Genome, int] = {}
     for g, f in zip(population, fitness):
-        total[g] = total.get(g, 0.0) + max(float(f), 1e-6)
+        total[g] = total.get(g, 0.0) + max(float(f), 1e-6) ** fission_power
         copies[g] = copies.get(g, 0) + 1
     return sorted(((g, t, copies[g]) for g, t in total.items()), key=lambda x: x[1], reverse=True)
+
+
+def _trace_lineage(champ: Genome, lineage: dict[Genome, tuple[int, Genome | None]]) -> list[dict]:
+    """Reconstruct ancestral chain from founder -> champion (newest last)."""
+    chain: list[dict] = []
+    cur: Genome | None = champ
+    seen: set[Genome] = set()
+    while cur is not None and cur not in seen:
+        seen.add(cur)
+        first_gen, parent = lineage.get(cur, (0, None))
+        chain.append({"first_gen": first_gen, "n_genes": len(cur), "genome": cur.to_list()})
+        cur = parent
+    chain.reverse()
+    return chain
 
 
 def evolve_fission(
@@ -1049,6 +1178,7 @@ def evolve_fission(
     pop_size: int = 1024,
     generations: int = 18,
     mut_rate: float = 0.2,
+    fission_power: float = 1.0,
     max_genes: int = 6,
     gene_cost: float = 0.015,
     max_steps: int = 160,
@@ -1060,9 +1190,10 @@ def evolve_fission(
     verbose: bool = True,
     serial: bool = False,
     frozen: Sequence[Genome] = (),
+    max_threshold: int = 1,
 ) -> dict:
     """Asexual-fission evolution: a founder population of unmutated organisms; every individual
-    lives one episode in its own fresh world, then divides in proportion to its fitness.
+    lives one episode in its own fresh world, then divides in proportion to fitness**fission_power.
     The champion is the genotype with the largest expected share of the next generation,
     so it is judged by all its copies' lives rather than by a best-of-many pick."""
     t0 = time.time()
@@ -1076,15 +1207,34 @@ def evolve_fission(
     if verbose:
         print(
             f"[evo23 fission seed={evo_seed}] observed {len(symbols)} stimuli={symbols} | "
-            f"brain concepts={len(target_symbols)} | primitives={primitives}",
+            f"brain concepts={len(target_symbols)} | primitives={primitives} | "
+            f"power={fission_power} max_thr={max_threshold} gene_cost={gene_cost}",
             flush=True,
         )
 
     def mutate(g: Genome) -> Genome:
-        return mutate_genome(g, rng, symbols, primitives, max_genes=max_genes, target_symbols=target_symbols)
+        return mutate_genome(
+            g,
+            rng,
+            symbols,
+            primitives,
+            max_genes=max_genes,
+            target_symbols=target_symbols,
+            max_threshold=max_threshold,
+        )
 
     founder = Genome(serial=serial)
-    population = [mutate(founder) if rng.random() < mut_rate else founder for _ in range(pop_size)]
+    lineage: dict[Genome, tuple[int, Genome | None]] = {founder: (0, None)}
+    population: list[Genome] = []
+    for _ in range(pop_size):
+        if rng.random() < mut_rate:
+            child = mutate(founder)
+            if child != founder and child not in lineage:
+                lineage[child] = (0, founder)
+            population.append(child)
+        else:
+            population.append(founder)
+
     history: list[dict] = []
     for gen in range(generations):
         gen_t0 = time.time()
@@ -1095,7 +1245,7 @@ def evolve_fission(
             frozen=frozen, shared_seeds=False,
         )
         fitness = [m["fitness"] for m in res]
-        ranking = abundance_ranking(population, fitness)
+        ranking = abundance_ranking(population, fitness, fission_power=fission_power)
         champ, _, n_copies = ranking[0]
         mine = [m for g, m in zip(population, res) if g == champ]
         champ_m = {
@@ -1120,15 +1270,27 @@ def evolve_fission(
                 flush=True,
             )
         if gen < generations - 1:
-            population = fission_offspring(population, fitness, rng, mutate, mut_rate)
+            population = fission_offspring(
+                population,
+                fitness,
+                rng,
+                mutate,
+                mut_rate,
+                fission_power=fission_power,
+                lineage=lineage,
+                gen=gen + 1,
+            )
     return {
         "evo_seed": evo_seed,
         "symbols": symbols,
         "primitives": list(primitives),
         "serial": serial,
         "selection": "fission",
+        "fission_power": fission_power,
+        "max_threshold": max_threshold,
         "champion_genome": champ.to_list(),
         "champion_pooled": champ_m,
+        "champion_lineage": _trace_lineage(champ, lineage),
         "history": history,
         "elapsed_s": round(time.time() - t0, 1),
     }

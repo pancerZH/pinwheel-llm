@@ -219,12 +219,14 @@ def cmd_evolve(args) -> None:
         verbose=True,
         serial=args.serial,
         frozen=frozen,
+        max_threshold=args.max_threshold,
     )
     for seed in seeds:
         if args.selection == "fission":
             evo_res = g23.evolve_fission(
                 model, encoder, act_ids, make_world_factory(args.niche),
-                pop_size=args.pop, generations=args.gens, mut_rate=args.mut_rate, evo_seed=seed, **common,
+                pop_size=args.pop, generations=args.gens, mut_rate=args.mut_rate,
+                fission_power=args.fission_power, evo_seed=seed, **common,
             )
         else:
             evo_res = g23.evolve_blind(
@@ -274,6 +276,8 @@ def cmd_evolve(args) -> None:
         "config": {
             "selection": args.selection,
             "mut_rate": args.mut_rate,
+            "fission_power": args.fission_power,
+            "max_threshold": args.max_threshold,
             "pop_size": args.pop,
             "generations": args.gens,
             "screen_eps": args.screen_eps,
@@ -428,7 +432,7 @@ def cmd_consolidate(args) -> None:
         serial = bool(ev["config"].get("serial", False))
     elif args.genome_json:
         genome_list = json.loads(args.genome_json)
-        serial = False
+        serial = bool(args.serial)
     else:
         raise ValueError("Provide either --evolve_json or --genome_json")
     teacher_genome = g23.Genome.from_list(genome_list, serial=serial)
@@ -810,6 +814,8 @@ def main() -> None:
         help="fission: one life per individual, fitness-proportional asexual division, most abundant genotype wins",
     )
     p_ev.add_argument("--mut_rate", type=float, default=0.2, help="fission only: chance a daughter is mutated")
+    p_ev.add_argument("--fission_power", type=float, default=1.0, help="fission only: exponent p on fitness**p division weight")
+    p_ev.add_argument("--max_threshold", type=int, default=1, help="max neighbor count threshold k for LateralGate (>=k)")
     p_ev.add_argument("--max_genes", type=int, default=6)
     p_ev.add_argument("--gene_cost", type=float, default=0.015)
     p_ev.add_argument("--max_steps", type=int, default=160)
@@ -833,6 +839,7 @@ def main() -> None:
     p_co.add_argument("--ckpt", default="ckpt/19a-evo-v3-bidir-500k-replay.pt")
     p_co.add_argument("--evolve_json", default=None)
     p_co.add_argument("--genome_json", default=None)
+    p_co.add_argument("--serial", action="store_true", help="used with --genome_json when genes act serially")
     p_co.add_argument("--rounds", type=int, default=8)
     p_co.add_argument("--teacher_eps", type=int, default=312)
     p_co.add_argument("--student_eps", type=int, default=156)

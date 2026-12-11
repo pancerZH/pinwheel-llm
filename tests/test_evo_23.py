@@ -331,3 +331,39 @@ def test_fission_selection():
     ranking = g23.abundance_ranking([a, a, a, b], [0.2, 0.2, 0.2, 0.5])
     assert ranking[0][0] == a and ranking[0][2] == 3 and abs(ranking[0][1] - 0.6) < 1e-9
     assert ranking[1][0] == b and ranking[1][2] == 1
+
+    # Power exponent amplifies selective advantage of surviving individuals over dead ones
+    r_pow = g23.abundance_ranking([a, a, a, b], [0.2, 0.2, 0.2, 0.5], fission_power=3.0)
+    assert r_pow[0][0] == b  # 0.5^3 = 0.125 > 3 * 0.2^3 = 0.024
+
+    # Lineage reconstruction tracks founder -> mutant chain
+    founder = g23.Genome()
+    lin = {founder: (0, None)}
+    kids_m = g23.fission_offspring(
+        [founder] * 4, [1.0] * 4, np.random.default_rng(1), mutate=lambda _: a, mut_rate=1.0, lineage=lin, gen=2
+    )
+    assert kids_m[0] == a
+    chain = g23._trace_lineage(a, lin)
+    assert len(chain) == 2 and chain[0]["genome"] == [] and chain[1]["first_gen"] == 2
+
+
+def test_lateral_threshold_solves_triple_mushroom():
+    """2-gene serial LateralGate with min_count=2 distinguishes 3-cell straight/L patches from 2-cell and lone."""
+    view = np.full((9, 9), evo.EMPTY, dtype="<U1")
+    view[1, 1] = evo.MUSHROOM  # lone -> edible '*'
+    view[1, 4] = view[1, 5] = evo.MUSHROOM  # 2-cell -> edible '*'
+    view[4, 1] = view[4, 2] = view[4, 3] = evo.MUSHROOM  # 3-cell straight -> lethal '^'
+    view[6, 5] = view[6, 6] = view[7, 6] = evo.MUSHROOM  # 3-cell L-shape -> lethal '^'
+
+    genes = (
+        g23.LateralGate(src=evo.MUSHROOM, nbr=evo.MUSHROOM, nbhd="ortho", match_dst=evo.SPIKE, miss_dst=None, min_count=2),
+        g23.LateralGate(src=evo.MUSHROOM, nbr=evo.SPIKE, nbhd="ortho", match_dst=evo.SPIKE, miss_dst=evo.FOOD, min_count=1),
+    )
+    g = g23.Genome(genes, serial=True)
+    # Roundtrip preserves min_count
+    assert g23.Genome.from_list(g.to_list(), serial=True) == g
+    out = g23.apply_sensory_genes(view, g.genes, serial=True)
+    assert out[1, 1] == evo.FOOD
+    assert out[1, 4] == evo.FOOD and out[1, 5] == evo.FOOD
+    assert out[4, 1] == evo.SPIKE and out[4, 2] == evo.SPIKE and out[4, 3] == evo.SPIKE
+    assert out[6, 5] == evo.SPIKE and out[6, 6] == evo.SPIKE and out[7, 6] == evo.SPIKE
