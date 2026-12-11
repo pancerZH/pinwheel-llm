@@ -314,3 +314,20 @@ def test_frozen_genome_stages(tmp_path):
     path.write_text(json.dumps(run))
     assert r23.frozen_chain(str(path)) == [newest, oldest]
     assert r23.frozen_chain(None) == []
+
+
+def test_fission_selection():
+    """Fission draws daughters in proportion to fitness, copies are exact unless mutated,
+    and the champion is the genotype with the largest summed fitness over its copies."""
+    a = g23.Genome((g23.SensoryRewire(evo.FOOD, evo.SPIKE),))
+    b = g23.Genome((g23.SensoryRewire(evo.MUSHROOM, evo.WALL),))
+    dead = g23.Genome((g23.SensoryRewire(evo.WALL, evo.FOOD),))
+    pop = [a, b, dead, dead]
+    rng = np.random.default_rng(0)
+    kids = g23.fission_offspring(pop, [1.0, 1.0, 0.0, 0.0], rng, mutate=lambda g: g23.Genome(), mut_rate=0.0)
+    assert len(kids) == 4 and set(kids) <= {a, b}
+    assert set(g23.fission_offspring(pop, [1.0] * 4, rng, mutate=lambda g: g23.Genome(), mut_rate=1.0)) == {g23.Genome()}
+
+    ranking = g23.abundance_ranking([a, a, a, b], [0.2, 0.2, 0.2, 0.5])
+    assert ranking[0][0] == a and ranking[0][2] == 3 and abs(ranking[0][1] - 0.6) < 1e-9
+    assert ranking[1][0] == b and ranking[1][2] == 1

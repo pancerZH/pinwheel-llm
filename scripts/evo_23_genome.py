@@ -18,7 +18,8 @@ Frozen genomes of earlier epochs (the no-consolidation control) act after an ind
 
 All symbols are discovered online from raw observations during an initial unmutated
 probe; mutations are blind random proposals filtered strictly by multi-generation
-two-stage tournament survival + foraging - metabolic gene cost.
+two-stage tournament survival + foraging - metabolic gene cost. Alternatively (evolve_fission)
+individuals divide asexually in proportion to that fitness and the most abundant genotype wins.
 """
 
 from __future__ import annotations
@@ -415,9 +416,11 @@ def evaluate_genomes(
     gene_cost: float = 0.015,
     device: str = "cuda",
     frozen: Sequence[Genome] = (),
+    shared_seeds: bool = True,
 ) -> list[dict]:
     """Evaluate a cohort of genomes in parallel on shared episode seeds (fair tournament).
     `frozen` genomes act after every individual's own genes and are not charged gene cost.
+    With shared_seeds=False every (genome, episode) pair gets its own world instead.
 
     Returns one metrics dict per genome; death_causes is only collected for external reporting
     and is NEVER read by the evolutionary selection loop.
@@ -433,7 +436,7 @@ def evaluate_genomes(
     act_rngs: list[np.random.Generator] = []
     for gi in range(n_gen):
         for ei in range(n_eps):
-            ep_seed = seed_start + ei
+            ep_seed = seed_start + ei + (0 if shared_seeds else gi * n_eps)
             worlds.append(world_factory(np.random.default_rng(ep_seed)))
             owner.append(gi)
             # Independent per-episode sampling rng (shared across genomes for variance reduction)
@@ -1008,6 +1011,124 @@ def evolve_blind(
         "serial": serial,
         "champion_genome": champ_genome.to_list(),
         "champion_val48": champ_val,
+        "history": history,
+        "elapsed_s": round(time.time() - t0, 1),
+    }
+
+
+def fission_offspring(
+    population: Sequence[Genome],
+    fitness: Sequence[float],
+    rng: np.random.Generator,
+    mutate: Callable[[Genome], Genome],
+    mut_rate: float,
+) -> list[Genome]:
+    """Asexual fission: draw the next generation (same size) in proportion to fitness;
+    each daughter is an exact copy of its mother unless mutated (probability mut_rate)."""
+    w = np.clip(np.asarray(fitness, dtype=np.float64), 1e-6, None)
+    mothers = rng.choice(len(population), size=len(population), p=w / w.sum())
+    return [mutate(population[i]) if rng.random() < mut_rate else population[i] for i in mothers]
+
+
+def abundance_ranking(population: Sequence[Genome], fitness: Sequence[float]) -> list[tuple[Genome, float, int]]:
+    """Genotypes ranked by expected share of the next generation (summed fitness of their copies)."""
+    total: dict[Genome, float] = {}
+    copies: dict[Genome, int] = {}
+    for g, f in zip(population, fitness):
+        total[g] = total.get(g, 0.0) + max(float(f), 1e-6)
+        copies[g] = copies.get(g, 0) + 1
+    return sorted(((g, t, copies[g]) for g, t in total.items()), key=lambda x: x[1], reverse=True)
+
+
+def evolve_fission(
+    model: GPT,
+    encoder: FastViewEncoder,
+    act_ids: Sequence[int],
+    world_factory: Callable[[np.random.Generator], evo.World],
+    *,
+    pop_size: int = 1024,
+    generations: int = 18,
+    mut_rate: float = 0.2,
+    max_genes: int = 6,
+    gene_cost: float = 0.015,
+    max_steps: int = 160,
+    temp: float = 0.5,
+    primitives: Sequence[str] = ALL_PRIMITIVES,
+    evo_seed: int = 0,
+    batch_size: int = 512,
+    device: str = "cuda",
+    verbose: bool = True,
+    serial: bool = False,
+    frozen: Sequence[Genome] = (),
+) -> dict:
+    """Asexual-fission evolution: a founder population of unmutated organisms; every individual
+    lives one episode in its own fresh world, then divides in proportion to its fitness.
+    The champion is the genotype with the largest expected share of the next generation,
+    so it is judged by all its copies' lives rather than by a best-of-many pick."""
+    t0 = time.time()
+    rng = np.random.default_rng(evo_seed * 10007 + 43)
+    primitives = tuple(primitives)
+    symbols = discover_observed_symbols(
+        model, encoder, act_ids, world_factory, n_eps=8, max_steps=60, seed=10_000_000 + evo_seed * 1000, device=device,
+        frozen=frozen,
+    )
+    target_symbols = sorted(set(symbols) | {s for s in evo.ALPHABET if s != evo.FOG})
+    if verbose:
+        print(
+            f"[evo23 fission seed={evo_seed}] observed {len(symbols)} stimuli={symbols} | "
+            f"brain concepts={len(target_symbols)} | primitives={primitives}",
+            flush=True,
+        )
+
+    def mutate(g: Genome) -> Genome:
+        return mutate_genome(g, rng, symbols, primitives, max_genes=max_genes, target_symbols=target_symbols)
+
+    founder = Genome(serial=serial)
+    population = [mutate(founder) if rng.random() < mut_rate else founder for _ in range(pop_size)]
+    history: list[dict] = []
+    for gen in range(generations):
+        gen_t0 = time.time()
+        res = evaluate_genomes(
+            model, encoder, act_ids, population, world_factory,
+            n_eps=1, seed_start=20_000_000 + evo_seed * 1_000_000 + gen * 10_000,
+            max_steps=max_steps, temp=temp, batch_size=batch_size, gene_cost=gene_cost, device=device,
+            frozen=frozen, shared_seeds=False,
+        )
+        fitness = [m["fitness"] for m in res]
+        ranking = abundance_ranking(population, fitness)
+        champ, _, n_copies = ranking[0]
+        mine = [m for g, m in zip(population, res) if g == champ]
+        champ_m = {
+            k: round(float(np.mean([m[k] for m in mine])), 4) for k in ("alive_rate", "avg_steps", "avg_food", "fitness")
+        }
+        champ_m.update(n_genes=len(champ), copies=n_copies)
+        row = {
+            "gen": gen,
+            "best": champ_m,
+            "best_genome": champ.to_list(),
+            "n_genotypes": len(ranking),
+            "pop_mean_alive": round(float(np.mean([m["alive_rate"] for m in res])), 4),
+            "pop_mean_fit": round(float(np.mean(fitness)), 4),
+            "elapsed_s": round(time.time() - gen_t0, 1),
+        }
+        history.append(row)
+        if verbose:
+            print(
+                f"  gen {gen:02d} | champ copies={n_copies}/{pop_size} alive={champ_m['alive_rate']:.3f} "
+                f"fit={champ_m['fitness']:.4f} genes={len(champ)} | genotypes={len(ranking)} "
+                f"pop_alive={row['pop_mean_alive']:.3f} | {row['elapsed_s']:.1f}s | {champ.to_list()}",
+                flush=True,
+            )
+        if gen < generations - 1:
+            population = fission_offspring(population, fitness, rng, mutate, mut_rate)
+    return {
+        "evo_seed": evo_seed,
+        "symbols": symbols,
+        "primitives": list(primitives),
+        "serial": serial,
+        "selection": "fission",
+        "champion_genome": champ.to_list(),
+        "champion_pooled": champ_m,
         "history": history,
         "elapsed_s": round(time.time() - t0, 1),
     }

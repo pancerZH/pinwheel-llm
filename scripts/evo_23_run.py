@@ -208,30 +208,39 @@ def cmd_evolve(args) -> None:
     )
 
     runs = []
+    common = dict(
+        max_genes=args.max_genes,
+        gene_cost=args.gene_cost,
+        max_steps=args.max_steps,
+        temp=args.temp,
+        primitives=primitives,
+        batch_size=args.batch_size,
+        device=args.device,
+        verbose=True,
+        serial=args.serial,
+        frozen=frozen,
+    )
     for seed in seeds:
-        evo_res = g23.evolve_blind(
-            model,
-            encoder,
-            act_ids,
-            make_world_factory(args.niche),
-            pop_size=args.pop,
-            generations=args.gens,
-            screen_eps=args.screen_eps,
-            verify_top_k=args.verify_top_k,
-            verify_eps=args.verify_eps,
-            elite_k=args.elite_k,
-            max_genes=args.max_genes,
-            gene_cost=args.gene_cost,
-            max_steps=args.max_steps,
-            temp=args.temp,
-            primitives=primitives,
-            evo_seed=seed,
-            batch_size=args.batch_size,
-            device=args.device,
-            verbose=True,
-            serial=args.serial,
-            frozen=frozen,
-        )
+        if args.selection == "fission":
+            evo_res = g23.evolve_fission(
+                model, encoder, act_ids, make_world_factory(args.niche),
+                pop_size=args.pop, generations=args.gens, mut_rate=args.mut_rate, evo_seed=seed, **common,
+            )
+        else:
+            evo_res = g23.evolve_blind(
+                model,
+                encoder,
+                act_ids,
+                make_world_factory(args.niche),
+                pop_size=args.pop,
+                generations=args.gens,
+                screen_eps=args.screen_eps,
+                verify_top_k=args.verify_top_k,
+                verify_eps=args.verify_eps,
+                elite_k=args.elite_k,
+                evo_seed=seed,
+                **common,
+            )
         champ = g23.Genome.from_list(evo_res["champion_genome"], serial=args.serial)
         test_m = blind_eval(
             model,
@@ -256,13 +265,15 @@ def cmd_evolve(args) -> None:
             flush=True,
         )
 
-    best_run = max(runs, key=lambda r: r["champion_val48"]["fitness"])
+    best_run = max(runs, key=lambda r: (r.get("champion_val48") or r["champion_pooled"])["fitness"])
     mean_alive = float(np.mean([r["champion_test"]["alive_rate"] for r in runs]))
     mean_food = float(np.mean([r["champion_test"]["avg_food"] for r in runs]))
     report = {
         "niche": args.niche,
         "ckpt": args.ckpt,
         "config": {
+            "selection": args.selection,
+            "mut_rate": args.mut_rate,
             "pop_size": args.pop,
             "generations": args.gens,
             "screen_eps": args.screen_eps,
@@ -794,6 +805,11 @@ def main() -> None:
     p_ev.add_argument("--verify_top_k", type=int, default=16)
     p_ev.add_argument("--verify_eps", type=int, default=16)
     p_ev.add_argument("--elite_k", type=int, default=6)
+    p_ev.add_argument(
+        "--selection", default="tournament", choices=["tournament", "fission"],
+        help="fission: one life per individual, fitness-proportional asexual division, most abundant genotype wins",
+    )
+    p_ev.add_argument("--mut_rate", type=float, default=0.2, help="fission only: chance a daughter is mutated")
     p_ev.add_argument("--max_genes", type=int, default=6)
     p_ev.add_argument("--gene_cost", type=float, default=0.015)
     p_ev.add_argument("--max_steps", type=int, default=160)
