@@ -3,6 +3,8 @@
   2) consolidate : Sleep distillation of a champion genome back into a zero-gene base-sized 50M GPT.
   3) transfer    : Cross-epoch "new concept birth" test on unseen species `swarm_mushroom`
                    (base vs Epoch-1 consolidated base under 1st-order SensoryRewire only).
+  4) eval        : Test-set evaluation of fixed genomes, or of every generation's best genome of an
+                   evolve run (generations-to-threshold curves).
 
 Usage:
   .venv/bin/python scripts/evo_23_run.py evolve --niche swarm_forage --seeds 0,1,2 \
@@ -650,6 +652,64 @@ def cmd_transfer(args) -> None:
     )
 
 
+# ---------------------------------------------------------------------------
+# Subcommand 4: eval (fixed genomes, or every generation's best genome of an evolve run, on the test set)
+# ---------------------------------------------------------------------------
+
+
+def cmd_eval(args) -> None:
+    t0 = time.time()
+    model, _, _, tok, act_ids, _ = g23.load_base_model(args.ckpt, device=args.device)
+    encoder = g23.FastViewEncoder(tok)
+
+    named: list[tuple[str, g23.Genome]] = []
+    if args.genomes_json:
+        for name, items in json.loads(args.genomes_json).items():
+            named.append((name, g23.Genome.from_list(items)))
+    if args.evolve_json:
+        ev = json.loads(Path(args.evolve_json).read_text(encoding="utf-8"))
+        for run in ev["runs"]:
+            for row in run["history"]:
+                named.append((f"seed{run['evo_seed']}/gen{row['gen']:02d}", g23.Genome.from_list(row["best_genome"])))
+    if not named:
+        raise ValueError("Provide --genomes_json and/or --evolve_json")
+
+    uniq = list(dict.fromkeys(g for _, g in named))
+    res = g23.evaluate_genomes(
+        model,
+        encoder,
+        act_ids,
+        uniq,
+        make_world_factory(args.niche),
+        n_eps=args.n_test,
+        seed_start=args.test_seed,
+        max_steps=args.max_steps,
+        temp=0.5,
+        batch_size=args.batch_size,
+        gene_cost=0.0,
+        device=args.device,
+    )
+    by_genome = dict(zip(uniq, res))
+    table = {name: {"genome": g.to_list(), **by_genome[g]} for name, g in named}
+    for name, m in table.items():
+        print(
+            f"  {name:16s} alive={m['alive_rate']:.3f} food={m['avg_food']:4.1f} "
+            f"causes={m['death_causes']} | {m['genome']}",
+            flush=True,
+        )
+    out = {
+        "niche": args.niche,
+        "ckpt": args.ckpt,
+        "evolve_json": args.evolve_json,
+        "n_test": args.n_test,
+        "test_seed": args.test_seed,
+        "results": table,
+        "elapsed_s": round(time.time() - t0, 1),
+    }
+    Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+    Path(args.out).write_text(json.dumps(out, indent=1, ensure_ascii=False), encoding="utf-8")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -711,6 +771,19 @@ def main() -> None:
     p_tr.add_argument("--device", default="cuda")
     p_tr.add_argument("--out", required=True)
     p_tr.set_defaults(func=cmd_transfer)
+
+    p_ea = sub.add_parser("eval")
+    p_ea.add_argument("--niche", required=True, choices=sorted(NICHES.keys()))
+    p_ea.add_argument("--ckpt", default="ckpt/19a-evo-v3-bidir-500k-replay.pt")
+    p_ea.add_argument("--genomes_json", default=None, help='{"name": [gene dicts], ...}')
+    p_ea.add_argument("--evolve_json", default=None, help="evaluate every generation's best genome")
+    p_ea.add_argument("--max_steps", type=int, default=160)
+    p_ea.add_argument("--n_test", type=int, default=128)
+    p_ea.add_argument("--test_seed", type=int, default=45_000_000)
+    p_ea.add_argument("--batch_size", type=int, default=512)
+    p_ea.add_argument("--device", default="cuda")
+    p_ea.add_argument("--out", required=True)
+    p_ea.set_defaults(func=cmd_eval)
 
     args = ap.parse_args()
     args.func(args)
