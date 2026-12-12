@@ -367,3 +367,31 @@ def test_lateral_threshold_solves_triple_mushroom():
     assert out[1, 4] == evo.FOOD and out[1, 5] == evo.FOOD
     assert out[4, 1] == evo.SPIKE and out[4, 2] == evo.SPIKE and out[4, 3] == evo.SPIKE
     assert out[6, 5] == evo.SPIKE and out[6, 6] == evo.SPIKE and out[7, 6] == evo.SPIKE
+
+
+def test_unbiased_sampling_and_stacked_niches():
+    """Verify removed shortcuts: full radii, symmetric biases, natural nbhd threshold cap, and uniform nbr."""
+    assert g23.REFLEX_RADII == (0, 1, 2, 3, 4)
+    assert sorted(g23.REFLEX_BIASES) == sorted([-x for x in g23.REFLEX_BIASES])
+
+    rng = np.random.default_rng(42)
+    syms = [s for s in evo.ALPHABET if s != evo.FOG]
+    # Natural cap (max_threshold=0): ortho draws 1..4, moore draws 1..8
+    ortho_ks = {g23._sample_min_count(rng, "ortho", 0) for _ in range(200)}
+    moore_ks = {g23._sample_min_count(rng, "moore", 0) for _ in range(400)}
+    assert ortho_ks == {1, 2, 3, 4}
+    assert moore_ks == set(range(1, 9))
+
+    # Uniform nbr sampling (no 50% self-coupling bias): self-match rate should be near 1/len(syms) (~0.11)
+    same = 0
+    n_draws = 1000
+    for _ in range(n_draws):
+        g = g23.random_gene(rng, syms, primitives=("lateral",), max_threshold=0)
+        if g.nbr == g.src:
+            same += 1
+    assert 0.06 <= same / n_draws <= 0.18, f"Expected uniform ~1/{len(syms)}, got {same / n_draws:.3f}"
+
+    # Verify 3-act stacked niches build clean worlds
+    for k in ("stack_1_mush", "stack_2_mush_swarm", "stack_3_mush_swarm_wolf"):
+        w = evo.random_world(np.random.default_rng(7), r23.NICHES[k])
+        assert w.alive is True and len(w.beetles) > 0 and len(w.wolves) > 0

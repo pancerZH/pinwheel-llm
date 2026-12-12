@@ -116,6 +116,46 @@ NICHES: dict[str, evo.WorldRules] = {
         patch_food_rule="far_lethal",
         food_near_mushroom=1.0,
     ),
+    # 3-act cumulative multi-rule niches (orthogonal symbols: '&' -> 'B' -> 'W'/'~') for sleep-timing comparison:
+    "stack_1_mush": replace(
+        evo.EPOCH0_RULES,
+        target_food=90,
+        num_predators=6,
+        num_beetles=80,
+        num_wolves=10,
+        narrow_scale=10.0,
+        mushroom_lethal=True,
+    ),
+    "stack_2_mush_swarm": replace(
+        evo.EPOCH0_RULES,
+        target_food=30,
+        num_predators=6,
+        num_beetles=80,
+        num_wolves=10,
+        narrow_scale=10.0,
+        mushroom_lethal=True,
+        beetle_swarm_lethal=2,
+        beetle_cohesion=0.6,
+        beetle_single_edible=True,
+    ),
+    "stack_3_mush_swarm_wolf": replace(
+        evo.EPOCH0_RULES,
+        target_food=30,
+        num_predators=6,
+        num_beetles=80,
+        num_wolves=10,
+        narrow_scale=10.0,
+        mushroom_lethal=True,
+        beetle_swarm_lethal=2,
+        beetle_cohesion=0.6,
+        beetle_single_edible=True,
+        wolf_chases=True,
+        wolf_lethal=True,
+        wolf_speed=2,
+        wolf_move_prob=0.75,
+        wolf_blocked_by_narrow=True,
+        wolf_loses_aggro_in_narrow=True,
+    ),
 }
 
 
@@ -180,11 +220,15 @@ def cmd_evolve(args) -> None:
     primitives = tuple(p.strip() for p in args.primitives.split(",") if p.strip())
     seeds = [int(s) for s in args.seeds.split(",") if s.strip()]
     frozen = frozen_chain(args.freeze_from)
+    init_genome = None
+    if args.init_from:
+        prev_ev = json.loads(Path(args.init_from).read_text(encoding="utf-8"))
+        init_genome = g23.Genome.from_list(prev_ev["summary"]["best_val_genome"], serial=args.serial)
 
     print(
         f"=== Stage 23 Blind Evolution | niche={args.niche} | ckpt={args.ckpt} "
         f"| pop={args.pop} gens={args.gens} primitives={primitives} seeds={seeds} "
-        f"| frozen={[g.to_list() for g in frozen]} ===",
+        f"| init={init_genome.to_list() if init_genome else []} | frozen={[g.to_list() for g in frozen]} ===",
         flush=True,
     )
     base_test = blind_eval(
@@ -226,7 +270,7 @@ def cmd_evolve(args) -> None:
             evo_res = g23.evolve_fission(
                 model, encoder, act_ids, make_world_factory(args.niche),
                 pop_size=args.pop, generations=args.gens, mut_rate=args.mut_rate,
-                fission_power=args.fission_power, evo_seed=seed, **common,
+                fission_power=args.fission_power, evo_seed=seed, init_genome=init_genome, **common,
             )
         else:
             evo_res = g23.evolve_blind(
@@ -826,6 +870,11 @@ def main() -> None:
         "--freeze_from",
         default=None,
         help="earlier epoch's evolve json: its champion (and what it froze) acts after every new genome, unconsolidated",
+    )
+    p_ev.add_argument(
+        "--init_from",
+        default=None,
+        help="fission only: seed the founder population with an earlier run's champion genome (unconsolidated carry-over)",
     )
     p_ev.add_argument("--n_test", type=int, default=128)
     p_ev.add_argument("--test_seed", type=int, default=45_000_000)

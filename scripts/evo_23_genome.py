@@ -60,8 +60,8 @@ NBHD_GROUPS: tuple[tuple[str, ...], ...] = (
     ("off_u", "off_d", "off_l", "off_r"),
 )
 
-REFLEX_RADII: tuple[int, ...] = (0, 1, 2, 4)
-REFLEX_BIASES: tuple[float, ...] = (-4.0, 4.0, 8.0)
+REFLEX_RADII: tuple[int, ...] = (0, 1, 2, 3, 4)
+REFLEX_BIASES: tuple[float, ...] = (-8.0, -4.0, -2.0, 2.0, 4.0, 8.0)
 REFLEX_MODES_SINGLE: tuple[str, ...] = ("stay", "toward_a", "away_a")
 REFLEX_MODES_PAIR: tuple[str, ...] = ("stay", "toward_a", "away_a", "toward_b", "away_b")
 ALL_PRIMITIVES: tuple[str, ...] = ("rewire", "lateral", "reflex")
@@ -594,10 +594,11 @@ def _genome_written_symbols(genome: Genome) -> list[str]:
 
 
 def _sample_min_count(rng: np.random.Generator, nbhd: str, max_threshold: int) -> int:
-    hi = min(max(1, max_threshold), len(NBHD_OFFSETS[nbhd]))
-    if hi <= 1:
+    """Sample neighbor count threshold k in [1, hi]; max_threshold <= 0 uses full len(nbhd)."""
+    cap = len(NBHD_OFFSETS[nbhd]) if max_threshold <= 0 else min(max_threshold, len(NBHD_OFFSETS[nbhd]))
+    if cap <= 1:
         return 1
-    return int(rng.integers(1, hi + 1))
+    return int(rng.integers(1, cap + 1))
 
 
 def random_gene(
@@ -625,11 +626,8 @@ def random_gene(
             src = str(_pick(rng, coopt_symbols))
         else:
             src = str(_pick(rng, symbols))
-        # Equal prior between self-lateral coupling (nbr == src) and cross-symbol coupling
-        if rng.random() < 0.5:
-            nbr = src
-        else:
-            nbr = str(_pick(rng, [s for s in symbols if s != src]))
+        # Uniform sampling over observed stimuli (no artificial bias toward self-coupling nbr == src)
+        nbr = str(_pick(rng, symbols))
         nbhd = _random_nbhd(rng)
         min_count = _sample_min_count(rng, nbhd, max_threshold)
         others = [s for s in targets if s != src]
@@ -655,7 +653,7 @@ def random_gene(
         else:
             cue_a = str(_pick(rng, symbols))
         radius_a = int(_pick(rng, REFLEX_RADII))
-        if rng.random() < 0.65:
+        if rng.random() < 0.5:
             cue_b = str(_pick(rng, [s for s in symbols if s != cue_a]))
             radius_b = int(_pick(rng, REFLEX_RADII))
             mode = str(_pick(rng, REFLEX_MODES_PAIR))
@@ -689,7 +687,7 @@ def mutate_single_gene(
     if isinstance(gene, SensoryRewire):
         # Gene duplication/specialization: optionally specialize into a LateralGate if allowed
         if "lateral" in primitives and rng.random() < 0.35:
-            nbr = gene.src if rng.random() < 0.5 else str(_pick(rng, [s for s in symbols if s != gene.src]))
+            nbr = str(_pick(rng, symbols))
             nbhd = _random_nbhd(rng)
             min_count = _sample_min_count(rng, nbhd, max_threshold)
             others = [s for s in targets if s != gene.src and s != gene.dst]
@@ -708,12 +706,11 @@ def mutate_single_gene(
         return SensoryRewire(src=src, dst=gene.dst)
 
     if isinstance(gene, LateralGate):
-        n_fields = 6 if max_threshold > 1 else 5
+        n_fields = 6 if (max_threshold <= 0 or max_threshold > 1) else 5
         field_id = int(rng.integers(n_fields))
-        others_obs = [s for s in symbols if s != gene.src]
         others_tgt = [s for s in targets if s != gene.src]
         if field_id == 0:
-            nbr = gene.src if rng.random() < 0.5 else str(_pick(rng, others_obs))
+            nbr = str(_pick(rng, symbols))
             return LateralGate(gene.src, nbr, gene.nbhd, gene.match_dst, gene.miss_dst, gene.min_count)
         if field_id == 1:
             nbhd = _random_nbhd(rng)
@@ -739,7 +736,7 @@ def mutate_single_gene(
         if field_id == 1:
             return ReflexGate(gene.cue_a, int(_pick(rng, REFLEX_RADII)), gene.cue_b, gene.radius_b, gene.mode, gene.bias)
         if field_id == 2:
-            if gene.cue_b is None or rng.random() < 0.7:
+            if gene.cue_b is None or rng.random() < 0.5:
                 cue_b = str(_pick(rng, [s for s in symbols if s != gene.cue_a]))
                 return ReflexGate(gene.cue_a, gene.radius_a, cue_b, int(_pick(rng, REFLEX_RADII)), gene.mode, gene.bias)
             mode = gene.mode if gene.mode in REFLEX_MODES_SINGLE else str(_pick(rng, REFLEX_MODES_SINGLE))
@@ -1191,8 +1188,9 @@ def evolve_fission(
     serial: bool = False,
     frozen: Sequence[Genome] = (),
     max_threshold: int = 1,
+    init_genome: Genome | None = None,
 ) -> dict:
-    """Asexual-fission evolution: a founder population of unmutated organisms; every individual
+    """Asexual-fission evolution: a founder population of unmutated (or carried-over) organisms; every individual
     lives one episode in its own fresh world, then divides in proportion to fitness**fission_power.
     The champion is the genotype with the largest expected share of the next generation,
     so it is judged by all its copies' lives rather than by a best-of-many pick."""
@@ -1223,7 +1221,11 @@ def evolve_fission(
             max_threshold=max_threshold,
         )
 
-    founder = Genome(serial=serial)
+    founder = (
+        normalize_genome(Genome(init_genome.genes, serial), max_genes=max_genes)
+        if init_genome is not None
+        else Genome(serial=serial)
+    )
     lineage: dict[Genome, tuple[int, Genome | None]] = {founder: (0, None)}
     population: list[Genome] = []
     for _ in range(pop_size):
