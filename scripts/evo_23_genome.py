@@ -704,7 +704,7 @@ def mutate_single_gene(
             nbhd = _random_nbhd(rng)
             min_count = _sample_min_count(rng, nbhd, max_threshold)
             others = [s for s in targets if s != gene.src and s != gene.dst]
-            alt = str(_pick(rng, others)) if others else None
+            alt = _pick(rng, [None] + others) if others else None
             if rng.random() < 0.5:
                 return LateralGate(
                     src=gene.src, nbr=nbr, nbhd=nbhd, match_dst=alt, miss_dst=gene.dst, min_count=min_count

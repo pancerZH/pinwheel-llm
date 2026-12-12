@@ -53,6 +53,17 @@ NICHES: dict[str, evo.WorldRules] = {
         beetle_cohesion=0.6,
         beetle_single_edible=True,
     ),
+    # Stepping-stone variant of swarm_forage: scarce '*' (15) lets simple rewire(B->#) survive ~50%
+    # as a stepping stone before evolving LateralGate(B) to reach ~95% (and transfer zero-shot to swarm_forage).
+    "swarm_step": replace(
+        evo.EPOCH0_RULES,
+        target_food=15,
+        food_edible=True,
+        num_beetles=100,
+        beetle_swarm_lethal=2,
+        beetle_cohesion=0.6,
+        beetle_single_edible=True,
+    ),
     "fast_wolf": replace(
         evo.EPOCH0_RULES,
         target_food=150,
