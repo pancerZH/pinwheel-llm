@@ -39,6 +39,7 @@ def main() -> None:
     ap.add_argument("--base_ckpt", default="ckpt/19a-evo-v3-bidir-500k-replay.pt")
     ap.add_argument("--pop", type=int, default=1024)
     ap.add_argument("--gens", type=int, default=30)
+    ap.add_argument("--act_gens", default=None, help="optional comma-separated per-act generations (e.g. 10,10,25)")
     ap.add_argument("--max_genes", type=int, default=2)
     ap.add_argument("--bake_at", type=int, default=2, help="fullslot: trigger sleep consolidation when n_genes >= bake_at")
     ap.add_argument("--rounds", type=int, default=8, help="DAgger consolidation rounds")
@@ -60,6 +61,12 @@ def main() -> None:
     carry_from: str | None = None
     bakes = 0
     acts = tuple(a.strip() for a in args.acts.split(",") if a.strip())
+    if args.act_gens:
+        act_gens = [int(x) for x in args.act_gens.split(",") if x.strip()]
+        if len(act_gens) != len(acts):
+            raise ValueError(f"--act_gens length {len(act_gens)} != acts length {len(acts)}")
+    else:
+        act_gens = [args.gens] * len(acts)
     summary = {
         "arm": args.arm,
         "seed": args.seed,
@@ -67,10 +74,11 @@ def main() -> None:
         "bake_at": args.bake_at,
         "prune": args.prune,
         "acts_spec": list(acts),
+        "act_gens": act_gens,
         "acts": [],
     }
 
-    for act_idx, niche in enumerate(acts, start=1):
+    for act_idx, (niche, n_gens) in enumerate(zip(acts, act_gens), start=1):
         ev_json = str(out_dir / f"act{act_idx}_{niche}.json")
         if act_idx == 1 and args.act1_json:
             ev_json = args.act1_json
@@ -86,7 +94,7 @@ def main() -> None:
                 "--gene_cost", "0.0",
                 "--max_genes", str(args.max_genes),
                 "--pop", str(args.pop),
-                "--gens", str(args.gens),
+                "--gens", str(n_gens),
                 "--mut_rate", str(args.mut_rate),
                 "--seeds", str(args.seed * 100 + act_idx),
                 "--out", ev_json,
