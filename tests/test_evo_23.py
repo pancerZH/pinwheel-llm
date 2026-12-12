@@ -399,3 +399,26 @@ def test_unbiased_sampling_and_stacked_niches():
             for pos in (*w.beetles, *w.wolves, *w.predators):
                 assert w.terrain[pos] != evo.MUSHROOM
             w.step("S")
+
+
+def test_prune_genome_ablation_strips_hitchhikers(monkeypatch):
+    """Leave-one-out ablation pruning removes dead/harmful hitchhikers and preserves essential genes."""
+    core = g23.LateralGate("B", "+", "ortho", "*", "^", min_count=4)
+    dead = g23.SensoryRewire("B", "P")
+    harmful = g23.SensoryRewire("#", "W")
+    raw = g23.Genome((core, dead, harmful), serial=True)
+
+    def fake_eval(_m, _enc, _act, genomes, _wf, **_kw):
+        out = []
+        for g in genomes:
+            has_core = core in g.genes
+            has_harm = harmful in g.genes
+            fit = (0.95 if has_core else 0.15) - (0.04 if has_harm else 0.0)
+            out.append({"fitness": fit, "alive_rate": fit})
+        return out
+
+    monkeypatch.setattr(g23, "evaluate_genomes", fake_eval)
+    pruned, trace = g23.prune_genome_ablation(None, None, [], raw, lambda _: None, tol=0.02)
+    assert pruned == g23.Genome((core,), serial=True)
+    # 1st step drops harmful (+0.04), 2nd drops dead (0.00), 3rd stops because dropping core loses 0.80 > tol
+    assert [t["dropped"] for t in trace] == [True, True, False]

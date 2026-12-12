@@ -1309,3 +1309,76 @@ def evolve_fission(
         "history": history,
         "elapsed_s": round(time.time() - t0, 1),
     }
+
+
+def prune_genome_ablation(
+    model: GPT,
+    encoder: FastViewEncoder,
+    act_ids: Sequence[int],
+    genome: Genome,
+    world_factory: Callable[[np.random.Generator], evo.World],
+    *,
+    n_eps: int = 64,
+    seed_start: int = 58_000_000,
+    max_steps: int = 160,
+    temp: float = 0.0,
+    tol: float = 0.02,
+    batch_size: int = 1024,
+    device: str = "cuda",
+    frozen: Sequence[Genome] = (),
+) -> tuple[Genome, list[dict]]:
+    """Greedy leave-one-out ablation pruning before sleep consolidation.
+
+    Evaluates the current genome and every single-gene knockout on identical shared seeds (paired
+    variance reduction, zero test leakage, reads only fitness). Iteratively drops the gene whose
+    removal achieves the highest fitness as long as drop_fit >= cur_fit - tol, stripping dead code
+    and neutral/harmful hitchhikers while keeping exploration completely tax-free.
+    """
+    cur = Genome(genome.genes, genome.serial)
+    trace: list[dict] = []
+    step_idx = 0
+    while len(cur.genes) > 0:
+        cands = [cur] + [
+            Genome(cur.genes[:i] + cur.genes[i + 1 :], cur.serial) for i in range(len(cur.genes))
+        ]
+        res = evaluate_genomes(
+            model,
+            encoder,
+            act_ids,
+            cands,
+            world_factory,
+            n_eps=n_eps,
+            seed_start=seed_start + step_idx * 1000,
+            max_steps=max_steps,
+            temp=temp,
+            batch_size=batch_size,
+            gene_cost=0.0,
+            device=device,
+            frozen=frozen,
+            shared_seeds=True,
+        )
+        cur_fit = float(res[0]["fitness"])
+        cur_alive = float(res[0]["alive_rate"])
+        drop_fits = [float(r["fitness"]) for r in res[1:]]
+        best_i = int(np.argmax(drop_fits))
+        best_drop_fit = drop_fits[best_i]
+        best_drop_alive = float(res[1 + best_i]["alive_rate"])
+        dropped = best_drop_fit >= cur_fit - tol
+        trace.append(
+            {
+                "step": step_idx,
+                "n_genes_before": len(cur.genes),
+                "cur_fit": round(cur_fit, 5),
+                "cur_alive": round(cur_alive, 4),
+                "candidate_drop_idx": best_i,
+                "candidate_gene": cur.to_list()[best_i],
+                "drop_fit": round(best_drop_fit, 5),
+                "drop_alive": round(best_drop_alive, 4),
+                "dropped": dropped,
+            }
+        )
+        if not dropped:
+            break
+        cur = cands[1 + best_i]
+        step_idx += 1
+    return cur, trace

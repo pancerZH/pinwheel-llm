@@ -530,7 +530,29 @@ def cmd_consolidate(args) -> None:
         serial = bool(args.serial)
     else:
         raise ValueError("Provide either --evolve_json or --genome_json")
+    raw_genome_list = list(genome_list)
     teacher_genome = g23.Genome.from_list(genome_list, serial=serial)
+    prune_trace: list[dict] = []
+    if getattr(args, "prune", False) and len(teacher_genome.genes) > 0:
+        teacher_genome, prune_trace = g23.prune_genome_ablation(
+            base_model,
+            encoder,
+            act_ids,
+            teacher_genome,
+            make_world_factory(args.niche),
+            n_eps=args.prune_eps,
+            seed_start=58_000_000 + args.seed * 100_000,
+            max_steps=args.max_steps,
+            temp=0.0,
+            tol=args.prune_tol,
+            batch_size=args.batch_size,
+            device=args.device,
+        )
+        genome_list = teacher_genome.to_list()
+        print(
+            f"  [pre-sleep ablation prune] {len(raw_genome_list)} -> {len(genome_list)} genes | kept={genome_list}",
+            flush=True,
+        )
 
     # Student starts as an exact zero-gene copy of the base model (same 50M parameter count)
     student = GPT(GPTConfig(**base_cfg)).to(args.device)
@@ -689,7 +711,9 @@ def cmd_consolidate(args) -> None:
     res = {
         "niche": args.niche,
         "ckpt": args.ckpt,
+        "raw_teacher_genome": raw_genome_list,
         "teacher_genome": genome_list,
+        "prune_trace": prune_trace,
         "rounds": rounds_log,
         "test_seed": args.test_seed,
         "n_test": args.n_test,
@@ -890,6 +914,53 @@ def cmd_eval(args) -> None:
     Path(args.out).write_text(json.dumps(out, indent=1, ensure_ascii=False), encoding="utf-8")
 
 
+def cmd_prune(args) -> None:
+    """Standalone leave-one-out ablation pruning of an evolved champion genome."""
+    t0 = time.time()
+    ev = json.loads(Path(args.evolve_json).read_text(encoding="utf-8"))
+    raw_list = ev["summary"]["best_val_genome"]
+    serial = bool(ev["config"].get("serial", False))
+    raw_genome = g23.Genome.from_list(raw_list, serial=serial)
+
+    model, _, _, tok, act_ids, _ = g23.load_base_model(args.ckpt, device=args.device)
+    encoder = g23.FastViewEncoder(tok)
+    pruned, trace = g23.prune_genome_ablation(
+        model,
+        encoder,
+        act_ids,
+        raw_genome,
+        make_world_factory(args.niche),
+        n_eps=args.prune_eps,
+        seed_start=args.prune_seed,
+        max_steps=args.max_steps,
+        temp=0.0,
+        tol=args.prune_tol,
+        batch_size=args.batch_size,
+        device=args.device,
+    )
+    pruned_list = pruned.to_list()
+    out = {
+        "niche": args.niche,
+        "ckpt": args.ckpt,
+        "config": {"serial": serial},
+        "raw_genome": raw_list,
+        "pruned_genome": pruned_list,
+        "n_raw": len(raw_list),
+        "n_pruned": len(pruned_list),
+        "summary": {"best_val_genome": pruned_list},
+        "runs": [{"champion_genome": pruned_list}],
+        "prune_trace": trace,
+        "elapsed_s": round(time.time() - t0, 1),
+    }
+    Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+    Path(args.out).write_text(json.dumps(out, indent=1, ensure_ascii=False), encoding="utf-8")
+    print(
+        f"=== Prune {args.niche} | {len(raw_list)} -> {len(pruned_list)} genes | "
+        f"kept={pruned_list} | {out['elapsed_s']}s ===",
+        flush=True,
+    )
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -950,6 +1021,9 @@ def main() -> None:
     p_co.add_argument("--seed", type=int, default=0)
     p_co.add_argument("--n_test", type=int, default=128)
     p_co.add_argument("--test_seed", type=int, default=45_000_000)
+    p_co.add_argument("--prune", action="store_true", help="leave-one-out ablation prune before distillation")
+    p_co.add_argument("--prune_tol", type=float, default=0.02)
+    p_co.add_argument("--prune_eps", type=int, default=64)
     p_co.add_argument("--batch_size", type=int, default=1024)
     p_co.add_argument("--device", default="cuda")
     p_co.add_argument("--save", required=True)
@@ -986,6 +1060,19 @@ def main() -> None:
     p_ea.add_argument("--device", default="cuda")
     p_ea.add_argument("--out", required=True)
     p_ea.set_defaults(func=cmd_eval)
+
+    p_pr = sub.add_parser("prune")
+    p_pr.add_argument("--niche", required=True, choices=sorted(NICHES.keys()))
+    p_pr.add_argument("--ckpt", default="ckpt/19a-evo-v3-bidir-500k-replay.pt")
+    p_pr.add_argument("--evolve_json", required=True)
+    p_pr.add_argument("--prune_tol", type=float, default=0.02)
+    p_pr.add_argument("--prune_eps", type=int, default=64)
+    p_pr.add_argument("--prune_seed", type=int, default=58_000_000)
+    p_pr.add_argument("--max_steps", type=int, default=160)
+    p_pr.add_argument("--batch_size", type=int, default=1024)
+    p_pr.add_argument("--device", default="cuda")
+    p_pr.add_argument("--out", required=True)
+    p_pr.set_defaults(func=cmd_prune)
 
     args = ap.parse_args()
     args.func(args)

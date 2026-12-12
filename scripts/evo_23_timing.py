@@ -42,6 +42,10 @@ def main() -> None:
     ap.add_argument("--max_genes", type=int, default=2)
     ap.add_argument("--bake_at", type=int, default=2, help="fullslot: trigger sleep consolidation when n_genes >= bake_at")
     ap.add_argument("--rounds", type=int, default=8, help="DAgger consolidation rounds")
+    ap.add_argument("--mut_rate", type=float, default=0.2)
+    ap.add_argument("--acts", default="stack_1_mush,stack_2_mush_swarm,stack_3_mush_swarm_wolf")
+    ap.add_argument("--prune", action="store_true", help="leave-one-out prune hitchhikers before slot count & bake")
+    ap.add_argument("--prune_tol", type=float, default=0.02)
     ap.add_argument("--act1_json", default=None, help="optional shared Act 1 evolve JSON so all arms branch identically")
     ap.add_argument("--out_dir", required=True)
     args = ap.parse_args()
@@ -55,15 +59,18 @@ def main() -> None:
     cur_ckpt = args.base_ckpt
     carry_from: str | None = None
     bakes = 0
+    acts = tuple(a.strip() for a in args.acts.split(",") if a.strip())
     summary = {
         "arm": args.arm,
         "seed": args.seed,
         "max_genes": args.max_genes,
         "bake_at": args.bake_at,
+        "prune": args.prune,
+        "acts_spec": list(acts),
         "acts": [],
     }
 
-    for act_idx, niche in enumerate(ACTS, start=1):
+    for act_idx, niche in enumerate(acts, start=1):
         ev_json = str(out_dir / f"act{act_idx}_{niche}.json")
         if act_idx == 1 and args.act1_json:
             ev_json = args.act1_json
@@ -80,7 +87,7 @@ def main() -> None:
                 "--max_genes", str(args.max_genes),
                 "--pop", str(args.pop),
                 "--gens", str(args.gens),
-                "--mut_rate", "0.2",
+                "--mut_rate", str(args.mut_rate),
                 "--seeds", str(args.seed * 100 + act_idx),
                 "--out", ev_json,
             ]
@@ -90,7 +97,24 @@ def main() -> None:
 
         ev = json.loads(Path(ev_json).read_text(encoding="utf-8"))
         r0 = ev["runs"][0]
-        n_genes = len(r0["champion_genome"])
+        raw_genes = r0["champion_genome"]
+        n_genes = len(raw_genes)
+        bake_src_json = ev_json
+        eff_genes = raw_genes
+        if args.prune and n_genes > 0:
+            pruned_json = str(out_dir / f"act{act_idx}_{niche}_pruned.json")
+            run_step([
+                py, runner, "prune",
+                "--niche", niche,
+                "--ckpt", cur_ckpt,
+                "--evolve_json", ev_json,
+                "--prune_tol", str(args.prune_tol),
+                "--out", pruned_json,
+            ])
+            pr = json.loads(Path(pruned_json).read_text(encoding="utf-8"))
+            eff_genes = pr["pruned_genome"]
+            bake_src_json = pruned_json
+        n_eff = len(eff_genes)
         act_rec = {
             "act": act_idx,
             "niche": niche,
@@ -101,17 +125,19 @@ def main() -> None:
             "evolved_food": r0["champion_test"]["avg_food"],
             "evolved_causes": r0["champion_test"]["death_causes"],
             "n_genes": n_genes,
-            "genome": r0["champion_genome"],
+            "n_eff_genes": n_eff,
+            "genome": raw_genes,
+            "eff_genome": eff_genes,
             "baked": False,
         }
 
         # Decide whether to trigger sleep consolidation before the next act
-        is_last = act_idx == len(ACTS)
+        is_last = act_idx == len(acts)
         want_bake = False
         if not is_last:
-            if args.arm == "eager" and n_genes > 0:
+            if args.arm == "eager" and n_eff > 0:
                 want_bake = True
-            elif args.arm == "fullslot" and n_genes >= args.bake_at:
+            elif args.arm == "fullslot" and n_eff >= args.bake_at:
                 want_bake = True
 
         if want_bake:
@@ -122,7 +148,7 @@ def main() -> None:
                 py, runner, "consolidate",
                 "--niche", niche,
                 "--ckpt", cur_ckpt,
-                "--evolve_json", ev_json,
+                "--evolve_json", bake_src_json,
                 "--rounds", str(args.rounds),
                 "--lr", "1e-4",
                 "--save", baked_ckpt,
