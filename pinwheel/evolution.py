@@ -66,6 +66,18 @@ DELTA_TO_ACTION = {v: k for k, v in ACTION_DELTAS.items()}
 
 # Fog vision radius presets (Euclidean distance from center; 4 adjacent neighbors always stay visible)
 FOG_RADII = (2.3, 3.2)
+_FOG_MASK_CACHE: dict[float, np.ndarray] = {}
+
+
+def _get_fog_mask(rad: float) -> np.ndarray:
+    m = _FOG_MASK_CACHE.get(rad)
+    if m is None:
+        dr = np.arange(-VIEW_RADIUS, VIEW_RADIUS + 1)[:, None]
+        dc = np.arange(-VIEW_RADIUS, VIEW_RADIUS + 1)[None, :]
+        m = (dr * dr + dc * dc) > (rad * rad)
+        m[VIEW_RADIUS, VIEW_RADIUS] = False
+        _FOG_MASK_CACHE[rad] = m
+    return m
 
 # Precomputed (dr, dc) offsets ordered by Manhattan distance 2..5 for O(1)-avg beetle cohesion lookup
 _BEETLE_COHESION_OFFSETS: tuple[tuple[int, int], ...] = tuple(
@@ -209,34 +221,41 @@ class World:
         rad = self.rules.fog_radius if fog_radius is None else fog_radius
         sr, sc = self.self_pos
         h, w = self.height, self.width
-        pred_set = set(self.predators)
-        wolf_set = set(self.wolves)
-        beetle_set = set(self.beetles)
+        r0 = sr - VIEW_RADIUS
+        c0 = sc - VIEW_RADIUS
+        r1 = r0 + VIEW_SIZE
+        c1 = c0 + VIEW_SIZE
+        if r0 >= 0 and r1 <= h and c0 >= 0 and c1 <= w:
+            view = self.terrain[r0:r1, c0:c1].copy()
+        else:
+            view = np.full((VIEW_SIZE, VIEW_SIZE), WALL, dtype="<U1")
+            tr0, tr1 = max(0, r0), min(h, r1)
+            tc0, tc1 = max(0, c0), min(w, c1)
+            if tr0 < tr1 and tc0 < tc1:
+                view[tr0 - r0 : tr1 - r0, tc0 - c0 : tc1 - c0] = self.terrain[tr0:tr1, tc0:tc1]
 
-        view = np.full((VIEW_SIZE, VIEW_SIZE), WALL, dtype="<U1")
-        r2_limit = None if rad is None else rad * rad
-        for dr in range(-VIEW_RADIUS, VIEW_RADIUS + 1):
-            for dc in range(-VIEW_RADIUS, VIEW_RADIUS + 1):
-                vr, vc = dr + VIEW_RADIUS, dc + VIEW_RADIUS
-                if dr == 0 and dc == 0:
-                    view[vr, vc] = self.terrain[sr, sc]
-                    continue
-                if r2_limit is not None and (dr * dr + dc * dc) > r2_limit:
-                    view[vr, vc] = FOG
-                    continue
-                wr, wc = sr + dr, sc + dc
-                if not (0 <= wr < h and 0 <= wc < w):
-                    view[vr, vc] = WALL
-                    continue
-                pos = (wr, wc)
-                if pos in pred_set:
-                    view[vr, vc] = PREDATOR
-                elif pos in wolf_set:
-                    view[vr, vc] = WOLF
-                elif pos in beetle_set:
-                    view[vr, vc] = BEETLE
-                else:
-                    view[vr, vc] = self.terrain[wr, wc]
+        # Overlay dynamic creatures in ascending priority (B < W < P), preserving center (4, 4) terrain
+        for r, c in self.beetles:
+            dr = r - sr
+            if -VIEW_RADIUS <= dr <= VIEW_RADIUS:
+                dc = c - sc
+                if -VIEW_RADIUS <= dc <= VIEW_RADIUS and (dr != 0 or dc != 0):
+                    view[dr + VIEW_RADIUS, dc + VIEW_RADIUS] = BEETLE
+        for r, c in self.wolves:
+            dr = r - sr
+            if -VIEW_RADIUS <= dr <= VIEW_RADIUS:
+                dc = c - sc
+                if -VIEW_RADIUS <= dc <= VIEW_RADIUS and (dr != 0 or dc != 0):
+                    view[dr + VIEW_RADIUS, dc + VIEW_RADIUS] = WOLF
+        for r, c in self.predators:
+            dr = r - sr
+            if -VIEW_RADIUS <= dr <= VIEW_RADIUS:
+                dc = c - sc
+                if -VIEW_RADIUS <= dc <= VIEW_RADIUS and (dr != 0 or dc != 0):
+                    view[dr + VIEW_RADIUS, dc + VIEW_RADIUS] = PREDATOR
+
+        if rad is not None:
+            view[_get_fog_mask(float(rad))] = FOG
         return view
 
     def _respawn_symbol(self, sym: str) -> None:

@@ -130,13 +130,21 @@ class Attention(nn.Module):
             y = F.scaled_dot_product_attention(q, k, v, attn_mask=cache.mask[..., : k.size(2)])
             y = y.reshape(B, self.n_head, T, self.head_dim)
         elif prefix is not None and T > 1:
-            # Prefix LM: causal, except that positions inside a row's prefix also see the later ones there.
-            S = k.size(2)
-            qp, kp = torch.arange(S - T, S, device=x.device)[:, None], torch.arange(S, device=x.device)
-            inside = prefix[:, None, None, None]
-            mask = (kp <= qp) | ((kp < inside) & (qp < inside))  # (B, 1, T, S)
-            rep = self.n_head // self.n_kv_head
-            y = F.scaled_dot_product_attention(q, k.repeat_interleave(rep, 1), v.repeat_interleave(rep, 1), attn_mask=mask)
+            if prefix == "bidir":
+                y = F.scaled_dot_product_attention(q, k, v, is_causal=False, enable_gqa=True)
+            elif prefix == "causal":
+                y = F.scaled_dot_product_attention(q, k, v, is_causal=True, enable_gqa=True)
+            else:
+                # Prefix LM: causal, except that positions inside a row's prefix also see the later ones there.
+                if prefix.ndim == 4:
+                    mask = prefix
+                else:
+                    S = k.size(2)
+                    qp, kp = torch.arange(S - T, S, device=x.device)[:, None], torch.arange(S, device=x.device)
+                    inside = prefix[:, None, None, None]
+                    mask = (kp <= qp) | ((kp < inside) & (qp < inside))  # (B, 1, T, S)
+                rep = self.n_head // self.n_kv_head
+                y = F.scaled_dot_product_attention(q, k.repeat_interleave(rep, 1), v.repeat_interleave(rep, 1), attn_mask=mask)
         else:
             # A prompt needs the causal mask; a single new token may see everything in the cache.
             y = F.scaled_dot_product_attention(q, k, v, is_causal=T > 1, enable_gqa=True)
@@ -292,11 +300,24 @@ class GPT(nn.Module):
         order = self.order if n_loop is None else self.loop_order(n_loop)
         if prefix is None and T > 1 and pos == 0:  # later tokens see the whole cache anyway
             prefix = self.prefix_lengths(idx)
+        # Fast-path uniform full-bidirectional or pure-causal batches into FlashAttention (enable_gqa=True),
+        # and otherwise build the 4D prefix mask once instead of rebuilding it in every block.
+        block_prefix = prefix
+        if isinstance(prefix, torch.Tensor) and T > 1 and caches is None:
+            if bool((prefix >= T).all()):
+                block_prefix = "bidir"
+            elif bool((prefix <= 1).all()):
+                block_prefix = "causal"
+            else:
+                qp = torch.arange(T, device=idx.device)[:, None]
+                kp = torch.arange(T, device=idx.device)
+                inside = prefix[:, None, None, None]
+                block_prefix = (kp <= qp) | ((kp < inside) & (qp < inside))  # (B, 1, T, T)
         states = []
         for i, (b, loop) in enumerate(order):
             if loop is not None:
                 x = x + self.loop_emb[loop]
-            x = self.blocks[b](x, cos, sin, caches[i] if caches else None, prefix)
+            x = self.blocks[b](x, cos, sin, caches[i] if caches else None, block_prefix)
             states.append(x)
         if self.side is not None:
             x = x + self.side(states)

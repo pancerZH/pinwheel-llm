@@ -301,10 +301,16 @@ class FastViewEncoder:
         self.grid_positions = np.asarray(pos, dtype=np.int64)
         self.seq_len = len(seq0)
 
-        # Build templates per heading
-        for h in evo.HEADINGS:
+        # Build templates per heading (and stacked table for vectorized encode_batch)
+        self._heading_to_idx: dict[str, int] = {}
+        tmpl_rows: list[np.ndarray] = []
+        for idx_h, h in enumerate(evo.HEADINGS):
             ids = prompt_ids_batch(tok, [(evo.prompt_context(g0), evo.prompt_question(h))])[0]
-            self.templates[h] = np.asarray(ids, dtype=np.int64)
+            arr = np.asarray(ids, dtype=np.int64)
+            self.templates[h] = arr
+            self._heading_to_idx[h] = idx_h
+            tmpl_rows.append(arr)
+        self._tmpl_mat = np.stack(tmpl_rows, axis=0)
 
         # Lookup single-token id for every alphabet symbol
         for sym in evo.ALPHABET:
@@ -319,15 +325,13 @@ class FastViewEncoder:
 
     def encode_batch(self, views: Sequence[np.ndarray], headings: Sequence[str]) -> torch.Tensor:
         n = len(views)
-        out = np.empty((n, self.seq_len), dtype=np.int64)
-        gpos = self.grid_positions
-        lut = self._ascii_lut
-        for i in range(n):
-            h = headings[i]
-            out[i] = self.templates[h if h in self.templates else evo.HEADINGS[0]]
-            # U1 array of shape (9, 9) -> uint32 codepoints -> lookup tid
-            codes = np.asarray(views[i], dtype="<U1").view(np.uint32).reshape(-1)
-            out[i, gpos] = lut[codes]
+        if n == 0:
+            return torch.empty((0, self.seq_len), dtype=torch.int64)
+        h_map = self._heading_to_idx
+        h_idx = [h_map.get(h, 0) for h in headings]
+        out = self._tmpl_mat[h_idx].copy()
+        codes = np.stack(views, axis=0).astype("<U1", copy=False).view(np.uint32).reshape(n, -1)
+        out[:, self.grid_positions] = self._ascii_lut[codes]
         return torch.from_numpy(out)
 
 
@@ -376,7 +380,7 @@ def forward_genome_logits(
     views: Sequence[np.ndarray],
     headings: Sequence[str],
     genomes: Sequence[Genome],
-    batch_size: int = 512,
+    batch_size: int = 1024,
     device: str = "cuda",
     frozen: Sequence[Genome] = (),
 ) -> torch.Tensor:
@@ -401,8 +405,9 @@ def forward_genome_logits(
     # Add reflex biases computed on each stage's input grid (on its remapped grid for serial genomes)
     for stage_in, stage_out, stage_genomes in stages:
         for i in range(n):
-            if any(isinstance(g, ReflexGate) for g in stage_genomes[i].genes):
-                b = compute_reflex_bias(stage_out[i] if stage_genomes[i].serial else stage_in[i], stage_genomes[i].genes)
+            gs = stage_genomes[i].genes
+            if gs and any(isinstance(g, ReflexGate) for g in gs):
+                b = compute_reflex_bias(stage_out[i] if stage_genomes[i].serial else stage_in[i], gs)
                 logits[i] += torch.from_numpy(b)
     return logits
 
@@ -418,7 +423,7 @@ def evaluate_genomes(
     seed_start: int,
     max_steps: int = 160,
     temp: float = 0.5,
-    batch_size: int = 512,
+    batch_size: int = 1024,
     gene_cost: float = 0.015,
     device: str = "cuda",
     frozen: Sequence[Genome] = (),
@@ -460,19 +465,27 @@ def evaluate_genomes(
         )
         if temp > 0:
             probs = F.softmax(logits / temp, dim=-1).numpy()
+            cdfs = np.cumsum(probs, axis=-1)
+            cdfs[:, -1] = 1.0
         else:
-            probs = None
+            cdfs = None
             argmax_a = logits.argmax(dim=-1).numpy()
 
+        actions_tuple = evo.ACTIONS
+        n_act_last = len(actions_tuple) - 1
         next_alive: list[int] = []
         for j, wi in enumerate(alive_ids):
-            if probs is not None:
-                p = probs[j]
-                p = p / p.sum()
-                a_idx = int(act_rngs[wi].choice(len(evo.ACTIONS), p=p))
+            if cdfs is not None:
+                u = act_rngs[wi].random()
+                row = cdfs[j]
+                a_idx = n_act_last
+                for k_a in range(n_act_last):
+                    if u < row[k_a]:
+                        a_idx = k_a
+                        break
             else:
                 a_idx = int(argmax_a[j])
-            info = worlds[wi].step(evo.ACTIONS[a_idx])
+            info = worlds[wi].step(actions_tuple[a_idx])
             if info["alive"]:
                 next_alive.append(wi)
         alive_ids = next_alive
