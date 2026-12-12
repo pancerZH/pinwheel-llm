@@ -67,6 +67,14 @@ DELTA_TO_ACTION = {v: k for k, v in ACTION_DELTAS.items()}
 # Fog vision radius presets (Euclidean distance from center; 4 adjacent neighbors always stay visible)
 FOG_RADII = (2.3, 3.2)
 
+# Precomputed (dr, dc) offsets ordered by Manhattan distance 2..5 for O(1)-avg beetle cohesion lookup
+_BEETLE_COHESION_OFFSETS: tuple[tuple[int, int], ...] = tuple(
+    (dr, dc)
+    for d in (2, 3, 4, 5)
+    for dr in range(-d, d + 1)
+    for dc in sorted({-(d - abs(dr)), d - abs(dr)})
+)
+
 
 @dataclass(frozen=True)
 class WorldRules:
@@ -106,6 +114,7 @@ class WorldRules:
     beetle_cohesion: float = 0.0  # 0 = independent wander; >0 = prob to step toward nearby beetle (dist 2..4)
     beetle_single_edible: bool = False  # True: stepping onto an isolated lone 'B' (not in a swarm) eats it!
     narrow_scale: float = 1.0  # multiplier on narrow ('~') shelter density (1.0 = Epoch 0 default)
+    animals_avoid_lethal_mushroom: bool = False  # True: P/W/B avoid stepping/spawning on lethal '&' (no hidden-mine occlusion)
     fog_radius: float | None = None  # None = full 9x9 daylight
 
 
@@ -306,10 +315,11 @@ class World:
     def _respawn_beetle(self) -> None:
         occupied = {self.self_pos, *self.predators, *self.beetles, *self.wolves}
         sr, sc = self.self_pos
+        blocked = (WALL, SPIKE, MUSHROOM) if (self.rules.animals_avoid_lethal_mushroom and self.rules.mushroom_lethal) else (WALL, SPIKE)
         for _ in range(40):
             r = int(self.rng.integers(1, self.height - 1))
             c = int(self.rng.integers(1, self.width - 1))
-            if (r, c) not in occupied and self.terrain[r, c] not in (WALL, SPIKE) and abs(r - sr) + abs(c - sc) >= 4:
+            if (r, c) not in occupied and self.terrain[r, c] not in blocked and abs(r - sr) + abs(c - sc) >= 4:
                 self.beetles.append((r, c))
                 return
 
@@ -348,6 +358,8 @@ class World:
                 if cell == WALL:
                     continue
                 if cell == SPIKE and self.rules.spike_lethal:
+                    continue
+                if cell == MUSHROOM and self.rules.animals_avoid_lethal_mushroom and self.rules.mushroom_lethal:
                     continue
                 if blocked_by_narrow and cell == NARROW:
                     continue
@@ -503,7 +515,8 @@ class World:
         # while isolated beetles still roam alone, giving clear single-vs-swarm contrast)
         new_beetles: list[tuple[int, int]] = []
         beetle_occ = set(self.beetles) | occupied_big | {self.self_pos}
-        all_beetles_snap = list(self.beetles)
+        all_beetles_set = set(self.beetles)
+        beetle_blocked = (WALL, SPIKE, MUSHROOM) if (self.rules.animals_avoid_lethal_mushroom and self.rules.mushroom_lethal) else (WALL, SPIKE)
         for b_pos in self.beetles:
             beetle_occ.discard(b_pos)
             move_p = 0.70 if self.rules.beetle_cohesion > 0 else 0.50
@@ -513,24 +526,32 @@ class World:
                 for dr2, dc2 in ((-1, 0), (1, 0), (0, -1), (0, 1)):
                     nr2, nc2 = r + dr2, c + dc2
                     if 0 <= nr2 < self.height and 0 <= nc2 < self.width:
-                        if self.terrain[nr2, nc2] not in (WALL, SPIKE) and (nr2, nc2) not in beetle_occ:
+                        if self.terrain[nr2, nc2] not in beetle_blocked and (nr2, nc2) not in beetle_occ:
                             cands.append((nr2, nc2))
                 if not cands:
                     nb_pos = b_pos
                 elif self.rules.beetle_cohesion > 0 and self.rng.random() < self.rules.beetle_cohesion:
                     # Find closest other beetle within Manhattan distance 2..5 (if already adjacent dist==1, drift together!)
-                    others = [o for o in all_beetles_snap if o != b_pos]
-                    near_d = [(abs(r - or2) + abs(c - oc2), or2, oc2) for or2, oc2 in others]
-                    in_range = [t for t in near_d if 2 <= t[0] <= 5]
-                    if in_range:
-                        _, tr, tc = min(in_range, key=lambda t: t[0])
+                    target = None
+                    for dr2, dc2 in _BEETLE_COHESION_OFFSETS:
+                        cand = (r + dr2, c + dc2)
+                        if cand in all_beetles_set:
+                            target = cand
+                            break
+                    if target is not None:
+                        tr, tc = target
                         dists = [abs(nr2 - tr) + abs(nc2 - tc) for nr2, nc2 in cands]
                         best_d = min(dists)
                         best_c = [p for p, d in zip(cands, dists) if d == best_d]
                         nb_pos = best_c[int(self.rng.integers(len(best_c)))]
                     else:
                         # Slightly drift toward '@' if already part of an adjacent swarm (dist==1 to another beetle)
-                        has_adj = any(t[0] == 1 for t in near_d)
+                        has_adj = (
+                            (r - 1, c) in all_beetles_set
+                            or (r + 1, c) in all_beetles_set
+                            or (r, c - 1) in all_beetles_set
+                            or (r, c + 1) in all_beetles_set
+                        )
                         if has_adj and abs(r - cr) + abs(c - cc) <= 5 and self.rng.random() < 0.6:
                             dists = [abs(nr2 - cr) + abs(nc2 - cc) for nr2, nc2 in cands]
                             best_d = min(dists)
@@ -751,6 +772,8 @@ def random_world(rng: np.random.Generator, rules: WorldRules = EPOCH0_RULES) -> 
         scatter(FOOD, rules.target_food, set([self_pos]))
 
     # Place dynamic creatures
+    animal_blocked = (WALL, SPIKE, MUSHROOM) if (rules.animals_avoid_lethal_mushroom and rules.mushroom_lethal) else (WALL, SPIKE)
+
     def place_creatures(count: int, min_dist_self: int, allow_narrow: bool) -> list[tuple[int, int]]:
         out: list[tuple[int, int]] = []
         occ = {self_pos, *out}
@@ -761,7 +784,7 @@ def random_world(rng: np.random.Generator, rules: WorldRules = EPOCH0_RULES) -> 
             if (r, c) in occ:
                 continue
             cell = terrain[r, c]
-            if cell in (WALL, SPIKE):
+            if cell in animal_blocked:
                 continue
             if not allow_narrow and cell == NARROW:
                 continue
@@ -776,13 +799,14 @@ def random_world(rng: np.random.Generator, rules: WorldRules = EPOCH0_RULES) -> 
 
     wolves: list[tuple[int, int]] = []
     wolf_min_dist = 4 if rules.wolf_lethal else 0
+    wolf_blocked = (*animal_blocked, NARROW)
     for _ in range(rules.num_wolves * 25):
         if len(wolves) >= rules.num_wolves:
             break
         r, c = int(rng.integers(1, s - 1)), int(rng.integers(1, s - 1))
         if (
             (r, c) not in occ_all
-            and terrain[r, c] not in (WALL, SPIKE, NARROW)
+            and terrain[r, c] not in wolf_blocked
             and abs(r - sr) + abs(c - sc) >= wolf_min_dist
         ):
             wolves.append((r, c))
@@ -796,7 +820,7 @@ def random_world(rng: np.random.Generator, rules: WorldRules = EPOCH0_RULES) -> 
         while len(beetles) < n_clustered and tries < rules.num_beetles * 40:
             tries += 1
             r, c = int(rng.integers(2, s - 2)), int(rng.integers(2, s - 2))
-            if (r, c) in occ_all or terrain[r, c] in (WALL, SPIKE) or abs(r - sr) + abs(c - sc) < 4:
+            if (r, c) in occ_all or terrain[r, c] in animal_blocked or abs(r - sr) + abs(c - sc) < 4:
                 continue
             cluster_sz = int(rng.integers(2, 4))
             placed_here = [(r, c)]
@@ -807,7 +831,7 @@ def random_world(rng: np.random.Generator, rules: WorldRules = EPOCH0_RULES) -> 
                 br, bc = placed_here[-1]
                 for dr2, dc2 in rng.permutation([(-1, 0), (1, 0), (0, -1), (0, 1)]):
                     nr2, nc2 = int(br + dr2), int(bc + dc2)
-                    if 1 <= nr2 < s - 1 and 1 <= nc2 < s - 1 and (nr2, nc2) not in occ_all and terrain[nr2, nc2] not in (WALL, SPIKE):
+                    if 1 <= nr2 < s - 1 and 1 <= nc2 < s - 1 and (nr2, nc2) not in occ_all and terrain[nr2, nc2] not in animal_blocked:
                         placed_here.append((nr2, nc2))
                         occ_all.add((nr2, nc2))
                         break
@@ -816,7 +840,7 @@ def random_world(rng: np.random.Generator, rules: WorldRules = EPOCH0_RULES) -> 
         if len(beetles) >= rules.num_beetles:
             break
         r, c = int(rng.integers(1, s - 1)), int(rng.integers(1, s - 1))
-        if (r, c) not in occ_all and terrain[r, c] not in (WALL, SPIKE):
+        if (r, c) not in occ_all and terrain[r, c] not in animal_blocked:
             beetles.append((r, c))
             occ_all.add((r, c))
 

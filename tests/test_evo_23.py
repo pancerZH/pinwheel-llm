@@ -391,7 +391,11 @@ def test_unbiased_sampling_and_stacked_niches():
             same += 1
     assert 0.06 <= same / n_draws <= 0.18, f"Expected uniform ~1/{len(syms)}, got {same / n_draws:.3f}"
 
-    # Verify 3-act stacked niches build clean worlds
+    # Verify 3-act stacked niches build clean worlds with zero animal-on-mushroom occlusion
     for k in ("stack_1_mush", "stack_2_mush_swarm", "stack_3_mush_swarm_wolf"):
         w = evo.random_world(np.random.default_rng(7), r23.NICHES[k])
         assert w.alive is True and len(w.beetles) > 0 and len(w.wolves) > 0
+        for _ in range(10):
+            for pos in (*w.beetles, *w.wolves, *w.predators):
+                assert w.terrain[pos] != evo.MUSHROOM
+            w.step("S")
