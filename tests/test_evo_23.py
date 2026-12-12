@@ -216,6 +216,13 @@ def test_triple_mushroom_patch_lethality():
     w_k2 = evo.World(terrain=terrain.copy(), self_pos=(5, 5), rules=r23.NICHES["swarm_mushroom"], energy=50)
     assert w_k2.step("R")["alive"] is False
 
+    # triple_core_step: end of 3-cell patch (only 1 ortho '&' neighbor) is edible, center (>=2 ortho '&') is lethal
+    w_core_end = evo.World(terrain=terrain.copy(), self_pos=(5, 5), rules=r23.NICHES["triple_core_step"], energy=50)
+    assert w_core_end.step("L")["alive"] is True
+    w_core_mid = evo.World(terrain=terrain.copy(), self_pos=(4, 3), rules=r23.NICHES["triple_core_step"], energy=50)
+    info_mid = w_core_mid.step("D")
+    assert info_mid["alive"] is False and info_mid["death_cause"] == "mushroom_swarm"
+
 
 def test_triple_mushroom_world_patches():
     rules = r23.NICHES["triple_mushroom"]

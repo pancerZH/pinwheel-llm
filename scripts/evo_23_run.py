@@ -103,6 +103,21 @@ NICHES: dict[str, evo.WorldRules] = {
         mushroom_single_edible=True,
         mushroom_cluster_prob=1.0,
     ),
+    # Ecological stepping-stone precursor for triple_mushroom (depth-2 composition):
+    # same 2-cell & 3-cell mushroom patches, but initially only the crowded core (>=2 ortho '&' neighbors) is toxic;
+    # later in triple_mushroom the toxin spreads to the entire 3-cell mycelium (forcing depth-2 serial propagation).
+    "triple_core_step": replace(
+        evo.EPOCH0_RULES,
+        target_food=0,
+        food_edible=False,
+        num_beetles=0,
+        num_wolves=0,
+        target_mushrooms=300,
+        mushroom_swarm_lethal=3,
+        mushroom_core_only_lethal=True,
+        mushroom_single_edible=True,
+        mushroom_cluster_prob=1.0,
+    ),
     # Depth-2 tests: inert '&' as isolated singles and 2-3 cell patches, '*' grown next to a '&'.
     # spore_food: '*' touching a patch is lethal (half the '*' grow next to a '&', half anywhere).
     # patch_only_food: only '*' touching a patch is edible (all '*' grow next to a '&').

@@ -111,6 +111,7 @@ class WorldRules:
     mushroom_edible: bool = False
     target_mushrooms: int | None = None  # None = Epoch 0 random count
     mushroom_swarm_lethal: int = 0  # 0 = off; k >= 2 = lethal if its orthogonally connected '&' patch has >= k cells
+    mushroom_core_only_lethal: bool = False  # True: only cells with >= k-1 ortho '&' neighbors (dense core) are lethal
     mushroom_single_edible: bool = False  # True: stepping onto an isolated lone '&' eats it
     mushroom_cluster_prob: float = 0.0  # > 0: fraction of '&' seeded as orthogonal clusters (2-3 cells; 2..k if k >= 3)
     # '*' next to a 2+ cell '&' patch: "" = no effect; "near_lethal" = that '*' kills; "far_lethal" = every other '*' kills
@@ -276,8 +277,17 @@ class World:
         return {b for b in bset if any((b[0] + dr, b[1] + dc) in bset for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)))}
 
     def _is_swarm_mushroom(self, r: int, c: int) -> bool:
-        """True if (r, c) lies in an orthogonally connected mushroom patch of >= k cells (k = mushroom_swarm_lethal, min 2)."""
-        return self._mushroom_patch_at_least(r, c, max(2, self.rules.mushroom_swarm_lethal))
+        """True if (r, c) lies in an orthogonally connected mushroom patch of >= k cells (k = mushroom_swarm_lethal, min 2).
+        When mushroom_core_only_lethal is True, only dense core cells with >= k-1 ortho '&' neighbors are lethal."""
+        k = max(2, self.rules.mushroom_swarm_lethal)
+        if self.rules.mushroom_core_only_lethal:
+            h, w = self.height, self.width
+            adj = sum(
+                1 for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1))
+                if 0 <= r + dr < h and 0 <= c + dc < w and self.terrain[r + dr, c + dc] == MUSHROOM
+            )
+            return adj >= k - 1
+        return self._mushroom_patch_at_least(r, c, k)
 
     def _food_poisoned(self, r: int, c: int) -> bool:
         """patch_food_rule: is the '*' at (r, c) lethal given whether it touches a 2+ cell mushroom patch?"""
